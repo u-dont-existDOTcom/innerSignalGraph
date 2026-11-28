@@ -2608,7 +2608,7 @@ export async function openJournalExecutionRuntime({ config, configPath, environm
         if (unit.visual) continue;
         const page = plan.parsed.pages.find(item => item.representation_id === unit.representation_id);
         const requiresVisual = page ? plan.visual_pages.includes(page.page_number)
-          : !plan.parsed.source.mime_type?.startsWith("text/plain");
+          : plan.parsed.source.format !== "docx" && !plan.parsed.source.mime_type?.startsWith("text/plain");
         if (!requiresVisual) continue;
         const visual = page && !state.excluded_visual_pages?.includes(page.page_number)
           ? await readIfPresent(`visual:result:${page.page_number}`) : null;

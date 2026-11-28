@@ -231,7 +231,7 @@ export function entryDateLine(line, { numericOrder = QUOTE_DATE_DEFAULTS.numeric
 // next year when it would fall more than a month before the context's day: journals run forward, and
 // late December is followed by January. With no year read yet, or a day the year doesn't have, such an
 // entry has no date.
-function resolveEntryDate(entry, context) {
+export function resolveEntryDate(entry, context) {
   if (entry.kind === "date") {
     const { kind, ...date } = entry;
     return { date, context: { year: Number(date.from.slice(0, 4)), day: date.precision === "day" ? date.from : `${date.from}-01` } };
@@ -253,7 +253,7 @@ function resolveEntryDate(entry, context) {
 }
 
 // A date's first day, as YYYY-MM-DD: a year alone starts on 1 January and a month on its first day.
-function firstDayOf(date) {
+export function firstDayOf(date) {
   return date.from.length === 4 ? `${date.from}-01-01` : date.from.length === 7 ? `${date.from}-01` : date.from;
 }
 
@@ -459,17 +459,15 @@ function countUnreadDateShapes(text, numericOrder, counts) {
 }
 
 // The lines of a text as byte ranges without their newline, with whether each is blank.
-function lines(bytes) {
-  const result = [];
+function* lines(bytes) {
   for (let start = 0; start <= bytes.length;) {
     let end = bytes.indexOf(NEWLINE, start);
     if (end < 0) end = bytes.length;
     const text = utf8.decode(bytes.subarray(start, end));
-    result.push({ start, end, text, blank: /^\s*$/u.test(text) });
+    yield { start, end, text, blank: /^\s*$/u.test(text) };
     if (end === bytes.length) break;
     start = end + 1;
   }
-  return result;
 }
 
 // The byte range without leading and trailing whitespace (spaces, tabs, carriage returns, newlines,
@@ -499,10 +497,20 @@ function splitLong(bytes, start, end, maximumBytes) {
   const pieces = [];
   let cursor = start;
   while (cursor < end) {
-    const range = trimmed(bytes, cursor, end);
-    if (!range) break;
-    cursor = range.start;
-    if (end - cursor <= maximumBytes) { pieces.push(trimmed(bytes, cursor, end)); break; }
+    // A paragraph already ends at a non-space. Scan leading whitespace in bounded pieces so a
+    // single long line doesn't decode its entire remaining suffix again for each passage.
+    while (cursor < end) {
+      const limit = boundaryBefore(bytes, Math.min(end, cursor + maximumBytes), cursor);
+      const head = utf8.decode(bytes.subarray(cursor, limit));
+      const spaces = head.length - head.trimStart().length;
+      if (spaces < head.length) {
+        cursor += Buffer.byteLength(head.slice(0, spaces), "utf8");
+        break;
+      }
+      cursor = limit;
+    }
+    if (cursor === end) break;
+    if (end - cursor <= maximumBytes) { pieces.push({ start: cursor, end }); break; }
     const text = utf8.decode(bytes.subarray(cursor, boundaryBefore(bytes, cursor + maximumBytes, cursor)));
     const breaks = sentenceBreaks(text).filter((offset) => offset >= Math.floor(text.length / 3));
     let cut;

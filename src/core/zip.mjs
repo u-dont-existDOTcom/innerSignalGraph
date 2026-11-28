@@ -87,7 +87,8 @@ export function validateZipPath(name) {
 export function readZipEntries(buffer, {
   maxEntries = 5000,
   maxTotalUncompressedBytes = 64 * 1024 * 1024,
-  maxEntryUncompressedBytes = 32 * 1024 * 1024
+  maxEntryUncompressedBytes = 32 * 1024 * 1024,
+  includeEntry = () => true
 } = {}) {
   if (!Buffer.isBuffer(buffer)) buffer = Buffer.from(buffer);
   if (buffer.length < 22) throw new Error("Invalid ZIP: file is too short.");
@@ -103,6 +104,7 @@ export function readZipEntries(buffer, {
   if (centralOffset + centralSize > eocd || centralOffset < 0) throw new Error("Invalid ZIP: central directory is out of bounds.");
 
   const result = new Map();
+  const names = new Set();
   let cursor = centralOffset;
   let totalUncompressed = 0;
   for (let index = 0; index < totalEntries; index += 1) {
@@ -123,7 +125,8 @@ export function readZipEntries(buffer, {
     const encoding = (flags & 0x0800) ? "utf8" : "utf8";
     const name = buffer.subarray(nameStart, nameEnd).toString(encoding);
     validateZipPath(name);
-    if (result.has(name)) throw new Error(`Invalid ZIP: duplicate entry ${name}.`);
+    if (names.has(name)) throw new Error(`Invalid ZIP: duplicate entry ${name}.`);
+    names.add(name);
     const unixMode = (externalAttributes >>> 16) & 0xFFFF;
     if ((unixMode & 0o170000) === 0o120000) throw new Error(`Unsafe ZIP entry: symbolic links are not allowed (${name}).`);
     if (flags & 0x0001) throw new Error(`Unsupported ZIP: encrypted entry ${name}.`);
@@ -133,22 +136,24 @@ export function readZipEntries(buffer, {
     if (totalUncompressed > maxTotalUncompressedBytes) throw new Error("ZIP expands beyond the allowed size.");
 
     if (localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== 0x04034b50) throw new Error(`Invalid ZIP: local header missing for ${name}.`);
+    if (buffer.readUInt16LE(localOffset + 6) & 0x0001) throw new Error(`Unsupported ZIP: encrypted entry ${name}.`);
     const localNameLength = buffer.readUInt16LE(localOffset + 26);
     const localExtraLength = buffer.readUInt16LE(localOffset + 28);
     const dataStart = localOffset + 30 + localNameLength + localExtraLength;
     const dataEnd = dataStart + compressedSize;
     if (dataEnd > buffer.length) throw new Error(`Invalid ZIP: compressed data is out of bounds for ${name}.`);
+    cursor = nameEnd + extraLength + commentLength;
+    if (!includeEntry(name)) continue;
     const compressed = buffer.subarray(dataStart, dataEnd);
     let data;
     try {
-      data = method === 0 ? Buffer.from(compressed) : inflateRawSync(compressed);
+      data = method === 0 ? Buffer.from(compressed) : inflateRawSync(compressed, { maxOutputLength: Math.max(1, uncompressedSize) });
     } catch (error) {
       throw new Error(`Invalid ZIP: cannot inflate ${name}: ${error.message}`);
     }
     if (data.length !== uncompressedSize) throw new Error(`Invalid ZIP: size mismatch for ${name}.`);
     if (crc32(data) !== expectedCrc) throw new Error(`Invalid ZIP: CRC mismatch for ${name}.`);
     if (!name.endsWith("/")) result.set(name, data);
-    cursor = nameEnd + extraLength + commentLength;
   }
   if (cursor !== centralOffset + centralSize) throw new Error("Invalid ZIP: central directory length mismatch.");
   return result;
