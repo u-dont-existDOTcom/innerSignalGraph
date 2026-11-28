@@ -48,6 +48,7 @@ export class AnthropicProvider {
         "content-type": "application/json"
       },
       body,
+      ...(recordReceipt ? { redirect: "error" } : {}),
       signal: AbortSignal.timeout(this.timeoutMs)
     }).catch((cause) => {
       throw new ProviderError(`Anthropic request failed during ${metadata.stage ?? "generation"}.`, { cause });

@@ -47,7 +47,7 @@ function setEnvironment(t, values) {
 // The two model services at the network edge. An audit answers what `verdicts` say, in turn; a repair answers a synthetic repair;
 // the first backend-drafting step returns a billable refusal, so it reaches settlement without a whole pipeline being scripted. Every request is recorded with the key it carried and the model it asked for. Addresses other
 // than the two services go through untouched, which is how the test talks to its own connector.
-function modelServices(t, { verdicts = ["pass"], usage = { input_tokens: 1, output_tokens: 1 }, beforeRequest } = {}) {
+function modelServices(t, { verdicts = ["pass"], usage = { input_tokens: 1, output_tokens: 1 }, backendUsage = { input_tokens: 100, output_tokens: 100 }, beforeRequest } = {}) {
   const requests = [];
   const counts = { audit: 0, repair: 0, other: 0, openai: 0 };
   const realFetch = globalThis.fetch;
@@ -70,7 +70,7 @@ function modelServices(t, { verdicts = ["pass"], usage = { input_tokens: 1, outp
     const [system] = Array.isArray(body.system) ? body.system : [];
     requests.push({ url, stage, key: headers.get("x-api-key"), model: body.model, bodyBytes: Buffer.byteLength(init.body), maxOutputTokens: body.max_tokens, cachedSystem: system?.type === "text" && Boolean(system.text) && system.cache_control?.type === "ephemeral" });
     await beforeRequest?.(stage);
-    if (stage === "other") return Response.json({ stop_reason: "refusal", usage: { input_tokens: 100, output_tokens: 100 } });
+    if (stage === "other") return Response.json({ stop_reason: "refusal", usage: backendUsage });
     const id = `msg_synthetic_${requests.length}`;
     let text;
     if (stage === "audit") {
@@ -199,6 +199,24 @@ test("an unpriced audit or repair model leaves review unavailable from startup",
 });
 
 const CAP_REFUSAL = "InnerSignal cannot review a draft right now because the Anthropic daily spending cap was reached. Nothing was approved.";
+
+test("an above-hold drafting receipt stops review with the fixed tool refusal", async (t) => {
+  const rig = await hostedConnector(t, { ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY, OPENAI_API_KEY: OPENAI_KEY, PRIVATE_RUNTIME_INVOCATION_ATTEMPTS: "1" }, {
+    backendUsage: { input_tokens: 0, output_tokens: 200_000 }
+  });
+  const backend = await rig.call("submit_reply_draft", { case_id: CASE_ID, source: "backend_produced", idempotency_key: "over-hold-backend" });
+  const external = await rig.call("submit_reply_draft", { case_id: CASE_ID, source: "external_draft", text: "Synthetic reply.", idempotency_key: "after-over-hold" });
+  for (const answer of [backend, external]) {
+    assert.equal(answer.isError, true);
+    assert.deepEqual(answer.structured, { code: "SUPERVISOR_SPEND_ABOVE_HOLD" });
+    assert.equal(answer.text, "InnerSignal cannot review a draft right now because an Anthropic receipt exceeded its spending hold. Nothing was approved.");
+  }
+  assert.deepEqual(rig.services.stages(), ["other"]);
+  assert.ok((await rig.env.reload()).candidate_responses.every((candidate) => candidate.status !== "approved_for_delivery"));
+  const spend = JSON.parse(await fs.readFile(path.join(rig.env.rootDir, "supervisor-spend.json"), "utf8"));
+  assert.equal(spend.spendUnits, 20_000_000);
+  assert.equal(spend.monthSpendUnits, spend.spendUnits);
+});
 
 test("a charged audit reaches the cap before the repair and no reply is approved", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "supervisor-spend-override-"));

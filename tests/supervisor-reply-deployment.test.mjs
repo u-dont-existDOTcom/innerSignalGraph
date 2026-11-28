@@ -384,6 +384,27 @@ test("blank Anthropic keys leave the connector's review unavailable even with a 
   }
 });
 
+for (const [missing, overrides, reason] of [
+  ["an Anthropic key", { ANTHROPIC_API_KEY: "" }, "BAD_CONFIG"],
+  ["the retention acknowledgement", { ACKNOWLEDGE_PROVIDER_RETENTION: "false" }, "RETENTION_ACK_REQUIRED"],
+  ["an audit price", { ANTHROPIC_MODEL: "synthetic-unpriced-audit" }, "NO_PRICE_FOR_MODEL"],
+  ["a renderer price", { RESPONSE_RENDERER_MODEL: "synthetic-unpriced-renderer" }, "NO_PRICE_FOR_MODEL"]
+]) {
+  test(`a connector missing ${missing} leaves the spend ledger lock free`, async (t) => {
+    const environment = await setup(t);
+    const file = path.join(environment.base, "shared-spend.json");
+    const settings = { [SETTING]: "true", ...API_SETTINGS, [SPEND_SETTING]: file };
+    const misconfigured = await start(t, environment, { settings: { ...settings, ...overrides } });
+    assert.equal(misconfigured.ready.supervisorReview, "unavailable");
+    assert.deepEqual(reviewEvents(misconfigured), [{ event: "supervisor_review", available: false, reason, backend_drafts: false }]);
+    await assert.rejects(fs.stat(`${file}.lock`), { code: "ENOENT" });
+
+    const replacement = await start(t, environment, { settings });
+    assert.equal(replacement.ready.supervisorReview, "available");
+    assert.ok((await fs.stat(`${file}.lock`)).isFile());
+  });
+}
+
 test("two connector processes cannot share a spend ledger and shutdown lets the next startup acquire it", async (t) => {
   const environment = await setup(t);
   const file = path.join(environment.base, "shared-spend.json");

@@ -41,29 +41,21 @@ export function supervisorRepliesEnabled(environment = process.env) {
 // The review runtime built from configuration, or null with a fixed-word reason (never a setting's value or a key). `backendDrafts`
 // says whether InnerSignal can also write a draft itself, which needs the OpenAI providers as well.
 export async function buildSupervisorReviewRuntime({ environment = process.env, source, privateRoot, dailyCapUsd = readSupervisorDailyCap(environment), monthlyCapUsd = readSupervisorMonthlyCap(environment), loadConfigFn = null, createProvidersFn = null } = {}) {
-  let spendLock;
-  const unavailable = (reason) => ({ runtime: null, reason, spendLock, backendDrafts: false, maximumInvocationAttempts: DEFAULT_INVOCATION_ATTEMPTS });
+  const unavailable = (reason) => ({ runtime: null, reason, backendDrafts: false, maximumInvocationAttempts: DEFAULT_INVOCATION_ATTEMPTS });
   if (!REAL_MODES.includes(environment.INNER_SIGNAL_MODE)) return unavailable("NO_PROVIDER_MODE");
   const api = environment.INNER_SIGNAL_MODE === "api";
-  let file;
-  if (api) {
-    try {
-      file = path.resolve(environment.INNER_SIGNAL_SUPERVISOR_SPEND_FILE ?? path.join(privateRoot, SUPERVISOR_SPEND_FILENAME));
-      spendLock = await acquireFileWriterLock({ lockPath: `${file}.lock` });
-    } catch (error) {
-      return unavailable(error?.code === "PRIVATE_ROOT_WRITER_ACTIVE" ? "SUPERVISOR_SPEND_LEDGER_BUSY" : "PROVIDER_SETUP_FAILED");
-    }
-    if (!hasKey(environment.ANTHROPIC_API_KEY)) return unavailable("BAD_CONFIG");
-  }
+  if (api && !hasKey(environment.ANTHROPIC_API_KEY)) return unavailable("BAD_CONFIG");
   const anthropicOnly = api && !hasKey(environment.OPENAI_API_KEY);
   try {
     const loadConfig = loadConfigFn ?? (await import("../core/config.mjs")).loadConfig;
     const createProviders = createProvidersFn ?? (await import("../providers/factory.mjs")).createProviders;
     const { createPrivateTherapyModelRuntime } = await import("../supervisor/private-therapy-model-runtime.mjs");
     const config = anthropicOnly ? loadConfig({}, { providers: ANTHROPIC_ONLY }) : loadConfig();
+    let file;
     let providerOptions;
     if (api) {
       if (![config.anthropicModel, config.responseRendererModel || config.anthropicModel].every(hasAnthropicPrice)) return unavailable("NO_PRICE_FOR_MODEL");
+      file = path.resolve(environment.INNER_SIGNAL_SUPERVISOR_SPEND_FILE ?? path.join(privateRoot, SUPERVISOR_SPEND_FILENAME));
       providerOptions = {
         ...(anthropicOnly ? { providers: ANTHROPIC_ONLY } : {}),
         anthropicOptions: { cacheSystemPrompt: true, requestBudget: createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd }) }
@@ -76,6 +68,14 @@ export async function buildSupervisorReviewRuntime({ environment = process.env, 
     }
     const providers = createProviders(config, providerOptions);
     const complete = createPrivateTherapyModelRuntime({ privateCaseSource: source, providers, config });
+    let spendLock;
+    if (api) {
+      try {
+        spendLock = await acquireFileWriterLock({ lockPath: `${file}.lock` });
+      } catch (error) {
+        return unavailable(error?.code === "PRIVATE_ROOT_WRITER_ACTIVE" ? "SUPERVISOR_SPEND_LEDGER_BUSY" : "PROVIDER_SETUP_FAILED");
+      }
+    }
     return {
       // Without the OpenAI providers the runtime is handed over without the step that writes a draft, so nothing that reaches it can
       // call a provider that was not built.

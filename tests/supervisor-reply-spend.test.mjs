@@ -1,14 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import fs from "node:fs/promises";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { AnthropicProvider } from "../src/providers/anthropic.mjs";
 import { createSupervisorSpendLedger, readSupervisorDailyCap, readSupervisorMonthlyCap } from "../src/supervisor/supervisor-spend.mjs";
 
 const MODEL = "claude-sonnet-5-5";
 const DAILY = { code: "SUPERVISOR_DAILY_CAP_REACHED" };
 const MONTHLY = { code: "SUPERVISOR_MONTHLY_CAP_REACHED" };
+const ABOVE_HOLD = { code: "SUPERVISOR_SPEND_ABOVE_HOLD" };
 const LATE = Date.parse("2026-11-29T23:59:59Z");
 const MIDNIGHT = Date.parse("2026-11-30T00:00:00Z");
 const NEXT_MONTH = Date.parse("2026-12-01T00:00:00Z");
@@ -245,6 +249,37 @@ test("a failed settlement write keeps the hold and blocks a same-day call that w
   assert.deepEqual(await read(file), row("2026-11-30", 100, 2_500_100));
 });
 
+test("settlement charges an above-hold receipt and blocks the rest of its UTC month in this process", async (t) => {
+  const file = await spendFile(t);
+  let time = LATE;
+  const options = { now: () => time };
+  const ledger = budget(file, options);
+  const { promise: entered, resolve: markEntered } = Promise.withResolvers();
+  const { promise: held, resolve: release } = Promise.withResolvers();
+  const first = invoke(ledger, 1, async (record) => {
+    markEntered();
+    await held;
+    charge(2)(record);
+  });
+  await entered;
+  const refusals = Promise.all([
+    assert.rejects(first, ABOVE_HOLD),
+    assert.rejects(invoke(ledger, 1, mustNotDispatch), ABOVE_HOLD)
+  ]);
+  release();
+  await refusals;
+  assert.deepEqual(await read(file), row("2026-11-29", 200));
+
+  time = MIDNIGHT;
+  await assert.rejects(invoke(ledger, 1, mustNotDispatch), ABOVE_HOLD);
+  await invoke(budget(file, options), 1);
+  assert.deepEqual(await read(file), row("2026-11-30", 100, 300));
+
+  time = NEXT_MONTH;
+  await invoke(ledger, 1);
+  assert.deepEqual(await read(file), row("2026-12-01", 100));
+});
+
 const ERRORS = [
   [400, "invalid_request_error"], [401, "authentication_error"], [403, "permission_error"], [404, "not_found_error"],
   [413, "request_too_large"], [429, "rate_limit_error"], [529, "overloaded_error"]
@@ -252,13 +287,14 @@ const ERRORS = [
 const REQUEST = { system: "Synthetic rules.", user: "Synthetic question?" };
 const ERROR = { type: "error", error: { type: "overloaded_error" } };
 
-function stubResponse(t, file, response) {
-  const provider = new AnthropicProvider({ model: MODEL, apiKey: "synthetic", requestBudget: budget(file) });
+function stubResponse(t, file, response, { timeoutMs } = {}) {
+  const provider = new AnthropicProvider({ model: MODEL, apiKey: "synthetic", timeoutMs, requestBudget: budget(file) });
   let hold;
-  t.mock.method(globalThis, "fetch", async (_, { body }) => {
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const { body } = options;
     hold = Buffer.byteLength(body) * 40 + JSON.parse(body).max_tokens * 100;
     assert.deepEqual(await read(file), row("2026-11-29", hold));
-    return response();
+    return response(url, options);
   });
   return { generate: () => provider.generate(REQUEST), hold: () => hold };
 }
@@ -278,7 +314,6 @@ for (const [name, response, message] of [
   ["an allowed status with unparseable JSON", () => new Response("truncated {", { status: 529 }), /HTTP 529/u],
   ["an allowed status with an unreadable body", () => ({ status: 529, headers: new Headers(), ok: false, json: async () => { throw new Error("synthetic disconnect"); } }), /HTTP 529/u],
   ["no response", async () => { throw new TypeError("synthetic network failure"); }, /request failed/u],
-  ["a timeout", async () => { throw new DOMException("synthetic timeout", "TimeoutError"); }, /request failed/u],
   ["an abort", async () => { throw new DOMException("synthetic abort", "AbortError"); }, /request failed/u],
   ["a success without usage", () => Response.json({ content: [{ type: "text", text: "Synthetic reply." }] }), null],
   ["a success with only output usage", () => Response.json({ content: [{ type: "text", text: "Synthetic reply." }], usage: { output_tokens: 0 } }), null]
@@ -288,6 +323,61 @@ for (const [name, response, message] of [
     const stub = stubResponse(t, file, response);
     if (message) await assert.rejects(stub.generate(), message);
     else assert.equal((await stub.generate()).text, "Synthetic reply.");
+    assert.deepEqual(await read(file), row("2026-11-29", stub.hold()));
+  });
+}
+
+test("the Anthropic request deadline aborts fetch and keeps the full hold", async (t) => {
+  const file = await spendFile(t);
+  const stub = stubResponse(t, file, async (_, { signal }) => {
+    await delay(500, undefined, { signal });
+    assert.fail("the request deadline should abort fetch");
+  }, { timeoutMs: 25 });
+  await assert.rejects(stub.generate(), (error) => {
+    assert.equal(error.message, "Anthropic request failed during generation.");
+    assert.equal(error.cause?.name, "AbortError");
+    assert.equal(error.cause?.cause?.name, "TimeoutError");
+    return true;
+  });
+  assert.deepEqual(await read(file), row("2026-11-29", stub.hold()));
+});
+
+async function listen(t, handler) {
+  const server = createServer(handler);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+for (const status of [307, 308]) {
+  test(`Anthropic HTTP ${status} keeps the hold and never sends the key to the redirect destination`, async (t) => {
+    const file = await spendFile(t);
+    const targetKeys = [];
+    const target = await listen(t, (request, response) => {
+      targetKeys.push(request.headers["x-api-key"]);
+      request.resume();
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ content: [{ type: "text", text: "Synthetic reply." }], usage: { input_tokens: 0, output_tokens: 0 } }));
+    });
+    const originRequests = [];
+    const origin = await listen(t, (request, response) => {
+      originRequests.push({ method: request.method, key: request.headers["x-api-key"] });
+      request.resume();
+      response.writeHead(status, { location: `${target}/redirect-target` });
+      response.end();
+    });
+    const realFetch = globalThis.fetch;
+    const stub = stubResponse(t, file, (url, options) => {
+      assert.equal(url, "https://api.anthropic.com/v1/messages");
+      return realFetch(`${origin}/v1/messages`, options);
+    });
+    try {
+      await assert.rejects(stub.generate(), { message: "Anthropic request failed during generation." });
+    } finally {
+      assert.deepEqual(targetKeys, [], "no request or API key reached the other origin");
+    }
+    assert.deepEqual(originRequests, [{ method: "POST", key: "synthetic" }]);
     assert.deepEqual(await read(file), row("2026-11-29", stub.hold()));
   });
 }
