@@ -457,10 +457,10 @@ const RUNNER_STOPPING_LINE = "Stopping…";
 const RUNNER_STOPPED_LINE = "The runner is stopped. Start it again with the InnerSignal runner icon.";
 const RUNNER_NOT_BACK_LINE = "The runner hasn't come back. Start it again with the InnerSignal runner icon.";
 const RUNNER_NOT_STOPPED_LINE = "The runner hasn't stopped yet. Reload this page in a moment.";
-const RUNNER_BUSY_WORDS = Object.freeze({ reply: "a reply is being written", deletion: "a case is being deleted", copy: "a journal copy is being imported" });
+const RUNNER_BUSY_WORDS = Object.freeze({ reply: "a reply is being written", deletion: "a case is being deleted", copy: "a journal copy is being imported", reading: "a journal is being read" });
 // What the page says when the server refused a Restart or a Stop while work runs, from the kinds it named.
 function runnerBusyText(action, running) {
-  const what = (Array.isArray(running) ? running : []).filter((kind) => typeof kind === "string" && Object.hasOwn(RUNNER_BUSY_WORDS, kind)).map((kind) => RUNNER_BUSY_WORDS[kind]);
+  const what = (Array.isArray(running) ? running : []).filter((kind) => kind !== "reading" && typeof kind === "string" && Object.hasOwn(RUNNER_BUSY_WORDS, kind)).map((kind) => RUNNER_BUSY_WORDS[kind]);
   return `${action === "stop" ? "Stop" : "Restart"} waits while ${what.length ? what.join(" and ") : "the runner is busy"}: try again when it has finished.`;
 }
 // The line about clients added since the runner started: a restart brings them in, from the page when the launcher started it.
@@ -624,7 +624,10 @@ async function untilRunnerStopped() {
 
 async function askRunnerLauncher(action) {
   if (runnerTrial.launcher !== "on") return;
-  if (!confirm(action === "stop" ? RUNNER_STOP_CONFIRM : RUNNER_RESTART_CONFIRM)) return;
+  const words = action === "stop" ? RUNNER_STOP_CONFIRM : RUNNER_RESTART_CONFIRM;
+  const pause = runnerTrial.journalReadingAvailable
+    ? "\n\nIf a journal is being read, it pauses. You can go on from where it stopped." : "";
+  if (!confirm(words + pause)) return;
   for (const id of ["#runner-restart", "#runner-stop"]) $(id).disabled = true;
   let response = null;
   let payload = {};
@@ -775,7 +778,7 @@ function closeRunnerConsentForm() {
 }
 
 const RUNNER_JOURNAL_FORMATS = Object.freeze({ pdf: "PDF", text: "Text or Markdown", docx: "Word document" });
-const runnerJournal = { person: null, preview: null, request: 0, upload: null };
+const runnerJournal = { person: null, preview: null, request: 0, upload: null, starting: false };
 const runnerJournalFormats = (person) => person.words === 2 ? ".pdf,.txt,.md,.markdown,.docx,.sealed.json" : ".sealed.json";
 const canAddRunnerJournal = (person) => person.ready && person.consent === "confirmed";
 
@@ -798,11 +801,14 @@ function renderRunnerJournalPreview() {
   const counts = $("#runner-journal-counts");
   counts.replaceChildren();
   $("#runner-journal-date-choice").hidden = !preview || !Object.values(preview.dateOrders).some((order) => order.ambiguousDates);
-  for (const id of ["runner-journal-note", "runner-journal-read", "runner-journal-next-build"]) $(`#${id}`).hidden = !preview;
+  for (const id of ["runner-journal-note", "runner-journal-read"]) $(`#${id}`).hidden = !preview;
+  $("#runner-journal-next-build").hidden = true;
   if (!preview) return;
   const { kind, bytes, pdf, dateOrders } = preview;
   const { entries, passages, undatedEntries, firstDate, lastDate, writingDays, ambiguousDates, outOfOrder,
     addMore, questionFloorMet, reading } = dateOrders[dateOrder.value];
+  $("#runner-journal-read").disabled = runnerJournal.starting || Boolean(addMore) || reading.pages === 0;
+  $("#runner-journal-next-build").hidden = !addMore;
   const lines = [
     `${RUNNER_JOURNAL_FORMATS[kind]}, ${bytes.toLocaleString()} bytes`,
     ...(pdf ? [`PDF pages: ${pdf.pages}. No text: ${pdf.pagesWithoutText}. With pictures: ${pdf.pagesWithPictures}. Reading order uncertain: ${pdf.uncertainOrderPages}.`] : []),
@@ -833,6 +839,7 @@ function clearRunnerJournal() {
   runnerJournal.upload = null;
   runnerJournal.person = null;
   runnerJournal.preview = null;
+  runnerJournal.starting = false;
   $("#runner-journal-preview").hidden = true;
   $("#runner-journal-file").value = "";
   renderRunnerJournalPreview();
@@ -959,6 +966,141 @@ async function uploadRunnerJournal(file) {
   showRunnerJournalStatus("");
 }
 
+const RUNNER_READING_DISCLOSURE = "The whole journal goes to OpenAI, page by page. GPT reads it through the runner's signed-in Codex on your ChatGPT plan.";
+const runnerReadingArrangement = () => runnerTrial.journalReadingWithClaude ? " The reading uses GPT even when the replies use Claude." : "";
+const RUNNER_READING_REASONS = Object.freeze({
+  visual_pending: "Holds a picture",
+  source_unavailable: "No text",
+  tool_refused: "GPT refused it",
+  reader_output_invalid: "GPT didn't answer in the form the reading needs",
+  reader_evidence_invalid: "The answer didn't hold up against the page",
+  reader_unavailable: "The call didn't finish, or the page is too large"
+});
+const RUNNER_READING_FAILURES = Object.freeze({
+  PLAN_LIMIT: "The ChatGPT plan limit stopped the reading. Go on reading when it is available again.",
+  SIGN_IN_NEEDED: "The runner's Codex sign-in has lapsed.",
+  CODEX_ACTION_TAKEN: "The reading stopped because the worker took an action.",
+  PRIVATE_INFERENCE_ISOLATION_UNAVAILABLE: "The runner couldn't make a sealed Codex call.",
+  INVALID_STRUCTURED_OUTPUT: "GPT didn't answer the summary in the form the reading needs.",
+  RUNNER_JOURNAL_CONSENT_WORDS: "This person's journal consent changed. The reading stopped.",
+  RUNNER_JOURNAL_FILE_OTHER_CASE: "This file was already copied for another person.",
+  RUNNER_JOURNAL_BASE_CHANGED: "This person's journal changed meanwhile. Add the journal again.",
+  RUNNER_JOURNAL_READING_NO_RETRY: "Go on reading the remaining pages before asking GPT to read a page again.",
+  ENOSPC: "The disk ran out of space."
+});
+
+async function startRunnerJournalReading() {
+  const { person, preview, request } = runnerJournal;
+  const dateOrder = $("#runner-journal-date-order").value;
+  if (!person || !preview || runnerJournal.starting || $("#runner-journal-read").disabled) return;
+  if (!confirm(RUNNER_READING_DISCLOSURE + runnerReadingArrangement() + "\n\nRead it and copy it in?")) return;
+  runnerJournal.starting = true;
+  renderRunnerJournalPreview();
+  showRunnerJournalStatus("Keeping the reading pages in the encrypted case…");
+  const answer = await sendRunnerPeopleChange("/v1/runner/journal/read", { caseId: person.caseId, previewId: preview.previewId, dateOrder, confirmed: true });
+  if (request !== runnerJournal.request) return;
+  runnerJournal.starting = false;
+  if (answer.ok) {
+    runnerJournal.preview = null;
+    void clearRunnerJournal();
+  } else {
+    showRunnerJournalStatus(answer.words);
+    renderRunnerJournalPreview();
+  }
+  await loadRunnerJournalStatuses();
+}
+
+function appendRunnerReadingStatus(target, person, status) {
+  target.replaceChildren();
+  if (!status?.reading && !status?.copy) return;
+  const line = (words) => {
+    const element = document.createElement("p");
+    element.className = "small";
+    element.textContent = words;
+    target.append(element);
+  };
+  const button = (words, route, mode) => {
+    const control = document.createElement("button");
+    control.className = "secondary";
+    control.type = "button";
+    control.textContent = words;
+    control.addEventListener("click", async () => {
+      if (mode) {
+        const pages = mode === "again" ? "The pages that can be read again" : "The pages still to read";
+        const disclosure = `${pages} go to OpenAI. GPT reads them through the runner's signed-in Codex on your ChatGPT plan.`;
+        if (!confirm(disclosure + runnerReadingArrangement() + "\n\n" + words + "?")) return;
+      }
+      control.disabled = true;
+      const answer = await sendRunnerPeopleChange(`/v1/runner/journal/${route}`, { caseId: person.caseId, ...(mode ? { mode } : {}) });
+      if (!answer.ok) setRunnerPeopleStatus(answer.words);
+      await loadRunnerJournalStatuses();
+      control.disabled = false;
+    });
+    target.append(control);
+  };
+  const { reading, copy } = status;
+  if (reading) {
+    if (reading.state === "reading") {
+      const where = reading.page ? `page ${reading.page} of ${reading.pages}` : reading.read === reading.pages && reading.pages > 0 ? "summarizing" : "preparing pages";
+      const left = reading.minutesLeft === null ? "" : `, about ${reading.minutesLeft} minutes left at this pace`;
+      line(`Reading: ${where}; ${reading.read} read, ${reading.pending.length} not read, ${reading.toRead} to read; ${reading.minutes} minutes so far${left}. Calls made: ${reading.calls}.`);
+      button("Stop", "read/stop");
+    } else if (reading.state === "copying") {
+      line("Copying it into the encrypted case…");
+    } else {
+      const words = reading.state === "copy_ready" ? "Reading finished. The copy can be tried again."
+        : reading.state === "unavailable" ? "The copy couldn't be kept. Cancel and add the journal again."
+        : reading.state === "pending" ? "No copy was made. Every page has to be read."
+        : "Reading stopped.";
+      line(`${words} ${reading.read} of ${reading.pages} read, ${reading.pending.length} not read, ${reading.toRead} to read.`);
+      if (reading.code && reading.code !== "RUNNER_JOURNAL_READING_STOPPED") {
+        line(RUNNER_READING_FAILURES[reading.code] ?? "The runner couldn't finish the reading or keep the copy.");
+      }
+    }
+    for (const item of reading.pending) {
+      if (Object.hasOwn(RUNNER_READING_REASONS, item.reason)) line(`Page ${item.page} — ${RUNNER_READING_REASONS[item.reason]}.`);
+    }
+    if (status.consent === "confirmed" && status.words === 2) {
+      if (reading.state === "stopped") button("Go on reading", "read", "continue");
+      if (["stopped", "pending"].includes(reading.state) && reading.toRead === 0 && reading.pending.some(({ retryable }) => retryable)) button("Read again", "read", "again");
+      if (reading.state === "copy_ready") button("Copy it in", "copy");
+    }
+    button("Cancel", "cancel");
+  }
+  if (copy) {
+    line(copy.pages ? `Copied in: ${copy.pages} pages, ${copy.passages} passages.` : "Copied in.");
+    if (!copy.tested) line("Not tested yet: no reply uses it.");
+    if (copy.warning) line("The runner couldn't confirm that the copy's last change was saved. Look at its status again after restarting.");
+  }
+}
+
+const runnerJournalStatuses = { request: 0, timer: null };
+async function loadRunnerJournalStatuses() {
+  const request = ++runnerJournalStatuses.request;
+  clearTimeout(runnerJournalStatuses.timer);
+  const people = runnerPeople.view?.people ?? [];
+  const rows = [...$("#runner-people").children];
+  await Promise.all(people.map(async (person, index) => {
+    if (!person.ready) return;
+    let status = null;
+    try {
+      const response = await fetch(`/v1/runner/journal/status?caseId=${encodeURIComponent(person.caseId)}`, {
+        headers: { accept: "application/json" }, referrerPolicy: "same-origin", cache: "no-store"
+      });
+      if (response.ok) status = await response.json();
+    } catch { /* the next status check can recover */ }
+    if (request !== runnerJournalStatuses.request) return;
+    const target = rows[index]?.querySelector(".runner-person-journal-progress");
+    if (target && target.dataset.status !== JSON.stringify(status)) {
+      appendRunnerReadingStatus(target, person, status);
+      target.dataset.status = JSON.stringify(status);
+    }
+  }));
+  if (request === runnerJournalStatuses.request && !$("#people").hidden) {
+    runnerJournalStatuses.timer = setTimeout(() => { void loadRunnerJournalStatuses(); }, 2000);
+  }
+}
+
 function appendRunnerJournalActions(actions, person) {
   if (!canAddRunnerJournal(person)) return;
   const add = document.createElement("button");
@@ -1017,6 +1159,9 @@ function renderRunnerPeople() {
     }
     appendRunnerJournalActions(actions, person);
     if (actions.childElementCount) item.append(actions);
+    const journalProgress = document.createElement("div");
+    journalProgress.className = "runner-person-journal-progress";
+    item.append(journalProgress);
     return item;
   }));
 }
@@ -1037,6 +1182,7 @@ async function loadRunnerPeople() {
     void clearRunnerJournal();
   }
   renderRunnerPeople();
+  if (runnerTrial.journalReadingAvailable) void loadRunnerJournalStatuses();
 }
 
 function openRunnerConsentForm(person) {
@@ -1144,6 +1290,7 @@ function initRunnerPeople({ afterChange = () => {} } = {}) {
     void uploadRunnerJournal(file);
   });
   $("#runner-journal-date-order").addEventListener("change", renderRunnerJournalPreview);
+  $("#runner-journal-read").addEventListener("click", () => { void startRunnerJournalReading(); });
   $("#runner-journal-cancel").addEventListener("click", () => { void cancelRunnerJournal(); });
   $("#runner-add-client").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -2110,6 +2257,8 @@ async function checkHealth() {
     applyRunnerKeptPlan(health.runnerKeptPlan === "on");
     applyRunnerFeedbackLink(health.runnerFeedbackLink === "on" ? health.feedbackPageUrl : null);
     applyRunnerLauncher(runnerLauncherState(health));
+    runnerTrial.journalReadingAvailable = health.runnerJournalReading === true;
+    runnerTrial.journalReadingWithClaude = health.runnerArrangement?.writer?.length === 1 && health.runnerArrangement.writer[0] === "claude";
     state.privateStorageMode = health.privateCaseStorage?.available ? "encrypted" : "session_only";
     // With the trial on, the page doesn't take a case from /health (the design for clients, point 3): it asks which cases it may
     // use, takes the owner's own when that is the only one, and otherwise waits for the owner to pick; the pick brings back that

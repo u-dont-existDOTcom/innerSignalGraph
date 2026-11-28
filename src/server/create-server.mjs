@@ -38,6 +38,7 @@ import { summarizeTrackerWindow } from "../case-state/tracker.mjs";
 import { createPrivateTherapyModelRuntime } from "../supervisor/private-therapy-model-runtime.mjs";
 import { createPrivateTherapyTurnController } from "../supervisor/private-therapy-turn-controller.mjs";
 import { createPrivateSupervisorDraftService } from "../supervisor/private-supervisor-draft.mjs";
+import { JOURNAL_READING_STATUS } from "../runner-trial/journal-reading-jobs.mjs";
 import { JOURNAL_UPLOAD_LIMIT, JOURNAL_UPLOAD_STATUS } from "../runner-trial/journal-previews.mjs";
 import { createRunnerTrialController, isRunnerEventHub, runnerEventLine } from "../runner-trial/trial-controller.mjs";
 import { loadRunnerRules } from "../runner-trial/released-rules.mjs";
@@ -231,20 +232,21 @@ async function readJson(req, maxBytes = 2_000_000) {
 // authorization; a request that carries its own bearer token is an authenticated agent acting for someone, which does not make
 // it the owner.
 const SUPERVISOR_PATH = /^\/v1\/case\/supervisor\/(prepare|submit|export|report-sent)$/u;
-const RUNNER_PAGE_ROUTES = new Set(["/v1/runner/clients", "/v1/runner/people", "/v1/runner/log", "/v1/runner/turn-details", "/v1/runner/reconcile", "/v1/case/delete", "/v1/runner/kept-plan/delete"]);
-const RUNNER_PAGE_GETS = Object.freeze(["/v1/runner/clients", "/v1/runner/people", "/v1/runner/log", "/v1/runner/turn-details"]);
+const RUNNER_PAGE_ROUTES = new Set(["/v1/runner/clients", "/v1/runner/people", "/v1/runner/journal/status", "/v1/runner/log", "/v1/runner/turn-details", "/v1/runner/reconcile", "/v1/case/delete", "/v1/runner/kept-plan/delete"]);
+const RUNNER_PAGE_GETS = Object.freeze(["/v1/runner/clients", "/v1/runner/people", "/v1/runner/journal/status", "/v1/runner/log", "/v1/runner/turn-details"]);
 // The page's Restart and Stop (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, sections 4.1 and 10), each
 // a JSON object of at most this many bytes that confirms it.
 const RUNNER_CONTROL_ROUTES = Object.freeze({ "/v1/runner/restart": "restart", "/v1/runner/stop": "stop" });
 const RUNNER_CONTROL_BODY_LIMIT = 1024;
 const JOURNAL_PREVIEW_ROUTE = "/v1/runner/journal/preview";
 const RUNNER_JOURNAL_STEP_ROUTES = Object.freeze(["/v1/runner/people/add", "/v1/runner/consent", JOURNAL_PREVIEW_ROUTE,
-  "/v1/runner/journal/cancel", "/v1/runner/journal/copy-key"]);
+  "/v1/runner/journal/cancel", "/v1/runner/journal/copy-key", "/v1/runner/journal/read", "/v1/runner/journal/read/stop", "/v1/runner/journal/copy"]);
 // What the page is told while it can't restart or stop, in fixed words.
 const RUNNER_BUSY_WORDS = "Restart and Stop wait while a reply is being written or a case is being deleted: try again when it has finished.";
 const RUNNER_STARTED_FROM_TERMINAL_WORDS = "This runner was started from a terminal: restart or stop it there.";
 const RUNNER_STATUS = Object.freeze({
   ...JOURNAL_UPLOAD_STATUS,
+  ...JOURNAL_READING_STATUS,
   RUNNER_BODY_TOO_LARGE: 413,
   RUNNER_CLOSING: 503,
   RUNNER_CASE_UNKNOWN: 404,
@@ -462,7 +464,7 @@ async function readRunnerBytes(req, res, limit, signal) {
   return body;
 }
 
-export function createInnerSignalServer({ config, providers, privateCaseStore = null, privateCaseAccessService = null, privateAuthContext = null, privateCaseAuthContexts = new Map(), privateTherapyController = null, privateSupervisorService = null, runnerTrialEvents = null, runnerTrialSettings = null, runnerLauncher = null, createJournalStepAccess = null }) {
+export function createInnerSignalServer({ config, providers, privateCaseStore = null, privateCaseAccessService = null, privateAuthContext = null, privateCaseAuthContexts = new Map(), privateTherapyController = null, privateSupervisorService = null, runnerTrialEvents = null, runnerTrialSettings = null, runnerLauncher = null, createJournalStepAccess = null, workerForReading = null }) {
   const privateCaseSource = privateCaseAccessService ?? privateCaseStore;
   // The runner trial (INNER_SIGNAL_RUNNER_TRIAL): its controller and the hub that carries its events to the page. A caller that
   // brings its own controller (the loopback launcher, which shares one between its listeners, or a test) brings the hub too.
@@ -475,7 +477,7 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
       if (typeof privateTherapyController.authorizeTurn !== "function") throw new RuntimeError("A runner trial controller needs its turn authorization.", { code: "BAD_CONFIG" });
       runnerTrial = { controller: privateTherapyController, events: runnerTrialEvents };
     } else {
-      runnerTrial = createRunnerTrialController({ privateCaseSource, config, clientCaseIds: [...privateCaseAuthContexts.keys()], createJournalStepAccess });
+      runnerTrial = createRunnerTrialController({ privateCaseSource, config, clientCaseIds: [...privateCaseAuthContexts.keys()], createJournalStepAccess, workerForReading });
     }
   }
   const automaticPrivateTherapy = runnerTrial?.controller ?? privateTherapyController ?? (privateCaseSource
@@ -606,6 +608,7 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           // Whether the page's Restart and Stop work: "on" when the icon's launcher started this server and it takes work, "restarting"
           // or "stopping" once one was asked of it, and "off" with the trial off or for a runner started from a terminal.
           runnerLauncher: launcherState(),
+          ...(runnerEvents && automaticPrivateTherapy?.journalSteps ? { runnerJournalReading: true } : {}),
           // The trial's arrangement, for the page's badge: the writer's and the checkers' modes and the providers of the readers, the
           // writer and the checkers. Null with the trial off, or when a controller was brought in without its settings.
           runnerArrangement: runnerEvents ? runnerArrangementView : null,
@@ -733,7 +736,12 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
         const action = RUNNER_CONTROL_ROUTES[url.pathname];
         if (input.confirmed !== true) return send(res, 400, { error: action === "stop" ? "Confirm to stop the runner." : "Confirm to restart the runner.", code: "VALIDATION_ERROR" });
         if (!launcherLink) return send(res, 409, { error: RUNNER_STARTED_FROM_TERMINAL_WORDS, code: "RUNNER_STARTED_FROM_TERMINAL" });
+        const steps = automaticPrivateTherapy?.journalSteps;
+        if (steps && !(await steps.pauseForClosing(action))) {
+          return send(res, 409, { error: "The runner is already restarting or stopping.", code: "RUNNER_CLOSING" });
+        }
         const closed = workGate.close(action);
+        if (!closed.closed) steps?.reopen();
         if (!closed.closed && closed.reason === "busy") {
           const error = closed.running.includes("copy") ? "Restart and Stop wait while a journal copy is being imported." : RUNNER_BUSY_WORDS;
           return send(res, 409, { error, code: "RUNNER_BUSY", running: [...closed.running] });
@@ -742,6 +750,7 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
         try { await launcherLink.ask(action); } catch {
           // Nothing was asked of the launcher, so the runner goes on taking work.
           workGate.reopen();
+          steps?.reopen();
           return send(res, 503, { error: "The launcher couldn't be reached: nothing was restarted or stopped.", code: "RUNNER_LAUNCHER_UNREACHABLE" });
         }
         return send(res, 202, { action, accepted: true });
@@ -804,6 +813,10 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           return send(res, 200, await steps.cancel({ caseId, previewId: input.previewId, uploadId: input.uploadId }));
         }
         if (url.pathname === "/v1/runner/journal/copy-key") return send(res, 200, await steps.copyKey({ caseId }));
+        if (url.pathname === "/v1/runner/journal/read") return send(res, 202, await steps.read({ caseId, previewId: input.previewId,
+          dateOrder: input.dateOrder, confirmed: input.confirmed, mode: input.mode }));
+        if (url.pathname === "/v1/runner/journal/read/stop") return send(res, 200, await steps.stopReading({ caseId }));
+        if (url.pathname === "/v1/runner/journal/copy") return send(res, 202, await steps.copy({ caseId }));
         const recorded = await steps.recordConsent({ caseId, action: input.action, parts: input.parts, words: input.words ?? null, revision: input.revision ?? null });
         return send(res, 200, { caseId, changed: recorded.changed });
       }
@@ -828,7 +841,7 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           const passed = new Set();
           for (const client of clients) {
             if (!granted.includes(client.case_id) || client.journal.corpus_id === null) continue;
-            const receipt = await readColdTestReceipt(trialDir, client.case_id);
+            const receipt = await readColdTestReceipt(trialDir, client.case_id, client.journal.corpus_id);
             // One of another rule, or an earlier test's that names none, opens nothing (clients.mjs).
             if (receipt?.rule === COLD_TEST_RULE.version && receipt.corpus_id === client.journal.corpus_id) passed.add(client.case_id);
           }
@@ -840,6 +853,14 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           const steps = automaticPrivateTherapy.journalSteps ?? null;
           if (!steps) return send(res, 404, { error: "Not found" });
           return send(res, 200, await steps.people());
+        }
+        if (url.pathname === "/v1/runner/journal/status") {
+          const steps = automaticPrivateTherapy.journalSteps;
+          if (!steps) return send(res, 404, { error: "Not found" });
+          res.setHeader("Cache-Control", "no-store");
+          if (Object.hasOwn(req.headers, "authorization")) throw supervisorError("SUPERVISOR_ORIGIN_REFUSED", "This action is only available from the application on this machine.");
+          if (url.searchParams.getAll("caseId").length !== 1) throw supervisorError("VALIDATION_ERROR", "Choose one case.");
+          return send(res, 200, await steps.status({ caseId: readCaseId(url.searchParams.get("caseId")) }));
         }
         const input = req.method === "GET" ? { caseId: url.searchParams.get("caseId") } : await readSupervisorBody(req);
         // A malformed or missing case id on the Details route gets the same fixed not-found as a malformed turn (Codex's review 5).

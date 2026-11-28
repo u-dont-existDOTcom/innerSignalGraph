@@ -6,6 +6,10 @@ Therapy skill 0.2.9 was released on `stable` at `4ee14ebd9` (pull request 251; b
 
 **The host's older rollback images are gone, cause unknown:** 0.2.9's `check` found 0.2.8's rollback image (the 0.2.7 one) gone with the older ones, so 0.2.8's own rollback no longer works; that Coolify's image cleanup removed them is a guess, not checked. Before the activation the running 0.2.8 image was saved to `/srv/inner-signal-private/rollback-images/inner-signal-hosted-mcp-0.2.8-263c1897a89a.tar` on the host (sha256 `6e5376017d9a…`). To roll 0.2.9 back if `rollback-before-0.2.9` is gone too: `sudo docker load -i` that file, `sudo docker image tag inner-signal-hosted-mcp:stable-therapy-0.2.8-2604d23e inner-signal-hosted-mcp:rollback-before-0.2.9`, then the 0.2.9 script's `rollback` (the record has the whole command). Before the next activation, save the running image the same way.
 
+## Runner trial reading and first file copy, stage 3 of 3 — 28 November 2026
+
+Draft pull request 256, local branch `claude/runner-journal-steps-20261128`. The People tab starts, pauses and resumes the encrypted reading with version 2 consent. `journal-reading.mjs` pins the two import roles to sealed Codex and signs their receipts. `journal-reading-jobs.mjs` verifies receipts and stored pages before publication, checks every passage through the session-use reader, and names the copy last. File copies of clients and the owner need a matching cold-test receipt. Evidence is in `tests/runner-journal-steps.test.mjs`. Next is Claude's final review. Pull request 4 owns Add more, pending-copy promotion, and the cold test from the page.
+
 ## Runner trial journal upload and preview, stage 2 of 3 — 28 November 2026
 
 - The People tab accepts PDF, UTF-8 text or Markdown, Word, and sealed server copies. The file preview is local and in memory for at most 15 minutes. Sealed imports reuse the checked import under a one-time grant and need a cold-test pass before session use. Design 4.4–4.5 and the stage 2 plan set the limits.

@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
 import { hasSealedJournalCopyPrefix } from "../journal-import/sealed-copy-format.mjs";
-import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, clientJournalFolder, journalConsentCurrent,
+import { clientJournalFolder, journalConsentCurrent, removeColdTestReceipts,
   readReadingHeldBack, readRunnerClients, RUNNER_CLIENTS_FILE, runnerListEntry, syncFolder, writeRunnerClients } from "./clients.mjs";
 import { ensureJournalCopyKeyLocked, readJournalCopyKey } from "./journal-server-copy.mjs";
 
@@ -40,6 +40,7 @@ export const JOURNAL_UPLOAD_STATUS = Object.freeze({
   RUNNER_JOURNAL_CONSENT_WORDS: 409,
   RUNNER_JOURNAL_PREVIEWS_FULL: 409,
   RUNNER_JOURNAL_UPLOAD_BUSY: 409,
+  RUNNER_JOURNAL_READING_BUSY: 409,
   RUNNER_JOURNAL_UPLOAD_CANCELLED: 409,
   RUNNER_JOURNAL_FILE_OTHER_CASE: 409,
   RUNNER_JOURNAL_BASE_CHANGED: 409,
@@ -80,7 +81,7 @@ const newest = (entry) => entry.journal.pending_corpus_id ?? entry.journal.corpu
 
 export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, track, inQueue, inRollback, check, grantFor,
   createStepAccess, parseFile = async (input) => (await import("../journal-import/parsers/index.mjs")).parseSourceFile(input),
-  runCopy = (operation) => operation(), now = Date.now }) {
+  runCopy = (operation) => operation(), readingBusy = () => false, now = Date.now }) {
   const slots = new Map();
   const active = new Set();
   const requests = new Map();
@@ -161,6 +162,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
       return operation(state);
     }, { lock: true });
     function checkSource({ list, found }) {
+      if (readingBusy(ticket.caseId) || found.entry.journal.reading) throw error("RUNNER_JOURNAL_READING_BUSY", "Cancel the reading before importing a server copy.");
       if (entries(list).some((person) => person.case_id !== ticket.caseId && person.journal.source_sha256 === source)) {
         throw error("RUNNER_COPY_SOURCE_IN_USE", "This server journal was already copied for another person, or a copy of it was begun.");
       }
@@ -170,13 +172,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
       }
     }
     const folder = clientJournalFolder(trialDir, ticket.caseId);
-    async function clearColdTest() {
-      for (const name of [COLD_TEST_RECEIPT_FILE, COLD_TEST_ATTEMPT_FILE]) {
-        guard();
-        await fs.unlink(path.join(folder, name)).catch((failure) => { if (failure?.code !== "ENOENT") throw failure; });
-      }
-      await syncFolder(folder);
-    }
+    const clearColdTest = () => removeColdTestReceipts(folder, guard);
 
     const stagingManifest = `sealed-import-${randomBytes(16).toString("hex")}`;
     let reserved;
@@ -246,7 +242,10 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
         // The CLI cold test takes this same lock to start and finish. Invalidate its files in the
         // naming hold, including when this import has the same corpus ID as the previous one.
         await clearColdTest();
-        await updateJournal(list, found, { ...found.entry.journal, source_sha256: source, corpus_id: imported.corpus_id }, guard, () => { kept = result; });
+        const journal = { ...found.entry.journal, source_sha256: source, corpus_id: imported.corpus_id };
+        delete journal.copy_counts;
+        delete journal.pending_corpus_id;
+        await updateJournal(list, found, journal, guard, () => { kept = result; });
         listSynced = true;
       });
       return result;

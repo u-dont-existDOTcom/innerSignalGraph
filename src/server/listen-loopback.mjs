@@ -86,6 +86,7 @@ export async function listenInnerSignalLoopback({
     runnerTrialSettings: runnerTrial?.settings ?? null,
     runnerLauncher
   };
+  await runnerTrial?.journalSteps?.sweep();
   const ipv4 = createInnerSignalServer(serverOptions);
   await listen(ipv4, port, "127.0.0.1");
   const actualPort = ipv4.address().port;

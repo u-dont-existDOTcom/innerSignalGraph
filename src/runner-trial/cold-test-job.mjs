@@ -2,7 +2,8 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
-import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, addQuestionsHeldBack, clientJournalFolder, journalConsentState, readColdTestAttempt, readColdTestMarker,
+import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, addQuestionsHeldBack, clientJournalFolder, coldTestReceiptFile, journalConsentCurrent, readColdTestAttempt, readColdTestMarker,
+  readColdTestReceipt, UPLOAD_CORPUS_ID,
   readQuestionsHeldBack, syncFolder } from "./clients.mjs";
 import { inventedJournalOpening, readQuestionPassages, writeColdQuestions } from "./cold-questions.mjs";
 import { createSealedColdTestPort, runJournalColdTest } from "./journal-cold-test.mjs";
@@ -35,11 +36,12 @@ const refuse = (reason, message) => { throw new ColdTestJobError(reason, message
 
 export const COLD_TEST_JOB_WORDS = Object.freeze({
   COLD_TEST_NO_CONSENT: "The client has no confirmed journal consent.",
+  COLD_QUESTIONS_CONSENT_WORDS: "Ask again in the new words before GPT writes this journal's cold-test questions.",
   COLD_TEST_NO_COPY: "The client has no journal copy here yet.",
   COLD_TEST_CHANGED: "The client's consent or copy changed during the cold test: it stopped, and gave no receipt.",
   COLD_TEST_MARKER_GONE: "The marker of this cold test's start is gone or can't be read: it gave no receipt. Run it again.",
   COLD_TEST_NEWER_STARTED: "A newer cold test of this copy has started, and that one decides: this one gave no receipt. If no other is running, run it again.",
-  COLD_QUESTIONS_NOT_INVENTED: "This copy's first passage, if it has one, isn't a passage a reply may quote whose words are exactly the invented-journal sentinel, so GPT's questions don't run on it: they run only on an invented journal until a consent in its new words names them. Nothing was sent, and this test gave no receipt; as at the start of any test, the receipt the copy had before it started is gone."
+  COLD_QUESTIONS_NOT_INVENTED: "This copy's first passage, if it has one, isn't a passage a reply may quote whose words are exactly the invented-journal sentinel, so GPT's questions don't run on it: this trial folder is set apart for invented journals. Nothing was sent, and this test gave no receipt; as at the start of any test, the receipt the copy had before it started is gone."
 });
 
 // A file of the client's journal folder removed (their cold-test receipt, or the marker of the test started last), and that made durable.
@@ -61,9 +63,10 @@ export async function runColdTestJob({ trialDir, findClient, readClients, underL
   questions = null, writeQuestions = null, now = () => new Date() }) {
   if ((questions === null) === (writeQuestions === null)) throw new RuntimeError("The cold test needs its questions, or a writer of them.", { code: "COLD_TEST_JOB_INVALID" });
   const attempt = randomUUID();
-  const { caseId, corpusId, run } = await underLock(async () => {
+  const { caseId, corpusId, run, consentRevision, receiptFile } = await underLock(async () => {
     const client = await findClient();
-    if (journalConsentState(client) !== "confirmed") refuse("COLD_TEST_NO_CONSENT", COLD_TEST_JOB_WORDS.COLD_TEST_NO_CONSENT);
+    if (!journalConsentCurrent(client)) refuse("COLD_TEST_NO_CONSENT", COLD_TEST_JOB_WORDS.COLD_TEST_NO_CONSENT);
+    if (writeQuestions && !journalConsentCurrent(client, { words: 2 })) refuse("COLD_QUESTIONS_CONSENT_WORDS", COLD_TEST_JOB_WORDS.COLD_QUESTIONS_CONSENT_WORDS);
     if (!client.journal.corpus_id) refuse("COLD_TEST_NO_COPY", COLD_TEST_JOB_WORDS.COLD_TEST_NO_COPY);
     const folder = clientJournalFolder(trialDir, client.case_id);
     await ensureFolder(folder, "The client's journal folder");
@@ -71,14 +74,18 @@ export async function runColdTestJob({ trialDir, findClient, readClients, underL
     const marked = await readColdTestMarker(trialDir, client.case_id);
     const started = marked?.corpus_id === client.journal.corpus_id ? marked.run + 1 : 1;
     // The receipt goes first: whatever stops the start between the two, a receipt that's there is the one the marked test gave.
-    await removeJournalFile(trialDir, client.case_id, COLD_TEST_RECEIPT_FILE);
+    const receiptFile = UPLOAD_CORPUS_ID.test(client.journal.corpus_id) ? coldTestReceiptFile(client.journal.corpus_id) : COLD_TEST_RECEIPT_FILE;
+    if (receiptFile !== COLD_TEST_RECEIPT_FILE && (await readColdTestReceipt(trialDir, client.case_id))?.corpus_id === client.journal.corpus_id) {
+      await removeJournalFile(trialDir, client.case_id, COLD_TEST_RECEIPT_FILE);
+    }
+    await removeJournalFile(trialDir, client.case_id, receiptFile);
     await writeFile(path.join(folder, COLD_TEST_ATTEMPT_FILE), `${JSON.stringify({ schema_version: 1, attempt, started_at: now().toISOString(), corpus_id: client.journal.corpus_id, run: started }, null, 2)}\n`);
-    return { caseId: client.case_id, corpusId: client.journal.corpus_id, run: started };
+    return { caseId: client.case_id, corpusId: client.journal.corpus_id, run: started, consentRevision: JSON.stringify(client.journal.consent), receiptFile };
   });
   // A test that doesn't pass leaves no receipt, unless a newer one has started: that one decides. Returns whether one has.
   const leaveNone = () => underLock(async () => {
     const marked = await readColdTestAttempt(trialDir, caseId);
-    if (marked === attempt) await removeJournalFile(trialDir, caseId, COLD_TEST_RECEIPT_FILE);
+    if (marked === attempt) await removeJournalFile(trialDir, caseId, receiptFile);
     return marked !== null && marked !== attempt;
   });
   let result, questionsReport = null;
@@ -98,7 +105,8 @@ export async function runColdTestJob({ trialDir, findClient, readClients, underL
       const tested = await published();
       const stillSo = async () => {
         const listed = (await readClients()).clients.find((entry) => entry.case_id === caseId);
-        const consented = journalConsentState(listed) === "confirmed" && listed.journal.corpus_id === corpusId;
+        const consented = journalConsentCurrent(listed, { words: writeQuestions ? 2 : 1 }) && listed.journal.corpus_id === corpusId
+          && (!writeQuestions || JSON.stringify(listed.journal.consent) === consentRevision);
         const there = consented ? await published() : null;
         if (!there || ["active_generation", "manifest_object_id", "visibility_epoch"].some((name) => there[name] !== tested?.[name])) {
           refuse("COLD_TEST_CHANGED", COLD_TEST_JOB_WORDS.COLD_TEST_CHANGED);
@@ -122,7 +130,7 @@ export async function runColdTestJob({ trialDir, findClient, readClients, underL
             if (marked === null) refuse("COLD_TEST_MARKER_GONE", COLD_TEST_JOB_WORDS.COLD_TEST_MARKER_GONE);
             refuse("COLD_TEST_NEWER_STARTED", COLD_TEST_JOB_WORDS.COLD_TEST_NEWER_STARTED);
           }
-          await writeFile(path.join(clientJournalFolder(trialDir, caseId), COLD_TEST_RECEIPT_FILE), `${JSON.stringify(result.receipt, null, 2)}\n`);
+          await writeFile(path.join(clientJournalFolder(trialDir, caseId), receiptFile), `${JSON.stringify(result.receipt, null, 2)}\n`);
         });
       }
     } finally {

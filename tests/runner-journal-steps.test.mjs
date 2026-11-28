@@ -5,6 +5,7 @@ import fsPromises from "node:fs/promises";
 import { Readable } from "node:stream";
 import { EventEmitter, once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
+import { SealedCodexWorker } from "../src/runner-trial/sealed-codex.mjs";
 import { fork } from "node:child_process";
 import * as fsSync from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -31,12 +32,15 @@ import { JOURNAL_PREVIEW_TTL_MS, JOURNAL_UPLOAD_LIMIT } from "../src/runner-tria
 import { createStoredZip } from "../src/core/zip.mjs";
 import { exportJournalCopy, journalCopyCorpusId, openJournalCopy } from "../src/journal-import/journal-copy.mjs";
 import { hasSealedJournalCopyPrefix, MAX_SEALED_BYTES } from "../src/journal-import/sealed-copy-format.mjs";
+import { readGenerationDirectory } from "../src/journal-import/graph.mjs";
+import { readReadingObject, readingEvidenceId, readingPageId, READING_RECEIPTS } from "../src/runner-trial/journal-reading.mjs";
+import { createRunnerJournalGate } from "../src/runner-trial/journal-gate.mjs";
 import { JOURNAL_GRAPH_CONTRACT } from "../src/journal-import/contracts.mjs";
 import { persistInventedJournal, inventedPages, inventedParagraphs } from "./helpers/invented-journal.mjs";
 import { clientJournalFolder, COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE } from "../src/runner-trial/clients.mjs";
 import { JOURNAL_STEP_WORDS, createRunnerJournalSteps, journalStepGrant } from "../src/runner-trial/journal-steps.mjs";
 import { recordRunnerConsentLocked } from "../src/runner-trial/people.mjs";
-import { addClient, prepareTrialFolder, runListCommand, setJournalConsent } from "../scripts/runner-trial-start.mjs";
+import { addClient, prepareTrialFolder, runListCommand, setJournalConsent, trialSettings } from "../scripts/runner-trial-start.mjs";
 import { runClientColdTest } from "../scripts/runner-trial-journal.mjs";
 
 // The journal steps' stage 1 (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, 4.1, 4.2, 4.3 and 4.10;
@@ -64,11 +68,11 @@ const unwanted = () => { throw new Error("No worker may be called here."); };
 const noWorkers = () => ({ call: unwanted });
 
 // A trial folder made the start script's way, with its clients, and the trial's controller and server over its real vault.
-async function trialServer(t, { labels = [LABEL, "Synthetic client two"], launcher = null, wrapStepAccess = (service) => service, parseFile } = {}) {
+async function trialServer(t, { labels = [LABEL, "Synthetic client two"], launcher = null, wrapStepAccess = (service) => service, parseFile, readingParser, readingWorker = { call: unwanted }, provider = "codex" } = {}) {
   const home = await tempDir(t, "runner-steps");
-  await prepareTrialFolder({ home, provider: "codex" });
+  await prepareTrialFolder({ home, provider });
   for (const label of labels) await addClient({ home, label, now: () => new Date(T0) });
-  const prepared = await prepareTrialFolder({ home, provider: "codex" });
+  const prepared = await prepareTrialFolder({ home, provider });
   const providers = await loadDevelopmentPrivateCaseProviders(prepared.credentialsPath);
   t.after(() => providers.close());
   const service = createPrivateCaseAccessService({ rootDir: providers.rootDir, authorizationProvider: providers.authorizationProvider, keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true });
@@ -85,16 +89,22 @@ async function trialServer(t, { labels = [LABEL, "Synthetic client two"], launch
     order.push("vault");
     return service.deletePrivateCase(...args);
   } } });
-  const trial = createRunnerTrialController({ privateCaseSource: source, config, clientCaseIds: [...caseAuthContexts.keys()], settings: validateRunnerTrialSettings({ writerMode: "whole", checkerMode: "whole" }), parts, workerFor: noWorkers, createJournalStepAccess: (authorizationProvider) => wrapStepAccess(createPrivateCaseAccessService({
+  const makeTrial = () => createRunnerTrialController({ privateCaseSource: source, config, clientCaseIds: [...caseAuthContexts.keys()], settings: validateRunnerTrialSettings({ ...trialSettings(provider), writerMode: "whole", checkerMode: "whole" }), parts, workerFor: noWorkers, workerForReading: readingWorker, parseJournalFile: readingParser, createJournalStepAccess: (authorizationProvider) => wrapStepAccess(createPrivateCaseAccessService({
     rootDir: providers.rootDir, authorizationProvider, keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true })) });
+  const trial = makeTrial();
   trialsOf.set(t, [...(trialsOf.get(t) ?? []), trial]);
   const controller = parseFile ? { ...trial.controller, journalSteps: createRunnerJournalSteps({ trialDir: home,
     grantedCaseIds: [...caseAuthContexts.keys()], inCaseQueue: (_id, fn) => fn(), parseFile }) } : trial.controller;
-  const server = createInnerSignalServer({ config, providers: createProviders(config), privateCaseAccessService: service, privateAuthContext: Object.freeze({ bearerToken: prepared.token }), privateCaseAuthContexts: caseAuthContexts,
-    privateTherapyController: controller, runnerTrialEvents: trial.events, ...(launcher ? { runnerLauncher: launcher } : {}) });
-  const base = localServer(t, server);
+  const makeServer = (controller, events) => createInnerSignalServer({ config, providers: createProviders(config), privateCaseAccessService: service, privateAuthContext: Object.freeze({ bearerToken: prepared.token }), privateCaseAuthContexts: caseAuthContexts,
+    privateTherapyController: controller, runnerTrialEvents: events, ...(launcher ? { runnerLauncher: launcher } : {}) });
+  const base = localServer(t, makeServer(controller, trial.events));
   return { home, prepared, trial, service, base, order, refuseNextDelete: () => { refuseNextDelete = true; }, ownCase: prepared.caseId, clientCases: Object.keys(prepared.clientTokens),
-    authFor: (caseId) => caseAuthContexts.get(caseId) ?? { bearerToken: prepared.token } };
+    authFor: (caseId) => caseAuthContexts.get(caseId) ?? { bearerToken: prepared.token },
+    freshServer() {
+      const fresh = makeTrial();
+      trialsOf.set(t, [...trialsOf.get(t), fresh]);
+      return { base: localServer(t, makeServer(fresh.controller, fresh.events)), trial: fresh };
+    } };
 }
 // The consent revision the People tab shows for a case now.
 async function revisionOf(base, caseId) {
@@ -482,6 +492,7 @@ async function peoplePage(t, { view, launcher = "on", answers = {} }) {
     AbortController,
     crypto,
     setTimeout,
+    clearTimeout,
     $: (selector) => document.querySelector(selector),
     runnerTrial: { launcher },
     fetch: async (url, init = {}) => {
@@ -1206,7 +1217,7 @@ test("a server copy imports under version 1 or 2, shows only the public key and 
   assert.equal((await upload(s.base, c, "sealed", await first(cKey))).status, 200);
 });
 
-test("People uploads bytes without a filename, shows both date orders and the disabled reading, and cancels by case and id", async (t) => {
+test("People uploads bytes without a filename, shows both date orders and enables the reading, and cancels by case and id", async (t) => {
   const stats = (day) => ({ entries: 3, passages: 6, undatedEntries: 1, firstDate: day, lastDate: day, writingDays: 1,
     ambiguousDates: 1, outOfOrder: 0, addMore: null, questionFloorMet: false,
     reading: { pages: 1, unreadablePages: 0, heldBackPages: 0, calls: 2, minimumSeconds: 30, maximumSeconds: 90 } });
@@ -1244,9 +1255,13 @@ test("People uploads bytes without a filename, shows both date orders and the di
   order.dispatchEvent(new p.document.defaultView.Event("change"));
   assert.match(counts.textContent, /2020-03-04/u);
   const read = p.document.querySelector("#runner-journal-read");
-  assert.equal(read.disabled, true);
+  assert.equal(read.disabled, false);
   assert.equal(read.hidden, false);
-  assert.match(p.document.querySelector("#runner-journal-preview").textContent, /Comes with the next build/u);
+  p.page.confirm = false;
+  read.click();
+  assert.match(p.asked.at(-1), /whole journal goes to OpenAI, page by page.*signed-in Codex on your ChatGPT plan/su);
+  assert.equal(p.fetched.some(({ url }) => url === "/v1/runner/journal/read"), false);
+  p.page.confirm = true;
   p.document.querySelector("#runner-journal-cancel").click();
   assert.equal(p.document.querySelector("#runner-journal-preview").hidden, false);
   assert.deepEqual(JSON.parse(p.fetched.find(({ url }) => url === cancelRoute).body), { caseId: CASE_A, previewId });
@@ -1632,4 +1647,569 @@ test("Delete stops a sealed import between its first and second encrypted chunks
     intercepted.mock.restore();
     if (deletion) assert.equal((await deletion).status, 200);
   }
+});
+
+const READ = "/v1/runner/journal/read";
+const STATUS = "/v1/runner/journal/status";
+const COPY = "/v1/runner/journal/copy";
+const miniature = (number) => `March ${number}, 2020\n\nReadingzorb number ${number} keeps an invented yellow lantern.`;
+const pdfFixture = (texts, pictures = []) => ({
+  source: { format: "pdf", mime_type: "application/pdf", byte_length: 16 },
+  pages: texts.map((_text, i) => ({ disposition: "readable", image_inventory: pictures.includes(i + 1) ? [{}] : [] })),
+  representations: texts.map((text, i) => ({ representation_id: `synthetic:${i}`, text }))
+});
+const sourceResult = (packet, mark = []) => ({
+  reading: {
+    schema_version: "1.0", page: packet.page, source_page_sha256: packet.source_page_sha256,
+    source_read_complete: true, reviewed_modalities: "text", source_specific_understanding: "An invented observation.",
+    exact_source_anchors: [{ exact_text: packet.text.trim().split("\n").at(-1), occurrence: null }],
+    source_findings: [{ statement: "An invented lantern.", required_qualifiers: [], anchor_indices: [0] }]
+  },
+  dying_mark: mark
+});
+const synthesisResult = (packet) => ({
+  schema_version: "1.0", provisional_longitudinal_summary: "An invented summary.", known_vs_new_reconciled: true,
+  longitudinal_counterexamples_checked: true, meaningful_changes: [],
+  source_evidence_refs: packet.observations.length ? packet.observations.map(({ evidence_ref }) => evidence_ref)
+    : packet.prior_summaries.flatMap(({ source_evidence_refs }) => source_evidence_refs)
+});
+function readingWorker(respond = (_packet, result) => result) {
+  const calls = [];
+  let active = 0;
+  return {
+    calls,
+    async call(input) {
+      await input.beforeSend();
+      assert.equal(++active, 1, "reading calls are serial");
+      try {
+        const packet = JSON.parse(input.user);
+        calls.push({ packet, input });
+        const value = await respond(packet, packet.page ? sourceResult(packet) : synthesisResult(packet), input);
+        return { value, receipt: { provider: "openai", model: "stand-in", session_id: String(calls.length) } };
+      } finally { active -= 1; }
+    }
+  };
+}
+
+async function journalStatus(s, caseId, headers = {}) {
+  const response = await request(`${s.base}${STATUS}?caseId=${caseId}`, { headers: { origin: s.base, ...headers } });
+  return { status: response.status, cache: response.headers.get("cache-control"), body: await response.json() };
+}
+
+async function waitJournal(s, caseId, predicate) {
+  let status;
+  for (let i = 0; i < 500; i += 1) {
+    status = (await journalStatus(s, caseId)).body;
+    if (predicate(status)) return status;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail(`Journal did not reach expected state: ${JSON.stringify(status)}`);
+}
+
+async function previewAndRead(s, caseId, bytes = Buffer.from("%PDF-invented-1"), kind = "pdf", dateOrder = "day_first") {
+  const answer = await upload(s.base, caseId, kind, bytes);
+  const preview = await answer.json();
+  assert.equal(answer.status, 200, JSON.stringify(preview));
+  const started = await post(s.base, READ, { caseId, dateOrder, previewId: preview.previewId, confirmed: true });
+  assert.equal(started.status, 202, JSON.stringify(started.json));
+  return preview;
+}
+
+async function stepAccess(t, s, caseId, step = "copy") {
+  const providers = await loadDevelopmentPrivateCaseProviders(s.prepared.credentialsPath);
+  t.after(() => providers.close());
+  const grant = journalStepGrant(caseId, step);
+  return { service: createPrivateCaseAccessService({ rootDir: providers.rootDir, authorizationProvider: grant.authorizationProvider,
+    keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true }), auth: grant.authContext, root: providers.rootDir };
+}
+
+async function journalOf(s, caseId) {
+  const list = await readRunnerClients(s.home);
+  return list.own_journal?.case_id === caseId ? list.own_journal : list.clients.find((item) => item.case_id === caseId)?.journal;
+}
+
+test("stage 3: the sealed reading sees only page and journal-only summary packets, and a verified copy waits for its cold test", { timeout: 15_000 }, async (t) => {
+  const firstPage = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const worker = readingWorker(async (packet, result) => {
+    if (packet.page === 1) { firstPage.resolve(); await release.promise; result.dying_mark = [0]; }
+    if (packet.page === 2) delete result.dying_mark;
+    if (packet.page === 3) result.dying_mark = [99];
+    return result;
+  });
+  const sources = Array.from({ length: 13 }, (_, i) => miniature(i + 1));
+  const s = await trialServer(t, { readingParser: async () => pdfFixture(sources), readingWorker: worker, provider: "claude" });
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const bytes = Buffer.from("%PDF-Planted-Original-Bytes-Never-Archived");
+  const response = await upload(s.base, caseId, "pdf", bytes);
+  const preview = await response.json();
+  assert.equal(worker.calls.length, 0);
+  assert.doesNotMatch(JSON.stringify(preview), /Readingzorb/u);
+  const payload = { caseId, previewId: preview.previewId, dateOrder: "day_first", confirmed: true };
+  assert.equal((await post(s.base, READ, { ...payload, confirmed: false })).status, 400);
+  await setWords(s.home, stampConsent(1));
+  assert.equal((await post(s.base, READ, payload)).json.code, "RUNNER_JOURNAL_CONSENT_WORDS");
+  assert.equal((await journalStatus(s, caseId, { origin: "http://another.example" })).status, 403);
+  assert.equal((await journalStatus(s, caseId, { authorization: "Bearer invented" })).status, 403);
+  assert.equal((await journalStatus(s, CASE_A)).status, 404);
+  await setWords(s.home, stampConsent(2));
+  assert.equal((await post(s.base, READ, payload)).status, 202);
+  await firstPage.promise;
+  const reading = (await journalOf(s, caseId)).reading;
+  const access = await stepAccess(t, s, caseId);
+  const status = await journalStatus(s, caseId);
+  assert.equal(status.cache, "no-store");
+  assert.equal(status.body.reading.page, 1);
+  assert.equal(status.body.copy, null);
+  assert.equal((await post(s.base, COPY, { caseId })).json.code, "RUNNER_JOURNAL_READING_BUSY");
+  await access.service.withJournalCorpus(caseId, reading.corpus_id, {}, async ({ corpusStore, reference }) => {
+    assert.equal(reference.active_generation, null);
+    for (const [i, source] of sources.entries()) assert.equal((await readReadingObject(corpusStore, readingPageId(i + 1))).text, source);
+    assert.equal(await readReadingObject(corpusStore, READING_RECEIPTS), null);
+  }, access.auth);
+  const keyPath = path.join(clientJournalFolder(s.home, caseId), "reading-key.json");
+  assert.equal((await fs.stat(keyPath)).mode & 0o777, 0o600);
+  const dir = privateJournalCorpusDirectory({ rootDir: access.root, caseId, corpusId: reading.corpus_id });
+  for (const name of await fs.readdir(dir)) assert.doesNotMatch(await fs.readFile(path.join(dir, name), "utf8"), /Readingzorb/u);
+  release.resolve();
+  const finished = await waitJournal(s, caseId, ({ copy }) => Boolean(copy));
+  assert.deepEqual(finished.copy, { state: "copied", pages: 13, passages: 26, tested: false });
+  assert.doesNotMatch(JSON.stringify([status, finished]), /Readingzorb|Quillabrandt|journal-upload-|reading-[a-f0-9]{32}/u);
+  const kept = await journalOf(s, caseId);
+  assert.equal(kept.reading, undefined);
+  assert.deepEqual(kept.uploads, [createHash("sha256").update(bytes).digest("hex")]);
+  const pagePackets = worker.calls.filter(({ packet }) => packet.page);
+  assert.deepEqual(pagePackets.map(({ packet }) => packet.text), sources);
+  const common = ["protocol_version", "output_schema_id", "assigned_core_ids", "source_locators", "expected_generation", "controller_provenance_tag", "grant_purpose"];
+  for (const { packet, input } of pagePackets) {
+    assert.deepEqual(Object.keys(packet), [...common, "page", "source_page_sha256", "text", "required_modalities"]);
+    assert.equal(packet.expected_generation, reading.token);
+    assert.equal(packet.source_page_sha256, createHash("sha256").update(packet.text).digest("hex"));
+    assert.equal(packet.required_modalities, "text");
+    assert.doesNotMatch(input.user, new RegExp(`${caseId}|${reading.corpus_id}|Quillabrandt|Planted-Original-Bytes`, "u"));
+  }
+  const summaries = worker.calls.filter(({ packet }) => !packet.page);
+  assert.equal(summaries.length, 3);
+  assert.deepEqual(summaries.map(({ packet }) => [packet.observations.length, packet.prior_summaries.length]), [[12, 0], [1, 0], [0, 2]]);
+  for (const { packet, input } of summaries) {
+    assert.deepEqual(Object.keys(packet), [...common, "observations", "prior_summaries", "known_state", "review_scope"]);
+    assert.deepEqual(packet.known_state, { source_scope: "journal_only", known_vs_new_scope: "imported_journal_only", case_history_comparison: "pending_separate_authorized_step" });
+    assert.doesNotMatch(input.user, /exact_source_anchors|Readingzorb|Quillabrandt/u);
+  }
+  await access.service.withJournalCorpus(caseId, kept.corpus_id, {}, async ({ corpusStore, reference }) => {
+    const manifest = await corpusStore.readJsonObject({ objectId: reference.manifest_object_id });
+    assert.match(manifest.generation, /:quotes:quote-index-v4-day-first$/u);
+    assert.deepEqual(manifest.permitted_uses, ["organize_search", "session_use"]);
+    assert.deepEqual((await readGenerationDirectory(manifest, corpusStore)).archives, []);
+    for (const name of ["quote_meta", "quote_months", "quote_terms", "reading_terms", "reading_meta"]) assert.ok(manifest.indexes[name].length, name);
+    assert.ok((await readReadingObject(corpusStore, READING_RECEIPTS)).transitions.every(({ receipt }) => /^[a-f0-9]{64}$/u.test(receipt.attestation_hmac_sha256)));
+    const marks = await Promise.all([1, 2, 3].map(async (page) => (await readReadingObject(corpusStore, readingEvidenceId(page))).dying_mark));
+    assert.deepEqual(marks, [[{ start_byte: sources[0].indexOf("Readingzorb"), end_byte: Buffer.byteLength(sources[0]) }], null, null]);
+  }, access.auth);
+  const gate = createRunnerJournalGate({ trialDir: s.home, caseAccessService: access.service, readerFor: unwanted });
+  assert.equal((await gate.freezeResponseEvidenceJournal({ caseId, authContext: access.auth })).omissions[0].reason, "cold_test_receipt_missing");
+});
+
+test("stage 3: retry only absent evidence or a timed-out page, and hold refused passages across another upload", { timeout: 10_000 }, async (t) => {
+  const byPage = new Map();
+  const worker = readingWorker((packet, result) => {
+    if (!packet.page) return result;
+    const call = (byPage.get(packet.page) ?? 0) + 1;
+    byPage.set(packet.page, call);
+    if (packet.page === 1) return { reading: { malformed: true } };
+    if (packet.page === 2 && call === 1) return { ...result, reading: { ...result.reading, exact_source_anchors: [{ exact_text: "absent", occurrence: null }] } };
+    if (packet.page === 3 && call === 1) throw Object.assign(new Error("invented timeout with Readingzorb words"), { code: "TIMEOUT" });
+    if (packet.page === 6) throw Object.assign(new Error("invented refusal"), { code: "REFUSED" });
+    return result;
+  });
+  let sources = [miniature(1), miniature(2), miniature(3), miniature(4), "", miniature(6)];
+  let pictures = [4];
+  const s = await trialServer(t, { readingParser: async () => pdfFixture(sources, pictures), readingWorker: worker });
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  await previewAndRead(s, caseId);
+  const pending = await waitJournal(s, caseId, ({ reading }) => reading?.state === "pending");
+  assert.deepEqual(pending.reading.pending.map(({ page, reason, retryable }) => [page, reason, retryable]), [
+    [1, "reader_output_invalid", false], [2, "reader_evidence_invalid", true], [3, "reader_unavailable", true],
+    [4, "visual_pending", false], [5, "source_unavailable", false], [6, "tool_refused", false]
+  ]);
+  assert.equal((await post(s.base, COPY, { caseId })).json.code, "RUNNER_JOURNAL_READING_NOT_COMPLETE");
+  assert.equal((await post(s.base, READ, { caseId, mode: "again" })).status, 202);
+  await waitJournal(s, caseId, ({ reading }) => reading?.state === "pending" && reading.read === 2);
+  assert.deepEqual([...byPage], [[1, 3], [2, 2], [3, 2], [6, 1]]);
+  const file = path.join(clientJournalFolder(s.home, caseId), "reading-held-back.json");
+  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  assert.doesNotMatch(await fs.readFile(file, "utf8"), /Readingzorb/u);
+  assert.equal((await post(s.base, cancelRoute, { caseId })).status, 200);
+  sources = ["An unrelated invented passage.\n\n" + miniature(1).split("\n").at(-1)];
+  pictures = [];
+  const count = worker.calls.length;
+  await previewAndRead(s, caseId, Buffer.from("%PDF-invented-2"));
+  await waitJournal(s, caseId, ({ reading }) => reading?.state === "pending");
+  assert.equal(worker.calls.length, count, "a refused sentence with a different page digest was held back");
+});
+
+test("stage 3: Stop ends an attempt and Restart pauses it before closing admissions", { timeout: 12_000 }, async (t) => {
+  const pageTwo = Promise.withResolvers();
+  const late = Promise.withResolvers();
+  const rerun = Promise.withResolvers();
+  const restartCanFinish = Promise.withResolvers();
+  t.after(() => { late.resolve(); restartCanFinish.resolve(); });
+  const launched = [];
+  const calls = [];
+  const worker = {
+    async call(input) {
+      await input.beforeSend();
+      const packet = JSON.parse(input.user);
+      calls.push(packet.page ?? "summary");
+      if (packet.page === 2 && calls.length === 2) {
+        pageTwo.resolve(input.signal);
+        await late.promise; // Deliberately returns an answer after the abort.
+      } else if (packet.page === 2) {
+        rerun.resolve(input.signal);
+        await restartCanFinish.promise;
+      }
+      return { value: packet.page ? sourceResult(packet) : synthesisResult(packet),
+        receipt: { provider: "openai", model: "stand-in", session_id: "invented" } };
+    }
+  };
+  const s = await trialServer(t, { readingParser: async () => pdfFixture([miniature(1), miniature(2), miniature(3)]), readingWorker: worker,
+    launcher: { ask: async (action) => { launched.push(action); throw new Error("invented launcher failure"); } } });
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  await previewAndRead(s, caseId);
+  const firstSignal = await pageTwo.promise;
+  assert.equal((await post(s.base, `${READ}/stop`, { caseId })).status, 200);
+  assert.equal(firstSignal.aborted, true);
+  assert.equal((await post(s.base, READ, { caseId })).status, 202);
+  const secondSignal = await rerun.promise;
+  late.resolve();
+  const restarting = post(s.base, "/v1/runner/restart", { confirmed: true });
+  await once(secondSignal, "abort");
+  assert.deepEqual(launched, []);
+  assert.equal((await post(s.base, READ, { caseId })).json.code, "RUNNER_CLOSING");
+  restartCanFinish.resolve();
+  assert.equal((await restarting).status, 503);
+  const paused = await waitJournal(s, caseId, ({ reading }) => reading?.state === "stopped");
+  assert.equal(paused.reading.read, 1);
+  assert.deepEqual(calls, [1, 2, 2]);
+  const fresh = s.freshServer();
+  assert.equal((await journalStatus(fresh, caseId)).body.reading.state, "stopped");
+  assert.deepEqual(calls, [1, 2, 2], "a fresh service does not resume on its own");
+  assert.equal((await post(fresh.base, READ, { caseId })).status, 202);
+  await waitJournal(fresh, caseId, ({ copy }) => Boolean(copy));
+  assert.deepEqual(calls, [1, 2, 2, 2, 3, "summary"]);
+  assert.deepEqual(launched, ["restart"]);
+});
+
+test("stage 3: a prepublication write can be retried without a model, while forged, stale or missing receipts and changed stored page bytes block generation", { timeout: 18_000 }, async (t) => {
+  for (const fault of ["forged", "stale", "missing", "bytes", "prepublication"]) {
+    await t.test(fault, async (t) => {
+      let tamper = true;
+      let builds = 0;
+      const worker = readingWorker();
+      const s = await trialServer(t, {
+        readingParser: async () => pdfFixture([miniature(1)]), readingWorker: worker,
+        wrapStepAccess: (service) => Object.create(service, { withJournalCorpus: { value: async (...args) => {
+          const fn = args[3];
+          args[3] = (state) => fn({ ...state, corpusStore: {
+            ...state.corpusStore,
+            async readJsonObject(input) {
+              const value = await state.corpusStore.readJsonObject(input);
+              if (tamper && worker.calls.some(({ packet }) => !packet.page) && args[2].requiredScope === "case:write") {
+                if (input.objectId === READING_RECEIPTS) {
+                  if (fault === "forged") value.transitions[2].receipt.attestation_hmac_sha256 = "0".repeat(64);
+                  if (fault === "stale") value.generation = "reading-" + "1".repeat(32);
+                  if (fault === "missing") throw Object.assign(new Error("synthetic disappearance"), { code: "ENOENT" });
+                }
+                if (input.objectId === readingPageId(1) && fault === "bytes") value.text = "invented but altered after signing";
+              }
+              return value;
+            },
+            async writeJsonObject(input) {
+              if (input.objectId.startsWith("graph:")) {
+                builds += 1;
+                if (fault === "prepublication" && tamper) {
+                  await state.corpusStore.writeJsonObject(input);  // The object made it to disk before the failure.
+                  throw Object.assign(new Error("invented disk failure"), { code: "ENOSPC" });
+                }
+              }
+              return state.corpusStore.writeJsonObject(input);
+            }
+          } });
+          return service.withJournalCorpus(...args);
+        } } })
+      });
+      const [caseId] = s.clientCases;
+      await setWords(s.home, stampConsent(2));
+      await previewAndRead(s, caseId);
+      const held = await waitJournal(s, caseId, ({ reading }) => reading?.state === "copy_ready" && reading.code);
+      assert.equal(held.copy, null);
+      if (fault === "bytes") assert.equal(held.reading.code, "JOURNAL_READING_FIRST_PAGE_BINDING_INVALID");
+      const saved = await journalOf(s, caseId);
+      assert.equal(saved.corpus_id, null);
+      assert.equal(saved.uploads, undefined);
+      assert.equal(builds, fault === "prepublication" ? 1 : 0);
+      const count = worker.calls.length;
+      tamper = false;
+      assert.equal((await post(s.base, COPY, { caseId })).status, 202);
+      await waitJournal(s, caseId, ({ copy }) => Boolean(copy));
+      assert.equal(worker.calls.length, count);
+    });
+  }
+});
+
+test("stage 3: a published copy is busy until naming, and withdrawal or bytes that fail session-use verification tombstone it", { timeout: 18_000 }, async (t) => {
+  for (const fault of ["bytes", "reader", "withdraw", "cancel", "delete", "rename", "digest"]) {
+    await t.test(fault, async (t) => {
+      const inReadback = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      t.after(() => release.resolve());
+      let readingId, announced = false;
+      const s = await trialServer(t, {
+        launcher: { ask: unwanted },
+        readingParser: async () => pdfFixture([miniature(1)]), readingWorker: readingWorker(),
+        wrapStepAccess: (service) => Object.create(service, { withJournalCorpus: { value: async (...args) => {
+          const fn = args[3];
+          args[3] = async (state) => {
+            if (args[2].requiredScope === "case:read" && state.reference.active_generation && !announced) {
+              announced = true;
+              readingId = args[1];
+              inReadback.resolve(state.reference);
+              await release.promise;
+              if (fault === "bytes" || fault === "reader") {
+                const corpusStore = { ...state.corpusStore, async readJsonObject(input) {
+                  const value = await state.corpusStore.readJsonObject(input);
+                  if (fault === "bytes" && input.objectId.includes(":representation:")) value.text = "wrong encrypted source bytes";
+                  if (fault === "reader" && input.objectId.includes(":index:record_lookup:")) value.entries = [];
+                  return value;
+                } };
+                return fn({ ...state, corpusStore });
+              }
+            }
+            return fn(state);
+          };
+          return service.withJournalCorpus(...args);
+        } } })
+      });
+      const [caseId, other] = s.clientCases;
+      await setWords(s.home, stampConsent(2), stampConsent(2));
+      const bytes = Buffer.from("%PDF-invented-1");
+      await previewAndRead(s, caseId, bytes);
+      await inReadback.promise;
+      for (const action of ["stop", "restart"]) {
+        const busy = await post(s.base, `/v1/runner/${action}`, { confirmed: true });
+        assert.equal(busy.json.code, "RUNNER_BUSY");
+        assert.ok(busy.json.running.includes("copy"));
+      }
+      assert.equal((await journalOf(s, caseId)).uploads, undefined);
+      let deletion;
+      switch (fault) {
+        case "withdraw":
+          assert.equal((await post(s.base, "/v1/runner/consent", { caseId, action: "withdraw", parts: ["journal"] })).status, 200);
+          break;
+        case "cancel":
+          assert.equal((await post(s.base, cancelRoute, { caseId })).status, 200);
+          break;
+        case "delete":
+          deletion = post(s.base, "/v1/case/delete", { caseId, confirmation: "DELETE" });
+          for (let i = 0; i < 200 && !s.trial.journalSteps.deleting(caseId); i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+          assert.equal((await journalStatus(s, caseId)).body.code, "RUNNER_JOURNAL_CASE_DELETING");
+          break;
+        case "rename": {
+          const rename = fs.rename;
+          fs.rename = async (from, to) => {
+            if (to === path.join(s.home, "clients.json")) throw Object.assign(new Error("invented list rename failure"), { code: "ENOSPC" });
+            return rename(from, to);
+          };
+          t.after(() => { fs.rename = rename; });
+          break;
+        }
+        case "digest":
+          // This other copy passes the first person's publication while that person is still in readback.
+          await previewAndRead(s, other, bytes);
+          await waitJournal(s, other, ({ copy }) => Boolean(copy));
+          break;
+        default: break;
+      }
+      release.resolve();
+      if (deletion) assert.equal((await deletion).status, 200);
+      await waitJournal(s, caseId, ({ reading }) => !reading || reading.state === "unavailable");
+      const access = await stepAccess(t, s, caseId);
+      if (deletion) {
+        await assert.rejects(access.service.loadPrivateRuntimeCase(caseId, access.auth), { code: "PRIVATE_CASE_NOT_FOUND" });
+      } else {
+        const reference = (await access.service.inspectJournalCorpus(caseId, readingId,
+          { requiredScope: "case:read", requiredPurpose: "session_use" }, access.auth)).reference;
+        assert.equal(reference.active_generation, null);
+        assert.equal(reference.visibility_epoch, 1);
+      }
+      const journal = await journalOf(s, caseId);
+      assert.equal(journal.corpus_id, null);
+      assert.equal(journal.uploads, undefined);
+    });
+  }
+});
+
+test("stage 3: the owner's reading and copy use the same gate, and sweep and Delete remove unfinished publications and the reading key", { timeout: 12_000 }, async (t) => {
+  const worker = readingWorker();
+  const s = await trialServer(t, { labels: [], readingParser: async () => pdfFixture([miniature(1)]), readingWorker: worker });
+  const caseId = s.ownCase;
+  const ownConsent = await post(s.base, "/v1/runner/consent", { caseId, action: "confirm", parts: ["journal"], words: 2,
+    revision: await revisionOf(s.base, caseId) });
+  assert.equal(ownConsent.status, 200);
+  await previewAndRead(s, caseId);
+  await waitJournal(s, caseId, ({ copy }) => Boolean(copy));
+  const own = await journalOf(s, caseId);
+  const access = await stepAccess(t, s, caseId);
+  const orphan = "journal-upload-" + "5".repeat(32);
+  await access.service.createJournalCorpus(caseId, { corpusId: orphan, manifestObjectId: "synthetic:staging" }, access.auth);
+  await access.service.publishJournalGeneration(caseId, { corpusId: orphan, generation: "synthetic:generation", manifestObjectId: "synthetic:manifest" }, access.auth);
+  await s.trial.journalSteps.sweep();
+  const record = await access.service.loadPrivateRuntimeCase(caseId, access.auth);
+  assert.equal(record.journal_corpora.find(({ corpus_id }) => corpus_id === orphan).active_generation, null);
+  assert.ok(record.journal_corpora.find(({ corpus_id }) => corpus_id === own.corpus_id).active_generation);
+  const gate = createRunnerJournalGate({ trialDir: s.home, caseAccessService: access.service, ownCaseId: caseId, readerFor: unwanted });
+  assert.equal((await gate.freezeResponseEvidenceJournal({ caseId, authContext: access.auth })).omissions[0].reason, "cold_test_receipt_missing");
+  const deleted = await post(s.base, "/v1/case/delete", { caseId, confirmation: "DELETE" });
+  assert.equal(deleted.status, 200);
+  assert.deepEqual(await journalOf(s, caseId), { case_id: caseId, corpus_id: null, consent: own.consent });
+  await assert.rejects(fs.stat(clientJournalFolder(s.home, caseId)), { code: "ENOENT" });
+});
+
+test("stage 3: aborting the sealed Codex worker kills its subprocess before it settles", { timeout: 5000 }, async (t) => {
+  const dir = await tempDir(t, "reading-abort");
+  const marker = path.join(dir, "pid");
+  const command = path.join(dir, "invented-codex");
+  await fs.writeFile(command, `#!${process.execPath}
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ pid: process.pid, args: process.argv }));
+setInterval(() => {}, 1000);
+`, { mode: 0o700 });
+  const worker = new SealedCodexWorker({ command, environment: { CODEX_HOME: dir }, effort: "medium" });
+  worker.capabilities = async () => ({ flags: {} });
+  const abort = new AbortController();
+  t.after(() => abort.abort());
+  const running = worker.call({ system: "Invented instructions.", user: "Invented packet.", schema: { type: "object" },
+    timeoutMs: 3000, stage: "source_reader", signal: abort.signal });
+  const done = assert.rejects(running, { message: "Invented stop" });
+  let processInfo;
+  for (let i = 0; !processInfo && i < 200; i += 1) {
+    processInfo = await fs.readFile(marker, "utf8").then(JSON.parse).catch(() => null);
+    if (!processInfo) await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok(processInfo);
+  assert.ok(processInfo.args.includes("model_reasoning_effort=\"medium\""));
+  assert.ok(processInfo.args.includes("--ephemeral"));
+  assert.ok(processInfo.args.includes("read-only"));
+  abort.abort(new Error("Invented stop"));
+  await done;
+  assert.throws(() => process.kill(processInfo.pid, 0), { code: "ESRCH" });
+});
+
+test("stage 3: version 2 alone authorizes GPT's questions and confirmation in the earlier words cannot dispatch a packet", { timeout: 10_000 }, async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(1));
+  const paragraphs = inventedParagraphs({ size: 40 });
+  assert.equal((await upload(s.base, caseId, "sealed", await sealedFor(t, s, caseId, paragraphs))).status, 200);
+  let sent = 0;
+  const options = { home: s.home, number: 1, gptQuestions: true, provider: "mixed", workerFor: () => ({ call: unwanted }),
+    questionWorker: { async call({ beforeSend }) {
+      await beforeSend();
+      sent += 1;
+      throw Object.assign(new Error("Invented GPT dispatch"), { code: "PLAN_LIMIT" });
+    } } };
+  await assert.rejects(runClientColdTest(options), /Ask again in the new words/u);
+  assert.equal(sent, 0);
+  await assert.rejects(fs.stat(path.join(clientJournalFolder(s.home, caseId), COLD_TEST_ATTEMPT_FILE)), { code: "ENOENT" });
+  await setWords(s.home, stampConsent(2));
+  await assert.rejects(runClientColdTest(options), /Invented GPT dispatch/u);
+  assert.equal(sent, 1);
+});
+
+test("stage 3: People sends the selected date order after disclosure and renders private progress, Read again and the untested result", async (t) => {
+  const one = { entries: 1, passages: 2, undatedEntries: 0, ambiguousDates: 1, outOfOrder: 0, writingDays: 1, questionFloorMet: false,
+    reading: { pages: 1, unreadablePages: 0, heldBackPages: 0, calls: 2, minimumSeconds: 30, maximumSeconds: 90 } };
+  const statusRoute = `${STATUS}?caseId=${CASE_A}`;
+  const status = (reading, copy = null) => ({ status: 200, body: { consent: "confirmed", words: 2, reading, copy } });
+  const previewId = "4".repeat(64);
+  const reading = { state: "reading", pages: 3, read: 1, pending: [], toRead: 2, page: 2, minutes: 6, minutesLeft: 4, calls: 3 };
+  const pending = { ...reading, state: "pending", page: null, toRead: 0, pending: [
+    { page: 2, reason: "reader_unavailable", retryable: true }, { page: 3, reason: "reader_output_invalid", retryable: false }
+  ] };
+  const p = await peoplePage(t, { view: viewOf([clientEntry({ consent: "confirmed", words: 2 })]), answers: {
+    [previewRoute]: [{ status: 200, body: { kind: "text", previewId, bytes: 20, dateOrders: { month_first: one, day_first: one }, preferred: "month_first", pdf: null } }],
+    [READ]: [{ status: 202, body: { accepted: true } }],
+    [statusRoute]: [status(reading), status(pending), status(null, { state: "copied", pages: 3, passages: 6, tested: false })]
+  } });
+  const stored = p.stored();
+  vm.runInContext("runnerTrial.journalReadingWithClaude = true", p.context);
+  p.button(0, "Add journal").click();
+  await vm.runInContext('uploadRunnerJournal({ name: "invented.txt", size: 20 })', p.context);
+  p.document.querySelector("#runner-journal-date-order").value = "day_first";
+  p.document.querySelector("#runner-journal-read").click();
+  await p.settle();
+  assert.deepEqual(JSON.parse(p.fetched.find(({ url }) => url === READ).body), { caseId: CASE_A, previewId, dateOrder: "day_first", confirmed: true });
+  assert.match(p.asked[0], /whole journal goes to OpenAI.*even when the replies use Claude/u);
+  assert.match(p.document.querySelector(".runner-person-journal-progress").textContent, /Reading: page 2 of 3.*about 4 minutes left.*Calls made: 3/u);
+  assert.ok(p.button(0, "Stop"));
+  await vm.runInContext("loadRunnerJournalStatuses()", p.context);
+  assert.ok(p.button(0, "Read again"));
+  assert.match(p.document.querySelector(".runner-person-journal-progress").textContent, /Page 3 — GPT didn't answer in the form/u);
+  p.button(0, "Read again").click();
+  await p.settle();
+  assert.deepEqual(JSON.parse(p.fetched.filter(({ url }) => url === READ).at(-1).body), { caseId: CASE_A, mode: "again" });
+  assert.match(p.document.querySelector(".runner-person-journal-progress").textContent, /Copied in: 3 pages, 6 passages.*Not tested yet: no reply uses it/u);
+  assert.equal(p.stored(), stored);
+});
+
+test("stage 3: a CLI withdrawal aborts an in-flight reading and that answer is skipped even if the worker returns it", { timeout: 8000 }, async (t) => {
+  const underway = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const worker = readingWorker(async (_packet, result, { signal }) => {
+    underway.resolve(signal);
+    await release.promise;
+    return result;
+  });
+  const s = await trialServer(t, { readingParser: async () => pdfFixture([miniature(1), miniature(2)]), readingWorker: worker });
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  await previewAndRead(s, caseId);
+  const signal = await underway.promise;
+  const aborted = once(signal, "abort");
+  await commandConsent(s.home, "withdraw");
+  await aborted;
+  release.resolve();
+  const paused = await waitJournal(s, caseId, ({ reading, consent }) => reading?.state === "stopped" && consent === "withdrawn");
+  assert.equal(paused.reading.read, 0);
+  assert.equal(worker.calls.length, 1);
+  const journal = await journalOf(s, caseId);
+  const access = await stepAccess(t, s, caseId);
+  await access.service.withJournalCorpus(caseId, journal.reading.corpus_id, {}, async ({ corpusStore }) => {
+    assert.equal(await readReadingObject(corpusStore, readingEvidenceId(1)), null);
+  }, access.auth);
+  assert.equal((await post(s.base, READ, { caseId })).json.code, "RUNNER_JOURNAL_CONSENT_WORDS");
+});
+
+test("stage 3: an invalid summary is asked twice more, then a fresh service reuses the saved pages", { timeout: 8000 }, async (t) => {
+  let badSummary = true;
+  const worker = readingWorker((packet, result) => packet.page || !badSummary ? result : { malformed: true });
+  const s = await trialServer(t, { readingParser: async () => pdfFixture([miniature(1), miniature(2)]), readingWorker: worker });
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  await previewAndRead(s, caseId);
+  const stopped = await waitJournal(s, caseId, ({ reading }) => reading?.state === "stopped" && reading.code === "INVALID_STRUCTURED_OUTPUT");
+  assert.equal(stopped.reading.read, 2);
+  assert.equal(worker.calls.length, 5);
+  assert.equal((await post(s.base, COPY, { caseId })).json.code, "RUNNER_JOURNAL_READING_NOT_COMPLETE");
+  badSummary = false;
+  const fresh = s.freshServer();
+  assert.equal((await journalStatus(fresh, caseId)).body.reading.read, 2);
+  assert.equal((await post(fresh.base, READ, { caseId })).status, 202);
+  await waitJournal(fresh, caseId, ({ copy }) => Boolean(copy));
+  assert.deepEqual(worker.calls.map(({ packet }) => packet.page ?? "summary"), [1, 2, "summary", "summary", "summary", "summary"]);
 });

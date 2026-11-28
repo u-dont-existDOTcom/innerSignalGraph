@@ -28,8 +28,7 @@ import { validateRunnerTrialSettings } from "../src/runner-trial/settings.mjs";
 import { createRunnerTrialController } from "../src/runner-trial/trial-controller.mjs";
 import { acquirePrivateRootWriterLock } from "../src/storage/shared-case-coordinator.mjs";
 import { runJournalImportCli } from "../src/cli/journal-import.mjs";
-import { StartError, acquireTrialFolderLock, addClient, defaultTrialHome, prepareTrialFolder, setJournalConsent } from "../scripts/runner-trial-start.mjs";
-import { LAUNCHER_SETTINGS_FILE } from "../scripts/runner-launcher.mjs";
+import { StartError, acquireTrialFolderLock, addClient, prepareTrialFolder, setJournalConsent } from "../scripts/runner-trial-start.mjs";
 import { CLIENT_COPY_KEY_FILE, IMPORT_PURPOSES, INVENTED_JOURNALS_ONLY_FILE, USAGE, ensureJournalCopyKey, importClientJournal, oneTimeGrant, parseJournalArguments, runClientColdTest,
   runMain } from "../scripts/runner-trial-journal.mjs";
 import { ANSWER, JUDGE_REASON, PLANTED, RECEIPTS, coldWorkers, plantOn, questionWriter, questionsFile } from "./helpers/cold-workers.mjs";
@@ -2081,7 +2080,7 @@ async function inventedClient(t, { count = 80, sentinel = true, setApart = true 
   return { ...trial, gptTest };
 }
 
-test("--gpt-questions: refused before any call with codex, outside a trial folder set apart for invented journals, in the default trial folder or one a runner starts from even with its file, and on a copy without the sentinel; a questions file runs as before", async (t) => {
+test("--gpt-questions: refused with codex, under the earlier consent words, or on a marked invented copy without the sentinel; a questions file runs as before", async (t) => {
   const elsewhere = path.join(os.tmpdir(), "inner-signal-trial-elsewhere");
   for (const provider of ["mixed", "claude"]) {
     assert.deepEqual(parseJournalArguments(["--cold-test", "--gpt-questions", "--provider", provider, "--dir", elsewhere]), { command: "cold-test", file: null, provider, dir: elsewhere, gptQuestions: true });
@@ -2100,22 +2099,20 @@ test("--gpt-questions: refused before any call with codex, outside a trial folde
   const plain = await copiedClient(t);
   const idle = questionWriter(), unasked = standIns();
   const gpt = (home, options = {}) => runClientColdTest({ home, number: 1, gptQuestions: true, provider: "mixed", questionWorker: idle, ...using(unasked), ...options });
-  const notSetApart = { message: `GPT's questions run only on an invented journal until a consent in its new words names them: in a trial folder set apart for invented journals (one holding the file ${INVENTED_JOURNALS_ONLY_FILE}, with no permission for group or others), never the default trial folder or one a runner starts from (holding ${LAUNCHER_SETTINGS_FILE}). Nothing was changed.` };
   await assert.rejects(gpt(plain.home, { provider: "codex" }), { message: "GPT writes the questions, and one of OpenAI's judges the answers with --provider codex: choose mixed or claude. Nothing was changed." });
-  await assert.rejects(gpt(plain.home), notSetApart);
+  const list = await readRunnerClients(plain.home);
+  list.clients[0].journal.consent.words = 1;
+  await writeRunnerClients(plain.home, list);
+  await assert.rejects(gpt(plain.home), /Ask again in the new words/u);
+  await setJournalConsent({ home: plain.home, number: 1, action: "confirm" });
   await assert.rejects(gpt(plain.home, { questionsPath: plain.questionsPath }), { message: "Give a questions file or --gpt-questions, not both." });
   const marker = path.join(plain.home, INVENTED_JOURNALS_ONLY_FILE);
   await fs.writeFile(marker, "", { mode: 0o644 });
   await assert.rejects(gpt(plain.home), { message: `${INVENTED_JOURNALS_ONLY_FILE} must give group and others no permission (chmod 600 does). Nothing was changed.` });
   // No permission for group or others is what is asked: one only its owner may read, and none may write, sets the folder apart too.
   await fs.chmod(marker, 0o400);
-  // A folder a runner starts from (one holding the icon's launcher.json), wherever it is and even with the file: refused before any call.
-  const launcherFile = path.join(plain.home, LAUNCHER_SETTINGS_FILE);
-  await fs.writeFile(launcherFile, "{}", { mode: 0o600 });
-  await assert.rejects(gpt(plain.home), notSetApart);
-  await fs.rm(launcherFile);
   // Set apart, but the copy doesn't hold the sentinel: refused before any call, from the publication the test reads.
-  await assert.rejects(gpt(plain.home), { message: /^This copy's first passage, if it has one, isn't a passage a reply may quote whose words are exactly the invented-journal sentinel, so GPT's questions don't run on it: they run only on an invented journal until a consent in its new words names them\. Nothing was sent, and this test gave no receipt; as at the start of any test, the receipt the copy had before it started is gone\.$/u });
+  await assert.rejects(gpt(plain.home), { message: /^This copy's first passage, if it has one, isn't a passage a reply may quote whose words are exactly the invented-journal sentinel, so GPT's questions don't run on it: this trial folder is set apart for invented journals\. Nothing was sent, and this test gave no receipt; as at the start of any test, the receipt the copy had before it started is gone\.$/u });
   assert.deepEqual([idle.sent.length, unasked.sent.length], [0, 0]);
   await absent(plain.receiptPath);
   // A questions file runs as before, in a folder set apart as in any other.
@@ -2123,28 +2120,7 @@ test("--gpt-questions: refused before any call with codex, outside a trial folde
   await fs.rm(marker);
   assert.equal((await plain.coldTest(using())).passed, true);
 
-  // The default trial folder, the one the owner's runner uses, even with the file: refused before any call. HOME is the test's own here,
-  // so that folder is a temporary one.
-  const home = await temporaryFolder(t, "home");
-  const before = process.env.HOME;
-  process.env.HOME = home;
-  try {
-    const defaultHome = defaultTrialHome();
-    assert.ok(defaultHome.startsWith(`${home}${path.sep}`), "the default trial folder is the test's");
-    await prepareTrialFolder({ home: defaultHome, provider: "codex" });
-    await addClient({ home: defaultHome, label: "Synthetic client 1" });
-    await setJournalConsent({ home: defaultHome, number: 1, action: "confirm" });
-    await fs.writeFile(path.join(defaultHome, INVENTED_JOURNALS_ONLY_FILE), "", { mode: 0o600 });
-    await assert.rejects(gpt(defaultHome), notSetApart);
-    // Named through a link, it is the same folder.
-    const link = path.join(home, "another-name");
-    await fs.symlink(defaultHome, link);
-    await assert.rejects(gpt(link), notSetApart);
-  } finally {
-    if (before === undefined) delete process.env.HOME;
-    else process.env.HOME = before;
-  }
-  assert.deepEqual([idle.sent.length, unasked.sent.length], [0, 0]);
+
 });
 
 test("--gpt-questions on an invented journal: GPT writes the run's questions from the copy, the test runs on them, a pass gives the receipt with author openai, and the command prints numbers only", async (t) => {

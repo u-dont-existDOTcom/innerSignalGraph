@@ -558,6 +558,8 @@ it writes nothing more, since the Delete removes the case with it. And since the
 tombstones any published upload corpus of a trial case that the list doesn't name. A copy that fails before its publication leaves the
 reading as it was, still named on the list: the copy can be tried again ("Copy it in"), or the reading cancelled.
 
+As built (stage 3). The first file copy keeps progress timings per attempt, records separate receipts for file copies and reads matching legacy sealed-copy receipts. A page over the reader's size limit stays unread. Add more, promotion and the page's cold test are in pull request 4.
+
 **4.8 Add more.** Offered for a copy made from files. A copy from the server is brought up to date by a newer server copy, which
 carries its own deleted, revoked and restricted passages; and Add more refuses any copy that holds a passage that isn't active and
 unrestricted, since building again from its source texts would make such a passage usable again. The new file is read as in 4.5 and

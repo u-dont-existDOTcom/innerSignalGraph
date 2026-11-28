@@ -279,3 +279,28 @@ export async function inventoryJournalUpload(parsed, { base = null, heldBack = n
         uncertainOrderPages: sources.filter((source) => source.uncertain).length } : null }
   };
 }
+
+// Called only with the stored pages and observations verified against the signed reading.
+export async function buildJournalUploadCopy({ store, caseId, reading, pages, observations }) {
+  const [{ buildQuoteGeneration, QUOTE_INDEX_VERSION }, { persistGraphGeneration },
+    { buildQuoteTermsFromGraph }, { buildReadingFirstFacetIndexes }] = await Promise.all([
+    import("./quote-index.mjs"), import("./graph.mjs"), import("./quote-terms.mjs"), import("./reading-first-facets.mjs")
+  ]);
+  const generation = `${reading.token}:quotes:${QUOTE_INDEX_VERSION}-${reading.date_order.replace("_", "-")}`;
+  const representations = pages.map((page) => ({
+    representation_id: `reading-first:source:${page.pageNumber}`, text: page.text, page_number: page.pageNumber,
+    parse_status: page.uncertain ? "partial" : "readable",
+    ...(page.joins_previous ? { joins_previous: true } : {})
+  }));
+  const sourceRepresentations = Object.fromEntries(representations.map(({ representation_id, text }) => [representation_id, text]));
+  const built = buildQuoteGeneration({ caseId, corpusId: reading.corpus_id, generation, originalObjectId: "reading-first:staging",
+    mediaType: reading.media_type, representations, version: 4, dateOptions: { numericOrder: reading.date_order } });
+  const facets = buildReadingFirstFacetIndexes({ built, observations, sourcePages: pages.map((page) => ({ page: page.pageNumber, text: page.text })) });
+  const indexes = {
+    quote_meta: built.quoteMeta, quote_months: built.quoteMonths, quote_terms: buildQuoteTermsFromGraph(built.graph),
+    reading_terms: facets.readingTerms, reading_meta: facets.readingMeta
+  };
+  const persisted = await persistGraphGeneration({ corpusStore: store, graph: built.graph, sourceRepresentations,
+    permittedUses: ["organize_search", "session_use"], extraIndexes: indexes, indexRepresentations: true });
+  return { graph: built.graph, sourceRepresentations, extraIndexes: indexes, generation, manifestObjectId: persisted.manifest_object_id };
+}

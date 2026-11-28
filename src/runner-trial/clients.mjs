@@ -37,6 +37,8 @@ export const JOURNAL_CONSENT_WORDS = "InnerSignal may use my journal in these se
 export const TAB_CONSENT_WORDS = "The person who runs these sessions may see my Journal tab on their computer: the days I wrote on, and short passages of my journal in my own words, with their dates.";
 
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
+export const UPLOAD_CORPUS_ID = /^journal-upload-[0-9a-f]{32}$/u;
+const READING_TOKEN = /^reading-[0-9a-f]{32}$/u;
 const CORPUS_ID = /^[A-Za-z0-9:_-]{1,160}$/u;
 const ID = /^[A-Za-z0-9:._-]{1,160}$/u;
 const ATTEMPT = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -76,13 +78,32 @@ function validateConsent(value, name, { words = false } = {}) {
 // touched the vault, the server case its copies come from.
 function validateJournalFields(journal, name, { version, tab }) {
   const fields = ["corpus_id", "consent", ...(version === 2 && tab ? ["tab_consent"] : [])];
-  const optional = ["source_sha256", ...(version === 2 ? ["uploads"] : [])].filter((field) => Object.hasOwn(journal ?? {}, field));
+  const optional = ["source_sha256", ...(version === 2 ? ["uploads", "reading", "pending_corpus_id", "copy_counts"] : [])].filter((field) => Object.hasOwn(journal ?? {}, field));
   exactKeys(journal, [...fields, ...optional], `${name}.journal`);
   if (Object.hasOwn(journal, "uploads") && (!Array.isArray(journal.uploads)
     || journal.uploads.some((digest) => typeof digest !== "string" || !DIGEST.test(digest))
     || new Set(journal.uploads).size !== journal.uploads.length)) invalid(`${name}'s journal upload digests are invalid.`);
   if (Object.hasOwn(journal, "source_sha256") && !/^[0-9a-f]{64}$/u.test(journal.source_sha256 ?? "")) invalid(`${name}'s journal source is invalid.`);
   if (journal.corpus_id !== null && (typeof journal.corpus_id !== "string" || !CORPUS_ID.test(journal.corpus_id))) invalid(`${name}'s journal corpus id is invalid.`);
+  if (Object.hasOwn(journal, "pending_corpus_id") && (!UPLOAD_CORPUS_ID.test(journal.pending_corpus_id)
+    || !journal.corpus_id || journal.corpus_id === journal.pending_corpus_id)) invalid(`${name}'s pending journal copy is invalid.`);
+  if (Object.hasOwn(journal, "copy_counts")) {
+    exactKeys(journal.copy_counts, ["pages", "passages"], "The journal copy counts");
+    if (!journal.corpus_id || Object.values(journal.copy_counts).some((count) => !Number.isSafeInteger(count) || count < 1)) {
+      invalid("The journal copy counts are invalid.");
+    }
+  }
+  if (Object.hasOwn(journal, "reading")) {
+    const reading = journal.reading;
+    exactKeys(reading, ["token", "corpus_id", "source_sha256", "upload_sha256", "pages", "date_order", "media_type"], "The journal reading");
+    if (!READING_TOKEN.test(reading.token) || !UPLOAD_CORPUS_ID.test(reading.corpus_id) || reading.corpus_id === journal.corpus_id
+      || reading.corpus_id === journal.pending_corpus_id || !DIGEST.test(reading.source_sha256) || !DIGEST.test(reading.upload_sha256)
+      || !Number.isSafeInteger(reading.pages) || reading.pages < 1 || reading.pages > 20_000
+      || !["month_first", "day_first"].includes(reading.date_order)
+      || !["text/plain", "text/plain; charset=utf-8", "text/markdown", "application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"].includes(reading.media_type)) {
+      invalid("The journal reading is invalid.");
+    }
+  }
   validateConsent(journal.consent, `${name}'s journal consent`, { words: version === 2 });
   if (version === 2 && tab) validateConsent(journal.tab_consent, `${name}'s Journal-tab consent`);
 }
@@ -193,7 +214,7 @@ const NOT_A_FILE = new Set(["ELOOP", "ENXIO", "ERR_NOT_REGULAR_FILE"]);
 
 // A private file of the trial folder: a regular file only you can read (mode 0600), never a link. Its text, or null when missing. It is
 // opened once, without following a link or waiting on a pipe, and checked and read through that one handle.
-async function readPrivateFile(file, name) {
+export async function readPrivateFile(file, name) {
   try {
     return await withOpenedRegularFile(file, async (handle, info) => {
       if ((info.mode & 0o077) !== 0) invalid(`${name} can be read by others (it must be mode 0600).`);
@@ -243,6 +264,12 @@ export async function writeRunnerClients(trialDir, value, { check = () => {}, on
   await syncFolder(trialDir);
 }
 
+export function updateRunnerJournal(trialDir, list, found, journal, options) {
+  if (found.kind === "own") list.own_journal = { case_id: found.entry.case_id, ...journal };
+  else found.entry.journal = journal;
+  return writeRunnerClients(trialDir, list, options);
+}
+
 // After "Delete this case" of a client has removed their copies from the vault: the list names no copy of theirs and no server case they
 // came from, so a copy from another one can be imported for them. With `keepSource` (the vault removed the case and couldn't finish, so
 // the case and its copies may come back after a power cut) the list keeps naming the server case, which stays theirs alone. Their consent
@@ -254,7 +281,7 @@ export async function forgetClientCopy(trialDir, caseId, { keepSource = false } 
   if (!found) return syncFolder(trialDir);
   const { journal } = found.entry;
   const tied = Object.hasOwn(journal, "source_sha256");
-  if (journal.corpus_id === null && !Object.hasOwn(journal, "uploads") && (keepSource || !tied)) return syncFolder(trialDir);
+  if (journal.corpus_id === null && !["uploads", "reading", "pending_corpus_id", "copy_counts"].some((field) => Object.hasOwn(journal, field)) && (keepSource || !tied)) return syncFolder(trialDir);
   const cleared = { corpus_id: null, consent: journal.consent, ...(keepSource && tied ? { source_sha256: journal.source_sha256 } : {}) };
   if (found.kind === "own") list.own_journal = { case_id: caseId, ...cleared };
   else found.entry.journal = { ...cleared, tab_consent: journal.tab_consent };
@@ -319,15 +346,35 @@ export function validateColdTestReceipt(value) {
   return value;
 }
 
-export async function readColdTestReceipt(trialDir, caseId) {
+export function coldTestReceiptFile(corpusId) {
+  if (typeof corpusId !== "string" || !CORPUS_ID.test(corpusId)) invalid("The cold-test receipt's corpus id is invalid.");
+  return `cold-test-receipt-${corpusId}.json`;
+}
+
+export async function readColdTestReceipt(trialDir, caseId, corpusId = null) {
   try {
-    const text = await readPrivateFile(path.join(clientJournalFolder(trialDir, caseId), COLD_TEST_RECEIPT_FILE), COLD_TEST_RECEIPT_FILE);
+    const folder = clientJournalFolder(trialDir, caseId);
+    const name = corpusId ? coldTestReceiptFile(corpusId) : COLD_TEST_RECEIPT_FILE;
+    const specific = await readPrivateFile(path.join(folder, name), name);
+    const text = specific ?? (corpusId ? await readPrivateFile(path.join(folder, COLD_TEST_RECEIPT_FILE), COLD_TEST_RECEIPT_FILE) : null);
     if (text === null) return null;
     const receipt = validateColdTestReceipt(JSON.parse(text));
-    return receipt.case_id === caseId ? receipt : null;
+    return receipt.case_id === caseId && (!corpusId || receipt.corpus_id === corpusId) ? receipt : null;
   } catch {
     return null;
   }
+}
+
+// The sealed import replaces the named copy without a test. Its callers hold the folder lock.
+export async function removeColdTestReceipts(folder, check = () => {}) {
+  const files = await fs.readdir(folder).catch((error) => { if (error?.code !== "ENOENT") throw error; return []; });
+  const names = [COLD_TEST_RECEIPT_FILE, COLD_TEST_ATTEMPT_FILE,
+    ...files.filter((name) => /^cold-test-receipt-[A-Za-z0-9:_-]{1,160}\.json$/u.test(name))];
+  for (const name of names) {
+    check();
+    await fs.unlink(path.join(folder, name)).catch((error) => { if (error?.code !== "ENOENT") throw error; });
+  }
+  await syncFolder(folder).catch((error) => { if (error?.code !== "ENOENT") throw error; });
 }
 
 // The marker every cold test writes when it starts: its attempt, the copy it tests and how many tests were started on that copy, itself

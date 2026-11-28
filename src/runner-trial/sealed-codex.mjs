@@ -71,26 +71,29 @@ export class SealedCodexWorker {
 
   // `beforeSend`, when given, is asked after the preparation (the capability check, the folder) and right before the packet leaves:
   // a check that must still hold then (the runner trial's journal gate) stops the call.
-  async call({ system, user, schema, timeoutMs, stage, beforeSend = null }) {
+  async call({ system, user, schema, timeoutMs, stage, beforeSend = null, signal = null }) {
+    signal?.throwIfAborted();
     const capabilities = await this.capabilities();
+    signal?.throwIfAborted();
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-runner-codex-"));
-    const work = path.join(folder, "work");
-    await fs.mkdir(work, { mode: 0o700 });
-    const codexHome = path.join(folder, "codex-home");
-    await fs.mkdir(codexHome, { mode: 0o700 });
-    await fs.symlink(path.join(this.environment.CODEX_HOME || path.join(os.homedir(), ".codex"), "auth.json"), path.join(codexHome, "auth.json"));
-    const instructionsPath = path.join(folder, "instructions.md");
-    const schemaPath = path.join(folder, "schema.json");
-    await fs.writeFile(instructionsPath, system, { mode: 0o600 });
-    await fs.writeFile(schemaPath, `${JSON.stringify(schema)}\n`, { mode: 0o600 });
-    const started = Date.now();
     try {
+      const work = path.join(folder, "work");
+      await fs.mkdir(work, { mode: 0o700 });
+      const codexHome = path.join(folder, "codex-home");
+      await fs.mkdir(codexHome, { mode: 0o700 });
+      await fs.symlink(path.join(this.environment.CODEX_HOME || path.join(os.homedir(), ".codex"), "auth.json"), path.join(codexHome, "auth.json"));
+      const instructionsPath = path.join(folder, "instructions.md");
+      const schemaPath = path.join(folder, "schema.json");
+      await fs.writeFile(instructionsPath, system, { mode: 0o600 });
+      await fs.writeFile(schemaPath, `${JSON.stringify(schema)}\n`, { mode: 0o600 });
+      const started = Date.now();
       const environment = { ...sealedInferenceEnvironment(this.environment), CODEX_HOME: codexHome };
       if (beforeSend) await beforeSend();
       let run;
       try {
-        run = await runSubprocess({ command: this.command, args: sealedCodexArgs({ model: this.model, effort: this.effort, instructionsPath, schemaPath, approvalFlag: Boolean(capabilities.flags.approval) }), stdin: `${user}\n`, cwd: work, env: environment, timeoutMs, label: `Runner ${stage}` });
+        run = await runSubprocess({ command: this.command, args: sealedCodexArgs({ model: this.model, effort: this.effort, instructionsPath, schemaPath, approvalFlag: Boolean(capabilities.flags.approval) }), stdin: `${user}\n`, cwd: work, env: environment, timeoutMs, signal, label: `Runner ${stage}` });
       } catch (error) {
+        signal?.throwIfAborted();
         throw new ProviderError(`Runner ${stage} failed to finish.`, { code: /timed out/iu.test(error.message) ? "TIMEOUT" : "PROVIDER_FAILED", details: { stage } });
       }
       const { events, malformed } = parseEvents(run.stdout);

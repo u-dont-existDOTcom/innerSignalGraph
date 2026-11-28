@@ -350,9 +350,22 @@ export async function importJournalCopy({ caseAccessService, caseId, corpusId, a
     }, authContext);
     await caseAccessService.publishJournalGeneration(caseId, { corpusId, generation: graph.generation, manifestObjectId: persisted.manifest_object_id }, authContext);
   }
+  return verifyJournalCopy({ caseAccessService, caseId, corpusId, authContext, graph,
+    sourceRepresentations: bundle.source_representations, extraIndexes: bundle.extra_indexes, check });
+}
+
+// Both a server copy and a file copy must resolve the built passages through the
+// session-use reader and compare the stored records, representations and indexes.
+export async function verifyJournalCopy({ caseAccessService, caseId, corpusId, authContext, graph,
+  sourceRepresentations, extraIndexes, publication = null, fileCopy = false, check = () => {} }) {
+  const readAccess = { requiredScope: "case:read", requiredPurpose: "session_use" };
   const passageIds = graph.nodes.filter((node) => node.kind === "passage" && isActive(node)).map((node) => node.id);
   const expected = new Map([...graph.nodes, ...graph.edges].map((record) => [record.id, JSON.stringify(record)]));
   return caseAccessService.withJournalCorpus(caseId, corpusId, readAccess, async ({ corpusStore, cursorSecret, reference }) => {
+    if (publication && (reference.active_generation !== publication.generation
+      || reference.manifest_object_id !== publication.manifestObjectId || reference.visibility_epoch !== publication.epoch)) {
+      invalid("JOURNAL_COPY_PUBLICATION_MISMATCH");
+    }
     const reader = await openPrivateJournalGraph({ corpusStore, cursorSecret, caseId, corpusId, generation: reference.active_generation,
       manifestObjectId: reference.manifest_object_id, visibilityEpoch: reference.visibility_epoch, purpose: "session_use" });
     try {
@@ -361,14 +374,17 @@ export async function importJournalCopy({ caseAccessService, caseId, corpusId, a
         await reader.resolveEvidence(passageIds.slice(start, start + EVIDENCE_BATCH));
       }
     } finally { reader.close(); }
+    check();
     const manifest = await corpusStore.readJsonObject({ objectId: reference.manifest_object_id });
+    if (fileCopy && (JSON.stringify(manifest.permitted_uses) !== JSON.stringify(COPY_USES)
+      || (await readGenerationDirectory(manifest, corpusStore)).archives.length !== 0)) invalid("JOURNAL_COPY_PUBLICATION_MISMATCH");
     const stored = await readRecords(corpusStore, manifest, check);
     if (stored.length !== expected.size || stored.some((record) => expected.get(record.id) !== JSON.stringify(record))) invalid("JOURNAL_COPY_RECORDS_MISMATCH", "The stored copy differs from the export.");
     const texts = await readRepresentations(corpusStore, manifest, check);
-    const exported = new Map(Object.entries(bundle.source_representations));
+    const exported = new Map(Object.entries(sourceRepresentations));
     if (texts.size !== exported.size || [...texts].some(([id, text]) => exported.get(id) !== text)) invalid("JOURNAL_COPY_SOURCE_MISMATCH", "The stored copy differs from the export.");
     const byKey = (left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0);
-    for (const [name, entries] of Object.entries(bundle.extra_indexes)) {
+    for (const [name, entries] of Object.entries(extraIndexes)) {
       const kept = [...(await readWholeIndex(corpusStore, manifest.indexes?.[name], check))];
       if (JSON.stringify(kept.sort(byKey)) !== JSON.stringify([...entries].sort(byKey))) invalid("JOURNAL_COPY_INDEX_MISMATCH", "The stored copy differs from the export.");
     }

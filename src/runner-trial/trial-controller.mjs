@@ -1,3 +1,4 @@
+import { SealedCodexWorker } from "./sealed-codex.mjs";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
 import { loadRunnerRules, runnerTrialDirectory } from "./released-rules.mjs";
 import { RUNNER_LOG_FILE, createRunnerLogWriter, runnerClientLogFile, runnerLogFromRecord } from "./run-log.mjs";
@@ -89,7 +90,7 @@ export function isRunnerEventHub(value) {
 // failure as well only when INNER_SIGNAL_RUNNER_FIXED_MESSAGE_ON_ANY_FAILURE is too (config.runnerFixedMessageOnAnyFailureEnabled).
 // `clientCaseIds`: the clients' cases the start script gave a grant (the design for clients, point 2); each has its own run log file
 // and journal folder, which "Delete this case" removes with the case.
-export function createRunnerTrialController({ privateCaseSource, config = {}, clientCaseIds = [], settings = null, parts = null, workerFor = null, events = null, now = undefined, createJournalStepAccess = null } = {}) {
+export function createRunnerTrialController({ privateCaseSource, config = {}, clientCaseIds = [], settings = null, parts = null, workerFor = null, events = null, now = undefined, createJournalStepAccess = null, workerForReading = null, parseJournalFile } = {}) {
   if (!privateCaseSource) {
     throw new RuntimeError(`${RUNNER_TRIAL_SETTING} is on, but encrypted private case storage isn't configured: the runner trial needs a vault of its own.`, { code: "BAD_CONFIG" });
   }
@@ -109,8 +110,8 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   const clientCases = new Set(clientCaseIds);
   // The gate exists whenever there are clients, so a case that read its journal stops when the gate closes even with response
   // evidence off; the reader is attached only with it on.
-  const journalGate = clientCases.size > 0 && trialDirectory && typeof privateCaseSource.inspectJournalCorpus === "function"
-    ? createRunnerJournalGate({ trialDir: trialDirectory, caseAccessService: privateCaseSource })
+  const journalGate = (clientCases.size > 0 || config.runnerTrialCaseId) && trialDirectory && typeof privateCaseSource.inspectJournalCorpus === "function"
+    ? createRunnerJournalGate({ trialDir: trialDirectory, caseAccessService: privateCaseSource, ownCaseId: config.runnerTrialCaseId ?? null })
     : null;
   const runtime = createRunnerTrialRuntime({
     privateCaseSource,
@@ -155,7 +156,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   // Without the lock nothing is deleted. Once the case is gone from the vault it is deleted, whatever becomes of the rest: what couldn't be
   // cleared is named in the result, and deleting again clears it (the vault's deletion finds nothing of the case any more and goes on). A
   // deletion that fails is told by the vault's own error, which also names the lock when that can't be let go either. The owner's own case
-  // has the vault's part alone.
+  // gets the same journal cleanup, keeping its consent.
   const deletingSource = Object.create(privateCaseSource, { deletePrivateCase: { value: async (caseId, ...rest) => {
     if ((!clientCases.has(caseId) && caseId !== config.runnerTrialCaseId) || !trialDirectory) return deleteFromVault(caseId, ...rest);
     const lock = await acquireTrialFolderLock(trialDirectory, { waitMs: DELETE_LOCK_WAIT_MS });
@@ -181,7 +182,9 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   // The journal steps' service (src/runner-trial/journal-steps.mjs; design of 26 Nov 2026, 4.1): only with the trial's folder, over the
   // case's queue of this controller.
   const journalSteps = trialDirectory ? createRunnerJournalSteps({ trialDir: trialDirectory, ownCaseId: config.runnerTrialCaseId ?? null, grantedCaseIds: [...clientCases],
-    inCaseQueue: controller.inCaseQueue, createStepAccess: createJournalStepAccess, runCopy: (operation) => workGate.run("copy", operation) }) : null;
+    inCaseQueue: controller.inCaseQueue, parseFile: parseJournalFile, createStepAccess: createJournalStepAccess,
+    workerForReading: workerForReading ?? new SealedCodexWorker({ command: config.codexCommand ?? "codex", effort: "medium" }),
+    runReading: (operation) => workGate.run("reading", operation), runCopy: (operation) => workGate.run("copy", operation) }) : null;
   const logWriters = new Map();
   const logWriterFor = (caseId) => {
     const fileName = clientCases.has(caseId) ? runnerClientLogFile(caseId) : RUNNER_LOG_FILE;

@@ -3,6 +3,7 @@ import { RuntimeError, ValidationError } from "../core/errors.mjs";
 import { PRIVATE_CASE_SCOPES, PRIVATE_JOURNAL_PURPOSES } from "../storage/private-case-access.mjs";
 import { readRunnerClients, runnerPeopleView } from "./clients.mjs";
 import { withTrialFolderLock } from "./folder-lock.mjs";
+import { createJournalReadingJobs } from "./journal-reading-jobs.mjs";
 import { createJournalPreviews } from "./journal-previews.mjs";
 import { addRunnerClientLocked, recordRunnerConsentLocked } from "./people.mjs";
 
@@ -56,12 +57,17 @@ export const JOURNAL_STEP_WORDS = Object.freeze({
 
 const stepError = (code) => new RuntimeError(JOURNAL_STEP_WORDS[code], { code });
 
-export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCaseIds = [], inCaseQueue, lockWaitMs = JOURNAL_STEP_LOCK_WAIT_MS, now = () => new Date(), parseFile, createStepAccess, runCopy } = {}) {
+export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCaseIds = [], inCaseQueue, lockWaitMs = JOURNAL_STEP_LOCK_WAIT_MS, now = () => new Date(), parseFile, createStepAccess, runCopy = (work) => work(),
+  runReading = (work) => work(), workerForReading } = {}) {
   if (typeof trialDir !== "string" || !trialDir) throw new ValidationError("The journal steps need the trial folder.");
   if (typeof inCaseQueue !== "function") throw new ValidationError("The journal steps need the case's queue.");
   const granted = Object.freeze([...grantedCaseIds]);
   // Each case's deletion mark (how many deletions of it are under way), its deletion count, and the journal work it runs now.
   const cases = new Map();
+  let closing = null;
+  const requireOpen = () => {
+    if (closing) throw new RuntimeError("The runner is restarting or stopping.", { code: "RUNNER_CLOSING" });
+  };
   const of = (caseId) => {
     if (!cases.has(caseId)) cases.set(caseId, { deleting: 0, count: 0, work: new Set() });
     return cases.get(caseId);
@@ -76,6 +82,7 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
 
   // A piece of journal work is admitted only while its case isn't being deleted, and carries the case's deletion count from then on.
   function admit(caseId) {
+    requireOpen();
     if (of(caseId).deleting > 0) throw stepError("RUNNER_JOURNAL_CASE_DELETING");
     return Object.freeze({ caseId, count: of(caseId).count });
   }
@@ -117,6 +124,7 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     entry.deleting += 1;
     entry.count += 1;
     previews.dropPreview(caseId);
+    readings.forget(caseId);
     const running = [...entry.work];
     for (const work of running) {
       try { work.stop(); } catch { /* a stop that fails leaves the work to its next check */ }
@@ -133,11 +141,36 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
   // Rollback still runs when Delete has raised its guard. Delete waits for the tracked import
   // before taking this queue, so cleanup cannot run against a case that Delete has removed.
   const inRollback = (caseId, operation) => inCaseQueue(caseId, () => underLock(operation));
+  const accessFor = (caseId, step) => {
+    if (typeof createStepAccess !== "function") throw new RuntimeError("The runner's encrypted journal storage is unavailable.", { code: "RUNNER_JOURNAL_READING_UNAVAILABLE" });
+    const grant = journalStepGrant(caseId, step);
+    return { caseAccessService: createStepAccess(grant.authorizationProvider), authContext: grant.authContext };
+  };
   const previews = createJournalPreviews({ trialDir, ownCaseId, granted, admit, track, inQueue, inRollback, check, grantFor: journalStepGrant,
-    createStepAccess, parseFile, runCopy, now: () => now().getTime() });
+    createStepAccess, parseFile, runCopy, readingBusy: (caseId) => readings.running(caseId), now: () => now().getTime() });
 
+  const readings = createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, current, check, track, inQueue, underLock,
+    previews, accessFor, runReading, runCopy, workerForReading, now: () => now().getTime() });
   return Object.freeze({
     ...previews,
+    read: readings.start,
+    stopReading: readings.stop,
+    copy: (input) => readings.start(input, { copyOnly: true }),
+    status: readings.status,
+    sweep: typeof createStepAccess === "function" ? readings.sweep : async () => {},
+    activeReadingCount: readings.activeReadingCount,
+    async pauseForClosing(action) {
+      if (closing) return false;
+      closing = action;
+      try { await readings.pauseReadings(); }
+      catch (error) { closing = null; throw error; }
+      return true;
+    },
+    reopen() { closing = null; },
+    cancel(input) {
+      requireOpen();
+      return input.previewId !== undefined || input.uploadId !== undefined ? previews.cancel(input) : readings.cancel(input);
+    },
     admit,
     check,
     current,
@@ -152,15 +185,18 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     },
     // 4.2: under the folder's lock alone, as the command does (a new client has no case yet, so no queue).
     addClient({ label } = {}) {
+      requireOpen();
       return underLock(() => addRunnerClientLocked({ trialDir, label, now }));
     },
     // 4.3: the list changes under the folder's lock alone: the gate reads the consents at every retrieval and before every output. The
     // page's confirmation names the consent revision it showed.
     recordConsent({ caseId, action, parts, words = null, revision = null } = {}) {
+      requireOpen();
       if (action === "confirm" && (typeof revision !== "string" || !/^[0-9a-f]{16}$/u.test(revision))) throw new ValidationError("A confirmation names the consent it was asked on.");
       return underLock(async () => {
         const result = await recordRunnerConsentLocked({ trialDir, ownCaseId, caseId, action, parts, words, revision: action === "confirm" ? revision : null, now });
         if (action === "withdraw" && parts.includes("journal")) {
+          readings.withdraw(caseId);
           previews.dropPreview(caseId, new RuntimeError("This person's journal consent was withdrawn.", { code: "RUNNER_JOURNAL_CONSENT" }));
         }
         return result;

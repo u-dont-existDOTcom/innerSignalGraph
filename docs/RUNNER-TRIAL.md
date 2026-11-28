@@ -145,7 +145,10 @@ does without a terminal what `--add-client` and `--journal-consent` do, through 
 - **Delete this case** first stops the case's journal work and admits none until it is over (`createRunnerJournalSteps`,
   `stopForDeletion`); both consents stay as recorded.
 
-**Add journal** previews one PDF, UTF-8 text or Markdown, or Word file of up to 64 MB under version 2 consent. The filename stays in the browser. The preview shows counts and dates, expires after 15 minutes, and leaves nothing on disk. The preview sends nothing to a model. A `.sealed.json` server copy uses the same button under either standing consent version and goes straight into the encrypted vault after the import checks. **Key for a copy from the server** shows the public key for the export. The file reading and copy come in the next build. See `journal-previews.mjs` and `tests/runner-journal-upload.test.mjs`.
+**Add journal** previews one PDF, UTF-8 text or Markdown, or Word file of up to 64 MB under version 2 consent. The filename stays in the browser. The preview shows counts and dates, expires after 15 minutes, and leaves nothing on disk. The preview sends nothing to a model. A `.sealed.json` server copy uses the same button under either standing consent version and goes straight into the encrypted vault after the import checks. **Key for a copy from the server** shows the public key for the export. See `journal-previews.mjs` and `tests/runner-journal-upload.test.mjs`.
+
+
+**Read it and copy it in** sends the extracted journal to OpenAI through the runner's signed-in Codex, one page at a time. Stop, Restart and Stop of the runner pause the reading and keep completed pages. The row shows progress and pages that can be read again. The laptop builds the copy only after the encrypted reading and its signed receipts match the stored pages. The row says **Not tested yet: no reply uses it.** See `journal-reading.mjs`, `journal-reading-jobs.mjs` and `tests/runner-journal-steps.test.mjs`.
 
 A change of the list waits up to ten seconds for the trial folder's lock, then the page says the runner is busy. A confirmation names the
 consent it was asked on, and one asked on a view that changed since (a withdrawal from the command, say) is refused; a withdrawal always
@@ -257,11 +260,7 @@ A client's journal can inform their replies only through the session-use journal
    that run alone; the command prints the tool's numbers before the test's. The questions' author is `openai`, so the tool doesn't run
    with `--provider codex`, whose judge is GPT too.
 
-   Until a consent in its new words names GPT's questions (pull request 3 of that design), they run only on an invented journal: in a
-   trial folder set apart for invented journals by a file named `invented-journals-only` in it (with no permission for group or others;
-   no command writes it), never the default trial folder or a folder a runner starts from, one holding the icon's `launcher.json`
-   (refused even with the file), and on a copy whose first passage, in the copy's source order, is a passage a reply may quote whose
-   words are exactly this sentence of the code's, byte for byte (the invented-journal sentinel):
+   GPT's questions require standing journal consent in version 2's words. A folder explicitly marked `invented-journals-only` still requires a copy whose first passage, in source order, is a passage a reply may quote with these exact words:
 
    ```text
    This journal is invented for a test of InnerSignal, and nothing in it is anyone's: no person wrote it, no person is in it, and no reply to any person will ever quote it.
@@ -326,7 +325,7 @@ A client's journal can inform their replies only through the session-use journal
    every client's journal until its copy has passed again, and a receipt of the test's first design, which names no reader, opens nothing.
    Nothing here has been run against a model or a real journal. The method is as you decided in i77 (24 Nov 2026): this pass
    rule (2b), and GPT writes the questions and the planted answers from the journal's own quotes, part of the questions worded without the
-   quotes' words (3a; built as `--gpt-questions` above, on invented journals only for now).
+   quotes' words (3a; built as `--gpt-questions` above, under version 2 journal consent).
 
 Short of any of them, the turn's evidence records why (`journal_consent_missing`, `no_journal_copy`,
 `cold_test_receipt_missing` or `cold_test_receipt_mismatch`) and the reply is made from the conversation alone.

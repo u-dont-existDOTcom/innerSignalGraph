@@ -18,7 +18,7 @@ import { withOpenedRegularFile } from "../src/core/opened-regular-file.mjs";
 import { isOutside } from "../src/core/private-path.mjs";
 import { createJournalCopyKeyPair, importJournalCopy, journalCopyCorpusId, journalCopyRecipientDigest, journalCopySourceDigest, openJournalCopy, readSealedJournalCopy } from "../src/journal-import/journal-copy.mjs";
 import { MAX_SEALED_BYTES } from "../src/journal-import/sealed-copy-format.mjs";
-import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, clientJournalFolder, journalConsentState, readRunnerClients, syncFolder, writeRunnerClients } from "../src/runner-trial/clients.mjs";
+import { clientJournalFolder, journalConsentState, readRunnerClients, removeColdTestReceipts, syncFolder, writeRunnerClients } from "../src/runner-trial/clients.mjs";
 import { folderLockLeftNotice } from "../src/runner-trial/folder-lock.mjs";
 import { COLD_TEST_RULE } from "../src/runner-trial/cold-test-rule.mjs";
 import { COLD_QUESTIONS_TOOL } from "../src/runner-trial/cold-questions.mjs";
@@ -33,7 +33,6 @@ import { PRIVATE_CASE_SCOPES, PRIVATE_JOURNAL_PURPOSES, createPrivateCaseAccessS
 import { acquirePrivateRootWriterLock } from "../src/storage/shared-case-coordinator.mjs";
 import { COMMAND_LOCK_WAIT_MS, StartError, ask, checkTrialHome, defaultClaudeConfigDir, defaultTrialHome, privateFolder, repositoryRoot, trialSettings,
   withTrialFolderLock, writePrivateFile } from "./runner-trial-start.mjs";
-import { LAUNCHER_SETTINGS_FILE } from "./runner-launcher.mjs";
 
 // Each client's key for journal copies, in their journal folder: their Delete removes it, and with it the means to open any copy
 // sealed for them.
@@ -78,11 +77,8 @@ number (the one --journal-consent shows) and prints no label, no question id and
   --gpt-questions    in place of FILE: GPT writes this run's questions and planted wrong answers (the trial's sealed Codex worker,
                      on your ChatGPT plan, whatever --provider says) from passages of the copy it samples: at most
                      ${COLD_QUESTIONS_TOOL.budget.passages} passages, in at most ${COLD_QUESTIONS_TOOL.budget.calls} calls, before the test's own. The questions and their key
-                     are kept nowhere. Not with --provider codex, whose judge is GPT too. Until a consent in new words names it, it
-                     runs only on an invented journal: in a trial folder holding the file ${INVENTED_JOURNALS_ONLY_FILE} (no permission
-                     for group or others; no command writes it), never the default trial folder or one a runner starts from (holding
-                     ${LAUNCHER_SETTINGS_FILE}), and on a copy whose first passage is a passage a reply may quote whose words are
-                     exactly the invented-journal sentinel (docs/RUNNER-TRIAL.md).
+                     are kept nowhere. Needs journal consent in version 2's words. Not with --provider codex, whose judge is GPT too.
+                     In a folder marked ${INVENTED_JOURNALS_ONLY_FILE}, the copy's first passage must be the invented-journal sentinel.
   --provider mixed|claude|codex  the cold test's workers: mixed (the answers from GPT, judged by Claude), claude (both through
                      \`claude -p\`, signed in at ${RUNNER_CLAUDE_CONFIG_DIR}) or codex (both through \`codex exec\`, signed in)
   --dir PATH         the trial folder (default ${defaultTrialHome()})`;
@@ -215,17 +211,6 @@ export async function ensureJournalCopyKey({ home, number, lockWaitMs = COMMAND_
 export { oneTimeGrant };
 export const IMPORT_PURPOSES = JOURNAL_STEP_GRANTS.copy.purposes;
 
-// A file of the client's journal folder removed (their cold-test receipt, whatever copy it names, or the marker of the cold test started
-// last), and that made durable.
-async function removeJournalFile(resolved, caseId, name) {
-  const folder = clientJournalFolder(resolved, caseId);
-  try { await fsp.unlink(path.join(folder, name)); } catch (error) {
-    if (error?.code === "ENOENT") return;
-    throw error;
-  }
-  await syncFolder(folder);
-}
-
 // --import: the copy step's laptop half. Under the trial folder's lock and the vault's writer lock (which the running trial holds,
 // so the trial must be stopped), the sealed file is read where the owner put it and left there, opened with the chosen client's key (a
 // copy sealed for another client's key can't be opened), checked against the other clients' copies and the client's own, imported into
@@ -265,6 +250,7 @@ export async function importClientJournal({ home, number, sealedPath, lockWaitMs
     if (list.own_journal?.source_sha256 === sourceDigest) throw new StartError("That journal was already copied for you (or a copy of it begun); nothing was imported.");
     const other = list.clients.findIndex((entry) => entry !== client && entry.journal?.source_sha256 === sourceDigest);
     if (other >= 0) throw new StartError(`That journal was already copied for client ${other + 1} (or a copy of it begun); nothing was imported.`);
+    if (client.journal.reading) throw new StartError("Cancel the reading before importing a server copy.");
     const reserved = client.journal.source_sha256 ?? null;
     if (reserved !== null && reserved !== sourceDigest) {
       throw new StartError(`Client ${number}'s journal copy comes from another server case; to import a different one, delete their case first. Nothing was changed.`);
@@ -298,7 +284,7 @@ async function importOpenedCopy({ resolved, list, client, number, bundle }) {
       throw error;
     }
     try {
-      for (const name of [COLD_TEST_RECEIPT_FILE, COLD_TEST_ATTEMPT_FILE]) await removeJournalFile(resolved, client.case_id, name);
+      await removeColdTestReceipts(clientJournalFolder(resolved, client.case_id));
       // Also when an earlier import had removed them and couldn't make that durable.
       await syncFolder(clientJournalFolder(resolved, client.case_id));
     } catch (error) {
@@ -309,6 +295,8 @@ async function importOpenedCopy({ resolved, list, client, number, bundle }) {
       keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true });
     const result = await importJournalCopy({ caseAccessService: service, caseId: client.case_id, corpusId: journalCopyCorpusId(bundle), authContext: grant.authContext, bundle });
     client.journal = { ...client.journal, corpus_id: result.corpus_id };
+    delete client.journal.copy_counts;
+    delete client.journal.pending_corpus_id;
     await writeClientList(resolved, list, "the copy is in the client's case, but nothing uses it.");
     return { number, corpus_id: result.corpus_id, passages_verified: result.passages_verified, records_verified: result.records_verified };
   } finally {
@@ -355,22 +343,12 @@ function coldTestWorkers(settings, environment) {
     { environment, claudeCommand: environment.CLAUDE_COMMAND || "claude", codexCommand: environment.CODEX_COMMAND || "codex" });
 }
 
-// GPT's questions, until a consent in its new words names them (design, section 3): only in a trial folder that holds this file, a
-// regular file with no permission for group or others, and that is neither the default trial folder (the owner's runner's, by its real
-// path) nor one holding the icon's launcher.json. The shared job then checks the copy's first passage (createGptQuestionsWriter).
-const realFolder = async (folder) => {
-  try { return await fsp.realpath(folder); } catch { return path.resolve(folder); }
-};
-async function requireInventedFolder(resolved) {
-  const refusal = `GPT's questions run only on an invented journal until a consent in its new words names them: in a trial folder set apart for invented journals (one holding the file ${INVENTED_JOURNALS_ONLY_FILE}, with no permission for group or others), never the default trial folder or one a runner starts from (holding ${LAUNCHER_SETTINGS_FILE}). Nothing was changed.`;
-  if (await realFolder(resolved) === await realFolder(defaultTrialHome())) throw new StartError(refusal);
-  const launcher = await fsp.lstat(path.join(resolved, LAUNCHER_SETTINGS_FILE)).then(() => true, (error) => error?.code !== "ENOENT");
-  if (launcher) throw new StartError(refusal);
-  const marked = await readOpenedFileOrNull(path.join(resolved, INVENTED_JOURNALS_ONLY_FILE), (handle, info) => {
+// Preserve the invented-journal sentinel in a deliberately marked trial folder.
+async function inventedOnly(resolved) {
+  return (await readOpenedFileOrNull(path.join(resolved, INVENTED_JOURNALS_ONLY_FILE), (_handle, info) => {
     if ((info.mode & 0o077) !== 0) throw new StartError(`${INVENTED_JOURNALS_ONLY_FILE} must give group and others no permission (chmod 600 does). Nothing was changed.`);
     return true;
-  });
-  if (marked !== true) throw new StartError(refusal);
+  })) === true;
 }
 
 // What a stop of the questions tool tells, in fixed words, with its counts (numbers only).
@@ -413,9 +391,9 @@ export async function runClientColdTest({ home, number, questionsPath = null, gp
   if (gptQuestions) {
     if (questionsPath !== null) throw new StartError("Give a questions file or --gpt-questions, not both.");
     if (settings.workers[JUDGE_ROLE].provider === "codex") throw new StartError("GPT writes the questions, and one of OpenAI's judges the answers with --provider codex: choose mixed or claude. Nothing was changed.");
-    await requireInventedFolder(resolved);
+    const invented = await inventedOnly(resolved);
     const worker = questionWorker ?? new SealedCodexWorker({ command: environment.CODEX_COMMAND || "codex", model: "", effort: "medium", environment });
-    writeQuestions = createGptQuestionsWriter({ trialDir: resolved, worker, inventedOnly: true, random });
+    writeQuestions = createGptQuestionsWriter({ trialDir: resolved, worker, inventedOnly: invented, random });
   } else {
     questions = await readQuestionsFile(questionsPath);
     requireAnotherAuthor(questions, settings);

@@ -217,7 +217,7 @@ test("the work gate counts each piece of work until it ends, closes only while n
   await copying;
   await assert.rejects(gate.run("upload", async () => {}), /isn't a kind of the runner's work/u);
   assert.throws(() => gate.close("delete"), /closes for a restart or a stop/u);
-  assert.deepEqual([...RUNNER_WORK_KINDS], ["reply", "deletion", "copy"]);
+  assert.deepEqual([...RUNNER_WORK_KINDS], ["reply", "deletion", "copy", "reading"]);
 });
 
 test("the server asks the launcher with one fixed message, fails as unreachable when the channel can't take it, and has no link without a channel", async () => {

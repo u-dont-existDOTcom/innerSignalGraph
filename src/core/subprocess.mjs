@@ -27,8 +27,10 @@ export async function runSubprocess({
   cwd,
   env = process.env,
   timeoutMs = 900000,
-  label = command
+  label = command,
+  signal = null
 }) {
+  signal?.throwIfAborted();
   return await new Promise((resolve, reject) => {
     let stdout = "";
     let stderr = "";
@@ -43,37 +45,47 @@ export async function runSubprocess({
       detached: process.platform !== "win32"
     });
 
-    const timer = setTimeout(() => {
-      if (settled) return;
+    function kill() {
       try {
-        if (process.platform === "win32") child.kill("SIGKILL");
+        if (process.platform === "win32" || !child.pid) child.kill("SIGKILL");
         else process.kill(-child.pid, "SIGKILL");
       } catch {
         child.kill("SIGKILL");
       }
-      settled = true;
-      reject(new ProviderError(`${label} timed out after ${timeoutMs} ms.`, {
+    }
+    const cancel = () => kill();
+    signal?.addEventListener("abort", cancel, { once: true });
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      kill();
+      captureError = new ProviderError(`${label} timed out after ${timeoutMs} ms.`, {
         details: { command, args }
-      }));
+      });
     }, timeoutMs);
 
     child.on("error", (cause) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       reject(new ProviderError(`Could not start ${label}.`, {
         cause,
         details: { command, args }
       }));
     });
 
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       if (captureError) return;
       try {
         stdout = appendLimited(stdout, chunk, `${label} stdout`);
       } catch (error) {
         captureError = error;
-        child.kill("SIGKILL");
+        kill();
       }
     });
 
@@ -83,16 +95,17 @@ export async function runSubprocess({
         stderr = appendLimited(stderr, chunk, `${label} stderr`);
       } catch (error) {
         captureError = error;
-        child.kill("SIGKILL");
+        kill();
       }
     });
 
-    child.on("close", (code, signal) => {
+    child.on("close", (code, exitSignal) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
+      if (signal?.aborted) return reject(signal.reason);
       if (captureError) return reject(captureError);
-      resolve({ code, signal, stdout, stderr });
+      resolve({ code, signal: exitSignal, stdout, stderr });
     });
 
     child.stdin.on("error", (error) => {
