@@ -4,9 +4,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { ClaudeCliProvider } from "../src/providers/claude-cli.mjs";
 import { createProviders } from "../src/providers/factory.mjs";
 import { buildSupervisorReviewRuntime, createSupervisorReplyConnector } from "../src/server/supervisor-reply-setup.mjs";
 import { SUPERVISOR_REPLY_TOOL_DEFINITIONS } from "../src/server/supervisor-reply-tools.mjs";
+import { acquireFileWriterLock } from "../src/storage/shared-case-coordinator.mjs";
 import { CASE_ID, OTHER_CASE_ID, makeReplyEnvironment, scriptedProvider, serveReplyTools } from "./fixtures/supervisor-reply-environment.mjs";
 
 // Which keys the reply-draft review needs. The reviewer and the repair are Anthropic's, so a draft someone else wrote is reviewed
@@ -30,7 +32,7 @@ const PRICED_API = { ...API, ANTHROPIC_MODEL: MODEL };
 // whatever the developer's shell holds.
 const CONTROLLED = ["INNER_SIGNAL_MODE", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ACKNOWLEDGE_PROVIDER_RETENTION", "OPENAI_MODEL", "ANTHROPIC_MODEL",
   "RESPONSE_RENDERER_MODEL", "PRIVATE_RUNTIME_INVOCATION_ATTEMPTS", "REQUEST_TIMEOUT_MS", "ALLOW_CLAUDE_FABLE_USAGE", SETTING, CAP_SETTING, MONTHLY_CAP_SETTING, SPEND_SETTING,
-  "MAX_OUTPUT_TOKENS", "CLAUDE_COMMAND", "CODEX_COMMAND", "ANTHROPIC_AUTH_TOKEN", "SYNTHETIC_CHILD_ENV_FILE"];
+  "MAX_OUTPUT_TOKENS", "CLAUDE_COMMAND", "CODEX_COMMAND", "ANTHROPIC_AUTH_TOKEN", "SYNTHETIC_CHILD_ENV_FILE", "THERAPY_PROCESSING_MODE"];
 
 function setEnvironment(t, values) {
   const original = Object.fromEntries(CONTROLLED.map((key) => [key, process.env[key]]));
@@ -47,7 +49,7 @@ function setEnvironment(t, values) {
 // The two model services at the network edge. An audit answers what `verdicts` say, in turn; a repair answers a synthetic repair;
 // the first backend-drafting step returns a billable refusal, so it reaches settlement without a whole pipeline being scripted. Every request is recorded with the key it carried and the model it asked for. Addresses other
 // than the two services go through untouched, which is how the test talks to its own connector.
-function modelServices(t, { verdicts = ["pass"], usage = { input_tokens: 1, output_tokens: 1 }, backendUsage = { input_tokens: 100, output_tokens: 100 }, beforeRequest } = {}) {
+function modelServices(t, { verdicts = ["pass"], usage = { input_tokens: 1, output_tokens: 1 }, backendUsage = { input_tokens: 100, output_tokens: 100 }, beforeRequest, openaiResponse, backendResponse } = {}) {
   const requests = [];
   const counts = { audit: 0, repair: 0, other: 0, openai: 0 };
   const realFetch = globalThis.fetch;
@@ -62,6 +64,7 @@ function modelServices(t, { verdicts = ["pass"], usage = { input_tokens: 1, outp
     if (url === OPENAI_URL) {
       counts.openai += 1;
       requests.push({ url, stage: "openai", key: headers.get("authorization"), model: body.model });
+      if (openaiResponse) return openaiResponse(counts.openai);
       return Response.json({ error: { type: "api_error", message: "synthetic outage" } }, { status: 500 });
     }
     const prompt = body.messages[0].content;
@@ -70,7 +73,10 @@ function modelServices(t, { verdicts = ["pass"], usage = { input_tokens: 1, outp
     const [system] = Array.isArray(body.system) ? body.system : [];
     requests.push({ url, stage, key: headers.get("x-api-key"), model: body.model, bodyBytes: Buffer.byteLength(init.body), maxOutputTokens: body.max_tokens, cachedSystem: system?.type === "text" && Boolean(system.text) && system.cache_control?.type === "ephemeral" });
     await beforeRequest?.(stage);
-    if (stage === "other") return Response.json({ stop_reason: "refusal", usage: backendUsage });
+    if (stage === "other") {
+      if (backendResponse) return backendResponse(counts.other);
+      return Response.json({ stop_reason: "refusal", usage: backendUsage });
+    }
     const id = `msg_synthetic_${requests.length}`;
     let text;
     if (stage === "audit") {
@@ -199,6 +205,31 @@ test("an unpriced audit or repair model leaves review unavailable from startup",
 });
 
 const CAP_REFUSAL = "InnerSignal cannot review a draft right now because the Anthropic daily spending cap was reached. Nothing was approved.";
+
+for (const [change, period, spendUnits, monthSpendUnits, replace] of [
+  ["deleted", "daily", 50_000_000, 50_000_000, (file) => fs.unlink(file)],
+  ["lowered", "monthly", 0, 1_500_000_000, async (file, entry) => {
+    const replacement = `${file}.replacement`;
+    await fs.writeFile(replacement, JSON.stringify({ ...entry, monthSpendUnits: 0 }));
+    await fs.rename(replacement, file);
+  }]
+]) {
+  test(`the first call keeps the startup ${period} balance when the ledger is ${change}`, async (t) => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "supervisor-spend-startup-"));
+    t.after(() => fs.rm(directory, { recursive: true, force: true }));
+    const file = path.join(directory, "spend.json");
+    const day = new Date().toISOString().slice(0, 10);
+    const entry = { day, month: day.slice(0, 7), spendUnits, monthSpendUnits };
+    await fs.writeFile(file, JSON.stringify(entry));
+    const rig = await hostedConnector(t, { ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY, [SPEND_SETTING]: file });
+    assert.equal(rig.tools.reviewAvailable, true);
+    await replace(file, entry);
+
+    const answer = await rig.refused("submit_reply_draft", { case_id: CASE_ID, source: "external_draft", text: "Synthetic reply.", idempotency_key: "startup-balance" });
+    assert.equal(answer.code, `SUPERVISOR_${period.toUpperCase()}_CAP_REACHED`);
+    assert.equal(rig.services.requests.length, 0);
+  });
+}
 
 test("a ledger read failure after startup refuses the review with the fixed tool code", async (t) => {
   const rig = await hostedConnector(t, { ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY });
@@ -367,6 +398,76 @@ test("with both keys everything works as it did: Anthropic reviews, and InnerSig
   assert.equal(spend.monthSpendUnits, spend.spendUnits);
 });
 
+test("shutdown waits for a parallel Anthropic call to settle after forensic review finishes", async (t) => {
+  const fixture = JSON.parse(await fs.readFile(new URL("../fixtures/mock-responses/A001.json", import.meta.url), "utf8"));
+  const extraction = {
+    ...fixture.anthropic.case_extraction,
+    path_update: null,
+    relational_readiness: null,
+    romance_guide_context: null,
+    threat_pathway: null,
+    compatibility_assessment: null
+  };
+  const audit = {
+    ...fixture.openai.case_audit,
+    corrected_strategy_review: null,
+    invalidate_strategy_review: false,
+    corrected_romance_guide_context: null,
+    invalidate_romance_guide_context: false,
+    corrected_threat_pathway: null,
+    invalidate_threat_pathway: false,
+    corrected_compatibility_assessment: null,
+    invalidate_compatibility_assessment: false
+  };
+  const inFlight = Promise.withResolvers();
+  const finishAnthropic = Promise.withResolvers();
+  const usage = { input_tokens: 0, output_tokens: 10 };
+  const rig = await hostedConnector(t, {
+    ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY, OPENAI_API_KEY: OPENAI_KEY,
+    THERAPY_PROCESSING_MODE: "forensic", PRIVATE_RUNTIME_INVOCATION_ATTEMPTS: "1"
+  }, {
+    async openaiResponse(call) {
+      if (call === 1) return Response.json({ output_text: JSON.stringify(audit) });
+      await inFlight.promise;
+      return Response.json({ error: { type: "api_error" } }, { status: 500 });
+    },
+    async backendResponse(call) {
+      if (call === 1) {
+        return Response.json({ content: [{ type: "text", text: JSON.stringify(extraction) }], usage });
+      }
+      inFlight.resolve();
+      await finishAnthropic.promise;
+      return Response.json({ stop_reason: "refusal", usage });
+    }
+  });
+  const file = path.join(rig.env.rootDir, "supervisor-spend.json");
+  const acquire = () => acquireFileWriterLock({ lockPath: `${file}.lock` });
+  let closing;
+  try {
+    const answer = await rig.refused("submit_reply_draft", { case_id: CASE_ID, source: "backend_produced", idempotency_key: "forensic-shutdown" });
+    assert.equal(answer.code, "SUPERVISOR_REVIEW_UNAVAILABLE");
+    assert.deepEqual(rig.services.stages(), ["other", "openai", "openai", "other"]);
+    assert.ok(JSON.parse(await fs.readFile(file, "utf8")).spendUnits > 2_000, "the parallel call still has a hold");
+    closing = rig.tools.close();
+    await assert.rejects(async () => {
+      const contender = await acquire();
+      await contender.release();
+    }, { code: "PRIVATE_ROOT_WRITER_ACTIVE" });
+  } finally {
+    inFlight.resolve();
+    finishAnthropic.resolve();
+    await closing;
+  }
+  const next = await acquire();
+  try {
+    const balance = JSON.parse(await fs.readFile(file, "utf8"));
+    assert.equal(balance.spendUnits, 2_000);
+    assert.equal(balance.monthSpendUnits, 2_000);
+  } finally {
+    await next.release();
+  }
+});
+
 test("a key that is blank counts as no key: no OpenAI provider is built from it", async (t) => {
   for (const blank of ["", "   "]) {
     await t.test(`an OpenAI key of ${JSON.stringify(blank)}`, async (sub) => {
@@ -410,6 +511,27 @@ else process.exitCode = 9;
   await assert.rejects(fs.stat(path.join(rig.env.rootDir, "supervisor-spend.json.lock")), { code: "ENOENT" });
 });
 
+test("a supplied CLI environment builds CLI providers even when the process is configured for API mode", async (t) => {
+  setEnvironment(t, { ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY, OPENAI_API_KEY: OPENAI_KEY });
+  const { access, rootDir } = await makeReplyEnvironment(t, { withTools: false });
+  const environment = { [SETTING]: "true", INNER_SIGNAL_MODE: "cli", CLAUDE_COMMAND: "synthetic-supplied-claude" };
+  let providers;
+  const connector = await createSupervisorReplyConnector({
+    access,
+    environment,
+    createProvidersFn(config, options) {
+      providers = createProviders(config, options);
+      return providers;
+    }
+  });
+  t.after(() => connector.close());
+  assert.equal(connector.reviewAvailable, true);
+  assert.ok(providers.anthropic instanceof ClaudeCliProvider);
+  assert.equal(providers.anthropic.command, environment.CLAUDE_COMMAND);
+  assert.equal(providers.anthropic.environment.INNER_SIGNAL_MODE, "cli");
+  await assert.rejects(fs.stat(path.join(rootDir, "supervisor-spend.json.lock")), { code: "ENOENT" });
+});
+
 test("the setup asks for the Anthropic providers alone only when it has an Anthropic key and no OpenAI key, in api mode", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "supervisor-spend-setup-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -417,10 +539,15 @@ test("the setup asks for the Anthropic providers alone only when it has an Anthr
   const source = {};
   const run = async (environment) => {
     const calls = [];
+    const supplied = { ...environment, [SPEND_SETTING]: path.join(dir, "spend.json") };
     const built = await buildSupervisorReviewRuntime({
-      environment: { ...environment, [SPEND_SETTING]: path.join(dir, "spend.json") },
+      environment: supplied,
       source,
-      loadConfigFn: (...args) => { calls.push(["loadConfig", ...args]); return { anthropicModel: MODEL, privateRuntimeInvocationAttempts: 2 }; },
+      loadConfigFn: (overrides, { environment, providers }) => {
+        assert.equal(environment, supplied);
+        calls.push(["loadConfig", overrides, ...(providers ? [providers] : [])]);
+        return { anthropicModel: MODEL, privateRuntimeInvocationAttempts: 2 };
+      },
       createProvidersFn: (config, options) => {
         calls.push(["createProviders", ...(options?.providers ? [options.providers] : [])]);
         assert.equal(options?.anthropicOptions?.cacheSystemPrompt, environment.INNER_SIGNAL_MODE === "api" ? true : undefined);
@@ -431,8 +558,8 @@ test("the setup asks for the Anthropic providers alone only when it has an Anthr
     await built.spendLock?.release();
     return { calls, built };
   };
-  const anthropicOnly = [["loadConfig", {}, { providers: ["anthropic"] }], ["createProviders", ["anthropic"]]];
-  const defaults = [["loadConfig"], ["createProviders"]];
+  const anthropicOnly = [["loadConfig", {}, ["anthropic"]], ["createProviders", ["anthropic"]]];
+  const defaults = [["loadConfig", {}], ["createProviders"]];
   const cases = [
     ["api, Anthropic key only", { ...API, ANTHROPIC_API_KEY: ANTHROPIC_KEY }, anthropicOnly, false],
     ["api, Anthropic key and a blank OpenAI key", { ...API, ANTHROPIC_API_KEY: ANTHROPIC_KEY, OPENAI_API_KEY: "  " }, anthropicOnly, false],

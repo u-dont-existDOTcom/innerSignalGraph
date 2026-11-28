@@ -4,7 +4,7 @@ import { acquireFileWriterLock } from "../storage/shared-case-coordinator.mjs";
 import { hasAnthropicPrice } from "../providers/anthropic-prices.mjs";
 import { createPrivateSupervisorDraftService } from "../supervisor/private-supervisor-draft.mjs";
 import { createSupervisorReviewRunner } from "../supervisor/private-supervisor-review-runner.mjs";
-import { createSupervisorSpendLedger, readSupervisorDailyCap, readSupervisorMonthlyCap, readSupervisorSpendLedger, SUPERVISOR_SPEND_FILENAME } from "../supervisor/supervisor-spend.mjs";
+import { assertRegularSpendFile, createSupervisorSpendLedger, readSupervisorDailyCap, readSupervisorMonthlyCap, SUPERVISOR_SPEND_FILENAME } from "../supervisor/supervisor-spend.mjs";
 import { createSupervisorReplyTools } from "./supervisor-reply-tools.mjs";
 
 // Turns the reply-draft connector tools on, from configuration. They are off unless INNER_SIGNAL_MCP_SUPERVISOR_DRAFTS is set to
@@ -50,18 +50,20 @@ export async function buildSupervisorReviewRuntime({ environment = process.env, 
     const loadConfig = loadConfigFn ?? (await import("../core/config.mjs")).loadConfig;
     const createProviders = createProvidersFn ?? (await import("../providers/factory.mjs")).createProviders;
     const { createPrivateTherapyModelRuntime } = await import("../supervisor/private-therapy-model-runtime.mjs");
-    const config = anthropicOnly ? loadConfig({}, { providers: ANTHROPIC_ONLY }) : loadConfig();
+    const config = loadConfig({}, { environment, ...(anthropicOnly ? { providers: ANTHROPIC_ONLY } : {}) });
     let file;
+    let spendLedger;
     let providerOptions;
     if (api) {
       if (![config.anthropicModel, config.responseRendererModel || config.anthropicModel].every(hasAnthropicPrice)) return unavailable("NO_PRICE_FOR_MODEL");
       file = path.resolve(environment.INNER_SIGNAL_SUPERVISOR_SPEND_FILE ?? path.join(privateRoot, SUPERVISOR_SPEND_FILENAME));
+      spendLedger = createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd });
       providerOptions = {
         ...(anthropicOnly ? { providers: ANTHROPIC_ONLY } : {}),
-        anthropicOptions: { cacheSystemPrompt: true, requestBudget: createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd }) }
+        anthropicOptions: { cacheSystemPrompt: true, requestBudget: spendLedger.requestBudget }
       };
     } else {
-      const cliEnvironment = { ...process.env };
+      const cliEnvironment = { ...environment };
       delete cliEnvironment.ANTHROPIC_API_KEY;
       delete cliEnvironment.ANTHROPIC_AUTH_TOKEN;
       providerOptions = { cliEnvironment };
@@ -69,14 +71,16 @@ export async function buildSupervisorReviewRuntime({ environment = process.env, 
     const providers = createProviders(config, providerOptions);
     const complete = createPrivateTherapyModelRuntime({ privateCaseSource: source, providers, config });
     let spendLock;
-    if (api) {
+    if (spendLedger) {
+      const lockPath = `${file}.lock`;
+      await assertRegularSpendFile(lockPath);
       try {
-        spendLock = await acquireFileWriterLock({ lockPath: `${file}.lock` });
+        spendLock = await acquireFileWriterLock({ lockPath });
       } catch (error) {
         return unavailable(error?.code === "PRIVATE_ROOT_WRITER_ACTIVE" ? "SUPERVISOR_SPEND_LEDGER_BUSY" : "PROVIDER_SETUP_FAILED");
       }
       try {
-        await readSupervisorSpendLedger(file);
+        await spendLedger.initialize();
       } catch (error) {
         await spendLock.release();
         throw error;
@@ -88,6 +92,7 @@ export async function buildSupervisorReviewRuntime({ environment = process.env, 
       runtime: anthropicOnly ? Object.freeze({ auditCandidate: complete.auditCandidate, repairCandidate: complete.repairCandidate }) : complete,
       reason: null,
       spendLock,
+      spendLedger,
       backendDrafts: !anthropicOnly,
       maximumInvocationAttempts: config.privateRuntimeInvocationAttempts ?? DEFAULT_INVOCATION_ATTEMPTS
     };
@@ -137,8 +142,13 @@ export async function createSupervisorReplyConnector({
     dailyCapUsd,
     monthlyCapUsd,
     async close() {
-      await runner.idle();
-      await built.spendLock?.release();
+      try {
+        await runner.idle();
+      } finally {
+        // A failed parallel drafting stage can leave its sibling's Anthropic call in flight.
+        await built.spendLedger?.idle();
+        await built.spendLock?.release();
+      }
     }
   });
 }

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -60,7 +60,7 @@ async function setup(t) {
 }
 
 // Starts the connector from `entry` (the repository's, or a copy laid out like the hosted image) and waits until it is ready.
-async function start(t, environment, { entry = path.join(repositoryRoot, "src/cli/private-case-mcp.mjs"), cwd = repositoryRoot, settings = {} } = {}) {
+async function start(t, environment, { entry = path.join(repositoryRoot, "src/cli/private-case-mcp.mjs"), cwd = repositoryRoot, settings = {}, readyTimeoutMs = 30_000 } = {}) {
   const env = { ...process.env };
   for (const key of CONTROLLED) delete env[key];
   Object.assign(env, settings);
@@ -82,7 +82,8 @@ async function start(t, environment, { entry = path.join(repositoryRoot, "src/cl
   let stopped = false;
   void exited.then(() => { stopped = true; });
   let ready = null;
-  for (let attempt = 0; attempt < 1_200 && ready === null; attempt += 1) {
+  const deadline = Date.now() + readyTimeoutMs;
+  while (ready === null && Date.now() < deadline) {
     const text = await fs.readFile(readyPath, "utf8").catch(() => null);
     if (text != null) ready = JSON.parse(text);
     else if (stopped) break;
@@ -405,22 +406,26 @@ for (const [missing, overrides, reason] of [
   });
 }
 
-for (const [description, putLedger] of [
+const putFifo = (file) => execFileSync("mkfifo", [file]);
+for (const [description, putFile, suffix = "", readyTimeoutMs] of [
   ["a directory", (file) => fs.mkdir(file)],
   ["a symlink loop", (file) => fs.symlink(path.basename(file), file)],
   ["corrupt JSON", (file) => fs.writeFile(file, "{broken")],
+  ["a FIFO at the ledger path", putFifo, "", 5_000],
+  ["a FIFO at the lock path", putFifo, ".lock", 5_000],
   ["a future date", (file) => {
     const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
     return fs.writeFile(file, JSON.stringify({ day: tomorrow, spendUnits: 0 }));
   }]
 ]) {
-  test(`a ledger containing ${description} disables review at startup and releases the lock`, async (t) => {
+  test(`a spending ledger with ${description} disables review at startup and leaves the lock free`, async (t) => {
     const environment = await setup(t);
     const file = path.join(environment.base, "shared-spend.json");
     const settings = { [SETTING]: "true", ...API_SETTINGS, [SPEND_SETTING]: file };
-    await putLedger(file);
+    const unusablePath = file + suffix;
+    await putFile(unusablePath);
 
-    const unusable = await start(t, environment, { settings });
+    const unusable = await start(t, environment, { settings, readyTimeoutMs });
     assert.equal(unusable.ready.supervisorReview, "unavailable");
     assert.equal(unusable.ready.supervisorBackendDrafts, "unavailable");
     const reason = "SUPERVISOR_SPEND_LEDGER_UNREADABLE";
@@ -429,7 +434,7 @@ for (const [description, putLedger] of [
     assert.equal(answer.isError, true);
     assert.deepEqual(answer.structured, { code: "SUPERVISOR_REVIEW_UNAVAILABLE", reasons: [reason] });
 
-    await fs.rm(file, { recursive: true });
+    await fs.rm(unusablePath, { recursive: true });
     assert.equal((await start(t, environment, { settings })).ready.supervisorReview, "available");
   });
 }

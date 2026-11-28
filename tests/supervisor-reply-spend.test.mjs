@@ -30,7 +30,7 @@ async function spendFile(t) {
 }
 
 function budget(file, options = {}) {
-  return createSupervisorSpendLedger({ file, dailyCapUsd: 5, monthlyCapUsd: 150, now: () => LATE, ...options });
+  return createSupervisorSpendLedger({ file, dailyCapUsd: 5, monthlyCapUsd: 150, now: () => LATE, ...options }).requestBudget;
 }
 
 for (const [period, readCap, setting, fallback, max] of [

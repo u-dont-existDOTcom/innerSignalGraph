@@ -42,7 +42,17 @@ const spendAboveHold = () => new RuntimeError("An Anthropic usage receipt exceed
 });
 const validUnits = (units) => Number.isSafeInteger(units) && units >= 0;
 
+export async function assertRegularSpendFile(file) {
+  try {
+    if ((await fs.lstat(file)).isFile()) return;
+  } catch (error) {
+    if (error?.code === "ENOENT") return;
+  }
+  throw ledgerUnreadable();
+}
+
 export async function readSupervisorSpendLedger(file, day = utcDay(Date.now())) {
+  await assertRegularSpendFile(file);
   let entry;
   try {
     entry = JSON.parse(await fs.readFile(file, "utf8"));
@@ -131,7 +141,7 @@ export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, 
     return balance;
   }
 
-  return function requestBudget(model, body, maxOutputTokens, request) {
+  function requestBudget(model, body, maxOutputTokens, request) {
     const result = tail.then(async () => {
       if (!hasAnthropicPrice(model)) throw new RuntimeError("This model has no supervisor review price.", { code: "NO_PRICE_FOR_MODEL" });
       const maximumCost = anthropicMaximumCallCostUsd(model, body, maxOutputTokens);
@@ -165,5 +175,15 @@ export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, 
     });
     tail = result.catch(() => {});
     return result;
+  }
+
+  return {
+    requestBudget,
+    async initialize() {
+      remembered = await readSupervisorSpendLedger(file, utcDay(now()));
+    },
+    idle() {
+      return tail;
+    }
   };
 }
