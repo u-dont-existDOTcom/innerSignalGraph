@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { createProviders } from "../src/providers/factory.mjs";
 import { buildSupervisorReviewRuntime, createSupervisorReplyConnector } from "../src/server/supervisor-reply-setup.mjs";
 import { SUPERVISOR_REPLY_TOOL_DEFINITIONS } from "../src/server/supervisor-reply-tools.mjs";
-import { CASE_ID, makeReplyEnvironment, scriptedProvider, serveReplyTools } from "./fixtures/supervisor-reply-environment.mjs";
+import { CASE_ID, OTHER_CASE_ID, makeReplyEnvironment, scriptedProvider, serveReplyTools } from "./fixtures/supervisor-reply-environment.mjs";
 
 // Which keys the reply-draft review needs. The reviewer and the repair are Anthropic's, so a draft someone else wrote is reviewed
 // with an Anthropic key alone; a draft InnerSignal writes itself also needs the OpenAI key. These tests build the connector the way
@@ -16,11 +19,15 @@ const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
 const OPENAI_URL = "https://api.openai.com/v1/responses";
 const ANTHROPIC_KEY = "synthetic-anthropic-key-not-real";
 const OPENAI_KEY = "synthetic-openai-key-not-real";
+const MODEL = "claude-sonnet-5-5";
+const CAP_SETTING = "INNER_SIGNAL_SUPERVISOR_DAILY_CAP_USD";
+const SPEND_SETTING = "INNER_SIGNAL_SUPERVISOR_SPEND_FILE";
 const API = Object.freeze({ INNER_SIGNAL_MODE: "api", ACKNOWLEDGE_PROVIDER_RETENTION: "true" });
+const PRICED_API = { ...API, ANTHROPIC_MODEL: MODEL };
 // Every setting that changes which models or how many attempts the review uses. A test sets the ones it means; the rest are cleared,
 // whatever the developer's shell holds.
 const CONTROLLED = ["INNER_SIGNAL_MODE", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ACKNOWLEDGE_PROVIDER_RETENTION", "OPENAI_MODEL", "ANTHROPIC_MODEL",
-  "RESPONSE_RENDERER_MODEL", "PRIVATE_RUNTIME_INVOCATION_ATTEMPTS", "REQUEST_TIMEOUT_MS", "ALLOW_CLAUDE_FABLE_USAGE", SETTING];
+  "RESPONSE_RENDERER_MODEL", "PRIVATE_RUNTIME_INVOCATION_ATTEMPTS", "REQUEST_TIMEOUT_MS", "ALLOW_CLAUDE_FABLE_USAGE", SETTING, CAP_SETTING, SPEND_SETTING];
 
 function setEnvironment(t, values) {
   const original = Object.fromEntries(CONTROLLED.map((key) => [key, process.env[key]]));
@@ -38,13 +45,16 @@ function setEnvironment(t, values) {
 // any other request to Anthropic (the step that writes a draft) fails as an outage would, which shows it was reached without a
 // whole pipeline being scripted. Every request is recorded with the key it carried and the model it asked for. Addresses other
 // than the two services go through untouched, which is how the test talks to its own connector.
-function modelServices(t, { verdicts = ["pass"] } = {}) {
+function modelServices(t, { verdicts = ["pass"], usage = { input_tokens: 1, output_tokens: 1 }, beforeRequest } = {}) {
   const requests = [];
   const counts = { audit: 0, repair: 0, other: 0, openai: 0 };
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (input, init = {}) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    if (url !== ANTHROPIC_URL && url !== OPENAI_URL) return realFetch(input, init);
+    if (url !== ANTHROPIC_URL && url !== OPENAI_URL) {
+      assert.equal(new URL(url).hostname, "127.0.0.1", "only the local connector may use the real fetch");
+      return realFetch(input, init);
+    }
     const headers = new Headers(init.headers);
     const body = JSON.parse(init.body);
     if (url === OPENAI_URL) {
@@ -55,7 +65,9 @@ function modelServices(t, { verdicts = ["pass"] } = {}) {
     const prompt = body.messages[0].content;
     const stage = prompt.startsWith("AUTHORIZED AUDIT PACKET\n") ? "audit" : prompt.startsWith("AUTHORIZED REPAIR PACKET\n") ? "repair" : "other";
     counts[stage] += 1;
-    requests.push({ url, stage, key: headers.get("x-api-key"), model: body.model });
+    const [system] = Array.isArray(body.system) ? body.system : [];
+    requests.push({ url, stage, key: headers.get("x-api-key"), model: body.model, cachedSystem: system?.type === "text" && Boolean(system.text) && system.cache_control?.type === "ephemeral" });
+    await beforeRequest?.(stage);
     if (stage === "other") return Response.json({ error: { type: "api_error", message: "synthetic outage" } }, { status: 500 });
     const id = `msg_synthetic_${requests.length}`;
     let text;
@@ -70,7 +82,7 @@ function modelServices(t, { verdicts = ["pass"] } = {}) {
       text = JSON.stringify({ exact_text: `Synthetic repaired reply ${counts.repair}.` });
     }
     return Response.json(
-      { id, type: "message", role: "assistant", model: body.model, content: [{ type: "text", text }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } },
+      { id, type: "message", role: "assistant", model: body.model, content: [{ type: "text", text }], stop_reason: "end_turn", usage },
       { headers: { "request-id": `req_${id}` } }
     );
   };
@@ -80,10 +92,10 @@ function modelServices(t, { verdicts = ["pass"] } = {}) {
 
 // The connector as the hosted server builds it: from settings, with the real configuration and provider factory. `built` records
 // what the factory built, so a test can see which providers exist.
-async function hostedConnector(t, settings, { verdicts } = {}) {
+async function hostedConnector(t, settings, { runnerOptions, ...modelOptions } = {}) {
   setEnvironment(t, { [SETTING]: "true", ...settings });
   const env = await makeReplyEnvironment(t, { withTools: false });
-  const services = modelServices(t, { verdicts });
+  const services = modelServices(t, modelOptions);
   const events = [];
   const built = [];
   const tools = await createSupervisorReplyConnector({
@@ -91,7 +103,7 @@ async function hostedConnector(t, settings, { verdicts } = {}) {
     environment: process.env,
     // These calls must come back with the review's outcome (an audit, a repair and a second audit, through local model-service
     // stubs and the encrypted store), which took over 5 s under the full suite's load; they wait for it.
-    runnerOptions: { budgetMs: 30_000, cooldownMs: 0 },
+    runnerOptions: { budgetMs: 30_000, cooldownMs: 0, ...runnerOptions },
     log: (event) => events.push(event),
     createProvidersFn: (config, options) => {
       const providers = createProviders(config, options);
@@ -118,7 +130,7 @@ async function reviewAnExternalDraft(rig, key) {
 }
 
 test("with only an Anthropic key, a draft someone else wrote is reviewed, repaired and approved, and no OpenAI provider is built or called", async (t) => {
-  const rig = await hostedConnector(t, { ...API, ANTHROPIC_API_KEY: ANTHROPIC_KEY }, { verdicts: ["fail", "pass"] });
+  const rig = await hostedConnector(t, { ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY }, { verdicts: ["fail", "pass"] });
   assert.equal(rig.tools.reviewAvailable, true);
   assert.equal(rig.tools.backendDraftsAvailable, false);
   assert.deepEqual(rig.events, [{ event: "supervisor_review", available: true, reason: null, backend_drafts: false }]);
@@ -127,13 +139,16 @@ test("with only an Anthropic key, a draft someone else wrote is reviewed, repair
   await reviewAnExternalDraft(rig, "key-anthropic-only");
   assert.deepEqual(rig.services.stages(), REPAIRED_ONCE, "the draft was audited, repaired and audited again, by the model service and nothing else");
   assert.ok(rig.services.requests.every((request) => request.url === ANTHROPIC_URL && request.key === ANTHROPIC_KEY), "every request went to Anthropic with the Anthropic key");
+  assert.ok(rig.services.requests.every((request) => request.cachedSystem), "every audit and repair opts in to system caching");
+  const spend = JSON.parse(await fs.readFile(path.join(rig.env.rootDir, "supervisor-spend.json"), "utf8"));
+  assert.equal(spend.spendUnits, 360, "the default private-root ledger includes both audits and the repair");
   assert.equal(rig.services.counts.openai, 0, "OpenAI was never called");
   const record = await rig.env.reload();
   assert.equal(record.candidate_responses.filter((candidate) => candidate.status === "approved_for_delivery").length, 1);
 });
 
 test("with only an Anthropic key, asking InnerSignal to write the draft is refused before anything is stored or any model is asked, and says why in plain words", async (t) => {
-  const rig = await hostedConnector(t, { ...API, ANTHROPIC_API_KEY: ANTHROPIC_KEY });
+  const rig = await hostedConnector(t, { ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY });
   const before = await rig.env.fingerprint();
   const answer = await rig.call("submit_reply_draft", { case_id: CASE_ID, source: "backend_produced", idempotency_key: "key-backend-only-anthropic" });
   assert.equal(answer.status, 200);
@@ -162,23 +177,88 @@ test("with only an Anthropic key, asking InnerSignal to write the draft is refus
   assert.notEqual(external.structured?.code, "SUPERVISOR_REVIEW_UNAVAILABLE", "an external draft is not refused for the missing OpenAI key");
 });
 
-test("in the Anthropic-only setup the models are the API-mode defaults, which is why a deploy should set ANTHROPIC_MODEL", async (t) => {
-  const rig = await hostedConnector(t, { ...API, ANTHROPIC_API_KEY: ANTHROPIC_KEY }, { verdicts: ["fail", "pass"] });
-  await reviewAnExternalDraft(rig, "key-default-models");
-  assert.deepEqual(rig.services.requests.map((request) => [request.stage, request.model]), [
-    ["audit", "claude-fable-5"],
-    ["repair", "claude-opus-5"],
-    ["audit", "claude-fable-5"]
-  ], "unset, the reviewer is claude-fable-5 and the repair is claude-opus-5");
+test("an unpriced audit or repair model leaves review unavailable from startup", async (t) => {
+  for (const models of [{}, { ANTHROPIC_MODEL: "synthetic-unpriced-audit", RESPONSE_RENDERER_MODEL: MODEL }, { ANTHROPIC_MODEL: MODEL, RESPONSE_RENDERER_MODEL: "synthetic-unpriced-repair" }]) {
+    await t.test(JSON.stringify(models), async (sub) => {
+      const rig = await hostedConnector(sub, { ...API, ANTHROPIC_API_KEY: ANTHROPIC_KEY, ...models });
+      assert.equal(rig.tools.reviewAvailable, false);
+      assert.equal(rig.tools.backendDraftsAvailable, false);
+      assert.deepEqual(rig.events, [{ event: "supervisor_review", available: false, reason: "NO_PRICE_FOR_MODEL", backend_drafts: false }]);
+      const before = await rig.env.fingerprint();
+      const answer = await rig.call("submit_reply_draft", { case_id: CASE_ID, source: "external_draft", text: "Synthetic reply.", idempotency_key: "unpriced" });
+      assert.equal(answer.isError, true);
+      assert.deepEqual(answer.structured, { code: "SUPERVISOR_REVIEW_UNAVAILABLE", reasons: ["NO_PRICE_FOR_MODEL"] });
+      assert.equal(answer.text, 'InnerSignal cannot review a draft because an Anthropic model used for review has no price. Nothing was approved.\n{"reasons":["NO_PRICE_FOR_MODEL"]}');
+      assert.equal(rig.services.requests.length, 0);
+      assert.equal(await rig.env.fingerprint(), before);
+    });
+  }
+});
+
+const CAP_REFUSAL = "InnerSignal cannot review a draft right now because the Anthropic daily spending cap was reached. Nothing was approved.";
+
+test("a charged audit reaches the cap before the repair and no reply is approved", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "supervisor-spend-override-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "custom-spend.json");
+  const rig = await hostedConnector(t, { ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY, [CAP_SETTING]: "1", [SPEND_SETTING]: file }, {
+    verdicts: ["fail"], usage: { output_tokens: 100_000 }
+  });
+  const answer = await rig.call("submit_reply_draft", { case_id: CASE_ID, source: "external_draft", text: "Synthetic reply.", idempotency_key: "capped-repair" });
+  assert.equal(answer.isError, true);
+  assert.deepEqual(answer.structured, { code: "SUPERVISOR_DAILY_CAP_REACHED" });
+  assert.equal(answer.text, CAP_REFUSAL);
+  const status = await rig.refused("get_reply_draft_status", { case_id: CASE_ID, idempotency_key: "capped-repair" });
+  assert.equal(status.code, "SUPERVISOR_DAILY_CAP_REACHED");
+  assert.deepEqual(rig.services.stages(), ["audit"], "neither repair nor a retry sent an Anthropic request");
+  assert.ok((await rig.env.reload()).candidate_responses.every((candidate) => candidate.status !== "approved_for_delivery"));
+  assert.equal(JSON.parse(await fs.readFile(file, "utf8")).spendUnits, 10_000_000);
+  await assert.rejects(fs.stat(path.join(rig.env.rootDir, "supervisor-spend.json")), { code: "ENOENT" });
+});
+
+test("a zero cap blocks the first call of backend drafting", async (t) => {
+  const rig = await hostedConnector(t, { ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY, OPENAI_API_KEY: OPENAI_KEY, [CAP_SETTING]: "0" });
+  const before = await rig.env.fingerprint();
+  const answer = await rig.call("submit_reply_draft", { case_id: CASE_ID, source: "backend_produced", idempotency_key: "capped-backend" });
+  assert.equal(answer.isError, true);
+  assert.deepEqual(answer.structured, { code: "SUPERVISOR_DAILY_CAP_REACHED" });
+  assert.equal(answer.text, CAP_REFUSAL);
+  assert.deepEqual(rig.services.stages(), []);
+  assert.equal(await rig.env.fingerprint(), before);
+});
+
+test("concurrent case reviews share one cap and a missing usage receipt costs one dollar", { timeout: 10_000 }, async (t) => {
+  const { promise: started, resolve: markStarted } = Promise.withResolvers();
+  const { promise: held, resolve: release } = Promise.withResolvers();
+  t.after(release);
+  const rig = await hostedConnector(t, { ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY, [CAP_SETTING]: "1" }, {
+    usage: null,
+    runnerOptions: { budgetMs: 200 },
+    beforeRequest: () => { markStarted(); return held; }
+  });
+  const first = rig.submit({ text: "Synthetic first reply.", idempotency_key: "first" });
+  await started;
+  const second = await rig.submit({ case_id: OTHER_CASE_ID, text: "Synthetic second reply.", idempotency_key: "second" });
+  assert.equal(second.status, "reviewing");
+  assert.deepEqual(rig.services.stages(), ["audit"], "second case is waiting for the first call to settle");
+  release();
+  await first;
+  const firstStatus = await rig.ok("get_reply_draft_status", { case_id: CASE_ID, idempotency_key: "first" });
+  assert.equal(firstStatus.status, "approved");
+  const secondStatus = await rig.refused("get_reply_draft_status", { case_id: OTHER_CASE_ID, idempotency_key: "second" });
+  assert.equal(secondStatus.code, "SUPERVISOR_DAILY_CAP_REACHED");
+  assert.deepEqual(rig.services.stages(), ["audit"]);
+  const spend = JSON.parse(await fs.readFile(path.join(rig.env.rootDir, "supervisor-spend.json"), "utf8"));
+  assert.equal(spend.spendUnits, 10_000_000);
 });
 
 test("in the Anthropic-only setup ANTHROPIC_MODEL, once set, is the model of the reviewer and of the repair", async (t) => {
-  const rig = await hostedConnector(t, { ...API, ANTHROPIC_API_KEY: ANTHROPIC_KEY, ANTHROPIC_MODEL: "claude-synthetic-explicit" }, { verdicts: ["fail", "pass"] });
+  const rig = await hostedConnector(t, { ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY }, { verdicts: ["fail", "pass"] });
   await reviewAnExternalDraft(rig, "key-explicit-model");
   assert.deepEqual(rig.services.requests.map((request) => [request.stage, request.model]), [
-    ["audit", "claude-synthetic-explicit"],
-    ["repair", "claude-synthetic-explicit"],
-    ["audit", "claude-synthetic-explicit"]
+    ["audit", MODEL],
+    ["repair", MODEL],
+    ["audit", MODEL]
   ]);
 });
 
@@ -202,7 +282,7 @@ test("with only an OpenAI key the review stays unavailable, because the reviewer
 });
 
 test("with both keys everything works as it did: Anthropic reviews, and InnerSignal's own drafting is attempted", async (t) => {
-  const rig = await hostedConnector(t, { ...API, OPENAI_API_KEY: OPENAI_KEY, ANTHROPIC_API_KEY: ANTHROPIC_KEY, PRIVATE_RUNTIME_INVOCATION_ATTEMPTS: "1" }, { verdicts: ["fail", "pass"] });
+  const rig = await hostedConnector(t, { ...PRICED_API, OPENAI_API_KEY: OPENAI_KEY, ANTHROPIC_API_KEY: ANTHROPIC_KEY, PRIVATE_RUNTIME_INVOCATION_ATTEMPTS: "1" }, { verdicts: ["fail", "pass"] });
   assert.equal(rig.tools.reviewAvailable, true);
   assert.equal(rig.tools.backendDraftsAvailable, true);
   assert.deepEqual(rig.events, [{ event: "supervisor_review", available: true, reason: null, backend_drafts: true }]);
@@ -217,19 +297,22 @@ test("with both keys everything works as it did: Anthropic reviews, and InnerSig
 
   // InnerSignal's own drafting is not refused up front. It starts (the model service sees the first step of the writing pipeline),
   // fails here because the model is only an outage, and then stores nothing and approves nothing.
-  const before = await rig.env.fingerprint();
+  const before = await rig.env.reload();
   const answer = await rig.call("submit_reply_draft", { case_id: CASE_ID, source: "backend_produced", idempotency_key: "key-both-backend" });
   assert.equal(answer.isError, true);
   assert.equal(answer.structured.code, "SUPERVISOR_REVIEW_UNAVAILABLE");
   assert.equal(answer.structured.reasons, undefined, "not the missing-key refusal");
   assert.ok(rig.services.counts.other >= 1, "the step that writes a draft was reached");
-  assert.equal(await rig.env.fingerprint(), before, "a drafting step that failed stored nothing");
+  assert.deepEqual(await rig.env.reload(), before, "a drafting step that failed stored nothing in the case");
+  assert.ok(rig.services.requests.filter((request) => request.stage === "other").every((request) => request.cachedSystem));
+  const spend = JSON.parse(await fs.readFile(path.join(rig.env.rootDir, "supervisor-spend.json"), "utf8"));
+  assert.equal(spend.spendUnits, 10_000_360, "the unreported drafting call adds $1 to the audit and repair charges");
 });
 
 test("a key that is blank counts as no key: no OpenAI provider is built from it", async (t) => {
   for (const blank of ["", "   "]) {
     await t.test(`an OpenAI key of ${JSON.stringify(blank)}`, async (sub) => {
-      const rig = await hostedConnector(sub, { ...API, ANTHROPIC_API_KEY: ANTHROPIC_KEY, OPENAI_API_KEY: blank });
+      const rig = await hostedConnector(sub, { ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY, OPENAI_API_KEY: blank });
       assert.equal(rig.tools.reviewAvailable, true);
       assert.equal(rig.tools.backendDraftsAvailable, false);
       assert.deepEqual(rig.built.map((providers) => Object.keys(providers)), [["anthropic", "renderer"]]);
@@ -243,14 +326,19 @@ test("the setup asks for the Anthropic providers alone only when it has an Anthr
   const run = async (environment) => {
     const calls = [];
     const built = await buildSupervisorReviewRuntime({
-      environment,
+      environment: { ...environment, [SPEND_SETTING]: "/unused-synthetic-spend.json" },
       source,
-      loadConfigFn: (...args) => { calls.push(["loadConfig", ...args]); return { privateRuntimeInvocationAttempts: 2 }; },
-      createProvidersFn: (...args) => { calls.push(["createProviders", ...args.slice(1)]); return { anthropic: provider, renderer: provider }; }
+      loadConfigFn: (...args) => { calls.push(["loadConfig", ...args]); return { anthropicModel: MODEL, privateRuntimeInvocationAttempts: 2 }; },
+      createProvidersFn: (config, options) => {
+        calls.push(["createProviders", ...(options?.providers ? [options.providers] : [])]);
+        assert.equal(options?.anthropicOptions?.cacheSystemPrompt, environment.INNER_SIGNAL_MODE === "api" ? true : undefined);
+        assert.equal(typeof options?.anthropicOptions?.requestBudget, environment.INNER_SIGNAL_MODE === "api" ? "function" : "undefined");
+        return { anthropic: provider, renderer: provider };
+      }
     });
     return { calls, built };
   };
-  const anthropicOnly = [["loadConfig", {}, { providers: ["anthropic"] }], ["createProviders", { providers: ["anthropic"] }]];
+  const anthropicOnly = [["loadConfig", {}, { providers: ["anthropic"] }], ["createProviders", ["anthropic"]]];
   const defaults = [["loadConfig"], ["createProviders"]];
   const cases = [
     ["api, Anthropic key only", { ...API, ANTHROPIC_API_KEY: ANTHROPIC_KEY }, anthropicOnly, false],

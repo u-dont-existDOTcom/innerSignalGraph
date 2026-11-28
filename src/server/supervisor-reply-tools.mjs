@@ -132,6 +132,7 @@ const REFUSALS = Object.freeze({
   SUPERVISOR_NO_PENDING_CLIENT_MESSAGE: "There is no unanswered client message for InnerSignal to write a reply to.",
   SUPERVISOR_NO_REPORTABLE_DRAFT: "No exported reply draft is waiting to be reported. Name the draft with artifact_id.",
   SUPERVISOR_REVIEW_UNAVAILABLE: "InnerSignal cannot review a draft right now. Nothing was approved.",
+  SUPERVISOR_DAILY_CAP_REACHED: "InnerSignal cannot review a draft right now because the Anthropic daily spending cap was reached. Nothing was approved.",
   SUPERVISOR_REVIEW_BUSY: "InnerSignal is reviewing other drafts right now. Nothing was approved; try again shortly.",
   VALIDATION_ERROR: "The request was rejected as invalid, for example because a text is blank."
 });
@@ -193,10 +194,13 @@ function exportText(exported) {
 // submitting says plainly that review is unavailable and stores nothing. `backendDraftsAvailable` is whether InnerSignal can also
 // write a draft itself (it follows `reviewAvailable` unless a host says otherwise); without it a `backend_produced` request is
 // refused the same way, before anything is stored, and a draft someone else wrote is still reviewed.
-export function createSupervisorReplyTools({ draftAccess, drafts, runner, reviewAvailable = false, backendDraftsAvailable = reviewAvailable } = {}) {
+export function createSupervisorReplyTools({ draftAccess, drafts, runner, reviewAvailable = false, backendDraftsAvailable = reviewAvailable, reviewUnavailableReason } = {}) {
   if (!draftAccess || typeof draftAccess.authorize !== "function") throw new TypeError("draftAccess from the access service is required.");
   if (!drafts || typeof drafts.submitCandidateForReview !== "function" || typeof drafts.getReviewStatus !== "function") throw new TypeError("A supervisor draft service is required.");
   if (!runner || typeof runner.run !== "function" || typeof runner.watch !== "function") throw new TypeError("A supervisor review runner is required.");
+  const unavailable = () => reviewUnavailableReason === "NO_PRICE_FOR_MODEL"
+    ? toolError("SUPERVISOR_REVIEW_UNAVAILABLE", "InnerSignal cannot review a draft because an Anthropic model used for review has no price. Nothing was approved.", { reasons: ["NO_PRICE_FOR_MODEL"] })
+    : toolError("SUPERVISOR_REVIEW_UNAVAILABLE", REFUSALS.SUPERVISOR_REVIEW_UNAVAILABLE);
 
   const validators = new Map();
   for (const definition of SUPERVISOR_REPLY_TOOL_DEFINITIONS) {
@@ -256,7 +260,7 @@ export function createSupervisorReplyTools({ draftAccess, drafts, runner, review
       }
       if (args.companion !== undefined && !args.companion.text.trim()) return toolError("REPLY_DRAFT_REQUEST_INVALID", REFUSALS.VALIDATION_ERROR);
       const ticket = await draftAccess.authorize(caseId, authContext);
-      if (!reviewAvailable) return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", REFUSALS.SUPERVISOR_REVIEW_UNAVAILABLE);
+      if (!reviewAvailable) return unavailable();
       if (args.source === "backend_produced" && !backendDraftsAvailable) {
         return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", BACKEND_DRAFTS_NEED_OPENAI_KEY.message, { reasons: [...BACKEND_DRAFTS_NEED_OPENAI_KEY.reasons] });
       }
@@ -293,7 +297,7 @@ export function createSupervisorReplyTools({ draftAccess, drafts, runner, review
       if (joined) return presentOutcome(await joined, { caseId, operationKey, idempotencyKey, ticket });
       const stored = await drafts.getReviewStatus({ caseId, operationKey, authContext: ticket });
       if (stored.status !== "reviewing") return value(stored);
-      if (!reviewAvailable) return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", REFUSALS.SUPERVISOR_REVIEW_UNAVAILABLE);
+      if (!reviewAvailable) return unavailable();
       const outcome = await runner.run({
         caseId,
         lineage: operationKey,

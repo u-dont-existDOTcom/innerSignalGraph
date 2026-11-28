@@ -32,7 +32,8 @@ const SAFE_KEY = /^[\x21-\x7e]{1,200}$/u;
 const NON_RETRYABLE = new Set([
   "PRIVATE_INFERENCE_ISOLATION_UNAVAILABLE",
   "PRIVATE_CASE_ACCESS_DENIED",
-  "PRIVATE_CASE_KEY_UNAVAILABLE"
+  "PRIVATE_CASE_KEY_UNAVAILABLE",
+  "SUPERVISOR_DAILY_CAP_REACHED"
 ]);
 
 const normalizeChannel = (channel) => (channel === "owner_ui" ? "owner_ui" : "authenticated_agent");
@@ -135,6 +136,8 @@ export function createPrivateSupervisorDraftService({
           else validatePrivateRuntimeRepairResult({ exact_text: output.exactText });
         }
       } catch (error) {
+        // A drafting pipeline stage can wrap the provider's cap refusal.
+        if (error?.cause?.code === "SUPERVISOR_DAILY_CAP_REACHED") throw error.cause;
         lastError = error;
         if (error?.code === "RESPONSE_EVIDENCE_STALE" || (error?.code === "RESPONSE_EVIDENCE_INVALID" && error?.details?.failure_origin !== "model_output_validation")) throw error;
         if (NON_RETRYABLE.has(error?.code)) break;

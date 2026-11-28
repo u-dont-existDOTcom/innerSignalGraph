@@ -17,14 +17,18 @@ import { CASE_ID, NEW_SCOPE, REPLY_TOOLS, fingerprintOf, makeReplyEnvironment, r
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SETTING = "INNER_SIGNAL_MCP_SUPERVISOR_DRAFTS";
+const CAP_SETTING = "INNER_SIGNAL_SUPERVISOR_DAILY_CAP_USD";
+const SPEND_SETTING = "INNER_SIGNAL_SUPERVISOR_SPEND_FILE";
 const API_SETTINGS = Object.freeze({
   INNER_SIGNAL_MODE: "api",
   OPENAI_API_KEY: "synthetic-openai-key-not-real",
   ANTHROPIC_API_KEY: "synthetic-anthropic-key-not-real",
+  ANTHROPIC_MODEL: "claude-sonnet-5-5",
   ACKNOWLEDGE_PROVIDER_RETENTION: "true"
 });
 // Settings the tests control; anything else in the developer's shell is passed through untouched.
 const CONTROLLED = ["INNER_SIGNAL_MODE", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ACKNOWLEDGE_PROVIDER_RETENTION", "PRIVATE_RUNTIME_INVOCATION_ATTEMPTS", SETTING,
+  "ANTHROPIC_MODEL", "RESPONSE_RENDERER_MODEL", CAP_SETTING, SPEND_SETTING,
   "INNER_SIGNAL_JOURNAL_WORK_EXCHANGE_ROOT", "INNER_SIGNAL_JOURNAL_WORK_EXCHANGE_SECRET_BASE64", "INNER_SIGNAL_JOURNAL_WORK_EXCHANGE_SECRET_FILE", "INNER_SIGNAL_JOURNAL_WORK_CASE_ID"];
 const sha256Hex = (value) => createHash("sha256").update(value).digest("hex");
 const INITIALIZE = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "synthetic", version: "1" } };
@@ -60,16 +64,20 @@ async function start(t, environment, { entry = path.join(repositoryRoot, "src/cl
   for (const key of CONTROLLED) delete env[key];
   Object.assign(env, settings);
   const readyPath = path.join(environment.base, `ready-${randomBytes(4).toString("hex")}.json`);
-  const child = spawn(process.execPath, [entry, "--credentials", environment.credentialsPath, "--port", "0", "--ready-file", readyPath], {
+  const blockFetch = `data:text/javascript,${encodeURIComponent(`globalThis.fetch = () => { process.stderr.write("unexpected child fetch\\n"); throw new Error("Fetch is disabled in the test connector"); };`)}`;
+  const child = spawn(process.execPath, ["--import", blockFetch, entry, "--credentials", environment.credentialsPath, "--port", "0", "--ready-file", readyPath], {
     cwd,
     env,
-    stdio: ["ignore", "ignore", "pipe"]
+    stdio: ["ignore", "pipe", "pipe"]
   });
+  let stdout = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
   let stderr = "";
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk) => { stderr += chunk; });
   const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
-  t.after(() => child.kill("SIGTERM"));
+  t.after(async () => { child.kill("SIGTERM"); await exited; assert.doesNotMatch(stderr, /unexpected child fetch/u); });
   let stopped = false;
   void exited.then(() => { stopped = true; });
   let ready = null;
@@ -83,6 +91,7 @@ async function start(t, environment, { entry = path.join(repositoryRoot, "src/cl
   return {
     ready,
     url: ready.mcpUrl,
+    stdout: () => stdout,
     stderr: () => stderr,
     stop: async () => { child.kill("SIGTERM"); await exited; },
     toolNames: async (token = null) => (await rpc(ready.mcpUrl, "tools/list", {}, token)).body.result.tools.map((tool) => tool.name),
@@ -164,7 +173,7 @@ test("model settings that fail to load leave the tools offered but review unavai
   for (const [error, reason] of failures) {
     for (const where of ["loadConfigFn", "createProvidersFn"]) {
       const events = [];
-      const options = { access, environment, log: (event) => events.push(event), loadConfigFn: () => ({}), createProvidersFn: () => ({}), [where]: () => { throw error; } };
+      const options = { access, environment, log: (event) => events.push(event), loadConfigFn: () => ({ anthropicModel: API_SETTINGS.ANTHROPIC_MODEL }), createProvidersFn: () => ({}), [where]: () => { throw error; } };
       const connector = await createSupervisorReplyConnector(options);
       assert.equal(connector.reviewAvailable, false);
       assert.deepEqual(events, [{ event: "supervisor_review", available: false, reason, backend_drafts: false }]);
@@ -235,6 +244,27 @@ test("a setting that is neither true nor false stops the connector from starting
   assert.match(stderr, /INNER_SIGNAL_MCP_SUPERVISOR_DRAFTS must be true or false/u);
 });
 
+test("an invalid cap stops connector startup with a fixed message that excludes the setting value", async (t) => {
+  const environment = await setup(t);
+  const invalid = "synthetic-raw-cap-value";
+  const run = spawn(process.execPath, [path.join(repositoryRoot, "src/cli/private-case-mcp.mjs"), "--credentials", environment.credentialsPath, "--port", "0"], {
+    cwd: repositoryRoot,
+    env: { ...process.env, [SETTING]: "true", [CAP_SETTING]: invalid },
+    timeout: 5_000,
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  t.after(() => run.kill("SIGTERM"));
+  let stdout = "";
+  let stderr = "";
+  run.stdout.on("data", (chunk) => { stdout += chunk; });
+  run.stderr.on("data", (chunk) => { stderr += chunk; });
+  const code = await new Promise((resolve) => run.once("close", resolve));
+  assert.notEqual(code, 0);
+  assert.equal(stdout, "");
+  assert.match(stderr, /INNER_SIGNAL_SUPERVISOR_DAILY_CAP_USD must be a number from 0 to 50\./u);
+  assert.ok(!stderr.includes(invalid));
+});
+
 test("with the setting on and no model configured the tools are offered, say review is unavailable, and approve nothing", async (t) => {
   const environment = await setup(t);
   const before = await fingerprintOf(environment.vaults);
@@ -285,26 +315,33 @@ test("with the setting on and the model configured the review is available, and 
   assert.equal(run.ready.supervisorDrafts, true);
   assert.equal(run.ready.supervisorReview, "available");
   assert.equal(run.ready.supervisorBackendDrafts, "available");
+  assert.equal(run.ready.supervisorDailyCapUsd, 5);
   assert.deepEqual(reviewEvents(run), [{ event: "supervisor_review", available: true, reason: null, backend_drafts: true }]);
   const snapshot = await run.call("get_reply_draft_context", { case_id: CASE_ID }, environment.tokens.scoped);
   assert.equal(snapshot.isError, false);
   await run.stop();
+  assert.equal(run.stdout(), `${JSON.stringify(run.ready)}\n`);
   for (const secret of [API_SETTINGS.OPENAI_API_KEY, API_SETTINGS.ANTHROPIC_API_KEY]) assert.ok(!run.stderr().includes(secret), "no provider key reaches the log");
 });
 
 test("with the setting on and only an Anthropic key, the connector reviews a draft someone else wrote and says it cannot write one itself", async (t) => {
   const environment = await setup(t);
   const before = await fingerprintOf(environment.vaults);
-  const settings = { [SETTING]: "true", INNER_SIGNAL_MODE: "api", ANTHROPIC_API_KEY: API_SETTINGS.ANTHROPIC_API_KEY, ACKNOWLEDGE_PROVIDER_RETENTION: "true" };
+  const spendFile = path.join(environment.base, "synthetic-spend-ledger.json");
+  const settings = { [SETTING]: "true", ...API_SETTINGS, OPENAI_API_KEY: "", [CAP_SETTING]: "12.50", [SPEND_SETTING]: spendFile };
   const run = await start(t, environment, { settings });
   assert.equal(run.ready.supervisorReview, "available");
   assert.equal(run.ready.supervisorBackendDrafts, "unavailable");
+  assert.equal(run.ready.supervisorDailyCapUsd, 12.5);
   assert.deepEqual(reviewEvents(run), [{ event: "supervisor_review", available: true, reason: null, backend_drafts: false }]);
   const refused = await run.call("submit_reply_draft", { case_id: CASE_ID, source: "backend_produced", idempotency_key: "key-backend" }, environment.tokens.scoped);
   assert.equal(refused.isError, true);
   assert.equal(refused.structured.code, "SUPERVISOR_REVIEW_UNAVAILABLE");
   assert.deepEqual(refused.structured.reasons, ["backend_drafts_need_openai_key"]);
   await run.stop();
+  assert.deepEqual(Object.keys(JSON.parse(run.stdout())), ["ready", "responseEvidence", "mcpUrl", "provider", "productionReady", "journalEnabled", "journalWork",
+    "supervisorDrafts", "supervisorReview", "supervisorBackendDrafts", "supervisorDailyCapUsd"]);
+  assert.ok(!run.stdout().includes(spendFile));
   assert.ok(!run.stderr().includes(API_SETTINGS.ANTHROPIC_API_KEY), "no provider key reaches the log");
   assert.equal(await fingerprintOf(environment.vaults), before, "the stored case is exactly as it was");
 });

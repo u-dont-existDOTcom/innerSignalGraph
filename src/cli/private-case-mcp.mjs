@@ -133,7 +133,8 @@ const ready = {
   ...(supervisorReply ? {
     supervisorDrafts: true,
     supervisorReview: supervisorReply.reviewAvailable ? "available" : "unavailable",
-    supervisorBackendDrafts: supervisorReply.backendDraftsAvailable ? "available" : "unavailable"
+    supervisorBackendDrafts: supervisorReply.backendDraftsAvailable ? "available" : "unavailable",
+    supervisorDailyCapUsd: supervisorReply.dailyCapUsd
   } : {}),
   // Present only when the feedback place is on, for the same reason.
   ...(feedback ? { feedback: feedback.health } : {})

@@ -1,6 +1,9 @@
+import path from "node:path";
 import { readOnOffSetting } from "../core/on-off-setting.mjs";
+import { hasAnthropicPrice } from "../providers/anthropic-prices.mjs";
 import { createPrivateSupervisorDraftService } from "../supervisor/private-supervisor-draft.mjs";
 import { createSupervisorReviewRunner } from "../supervisor/private-supervisor-review-runner.mjs";
+import { createSupervisorSpendLedger, readSupervisorDailyCap, SUPERVISOR_SPEND_FILENAME } from "../supervisor/supervisor-spend.mjs";
 import { createSupervisorReplyTools } from "./supervisor-reply-tools.mjs";
 
 // Turns the reply-draft connector tools on, from configuration. They are off unless INNER_SIGNAL_MCP_SUPERVISOR_DRAFTS is set to
@@ -20,9 +23,7 @@ import { createSupervisorReplyTools } from "./supervisor-reply-tools.mjs";
 // there is no reviewer and the review stays unavailable; with both keys nothing differs. No OpenAI provider is ever built from a
 // key that was not given.
 //
-// The runtime, its provider factory and their configuration are loaded only when the tools are on and a real mode is set. The
-// private-case connector therefore starts with exactly the modules it always did while the setting is off, which is how it is
-// deployed today.
+// The model runtime, provider factory and model configuration load only when the tools are on and a real mode is set.
 
 export const SUPERVISOR_REPLY_SETTING = "INNER_SIGNAL_MCP_SUPERVISOR_DRAFTS";
 const REAL_MODES = Object.freeze(["api", "cli"]);
@@ -38,7 +39,7 @@ export function supervisorRepliesEnabled(environment = process.env) {
 
 // The review runtime built from configuration, or null with a fixed-word reason (never a setting's value or a key). `backendDrafts`
 // says whether InnerSignal can also write a draft itself, which needs the OpenAI providers as well.
-export async function buildSupervisorReviewRuntime({ environment = process.env, source, loadConfigFn = null, createProvidersFn = null } = {}) {
+export async function buildSupervisorReviewRuntime({ environment = process.env, source, privateRoot, dailyCapUsd = readSupervisorDailyCap(environment), loadConfigFn = null, createProvidersFn = null } = {}) {
   const unavailable = (reason) => ({ runtime: null, reason, backendDrafts: false, maximumInvocationAttempts: DEFAULT_INVOCATION_ATTEMPTS });
   if (!REAL_MODES.includes(environment.INNER_SIGNAL_MODE)) return unavailable("NO_PROVIDER_MODE");
   const anthropicOnly = environment.INNER_SIGNAL_MODE === "api" && hasKey(environment.ANTHROPIC_API_KEY) && !hasKey(environment.OPENAI_API_KEY);
@@ -47,7 +48,16 @@ export async function buildSupervisorReviewRuntime({ environment = process.env, 
     const createProviders = createProvidersFn ?? (await import("../providers/factory.mjs")).createProviders;
     const { createPrivateTherapyModelRuntime } = await import("../supervisor/private-therapy-model-runtime.mjs");
     const config = anthropicOnly ? loadConfig({}, { providers: ANTHROPIC_ONLY }) : loadConfig();
-    const providers = anthropicOnly ? createProviders(config, { providers: ANTHROPIC_ONLY }) : createProviders(config);
+    let providerOptions;
+    if (environment.INNER_SIGNAL_MODE === "api") {
+      if (![config.anthropicModel, config.responseRendererModel || config.anthropicModel].every(hasAnthropicPrice)) return unavailable("NO_PRICE_FOR_MODEL");
+      const file = path.resolve(environment.INNER_SIGNAL_SUPERVISOR_SPEND_FILE ?? path.join(privateRoot, SUPERVISOR_SPEND_FILENAME));
+      providerOptions = {
+        ...(anthropicOnly ? { providers: ANTHROPIC_ONLY } : {}),
+        anthropicOptions: { cacheSystemPrompt: true, requestBudget: createSupervisorSpendLedger({ file, capUsd: dailyCapUsd }) }
+      };
+    }
+    const providers = providerOptions ? createProviders(config, providerOptions) : createProviders(config);
     const complete = createPrivateTherapyModelRuntime({ privateCaseSource: source, providers, config });
     return {
       // Without the OpenAI providers the runtime is handed over without the step that writes a draft, so nothing that reaches it can
@@ -73,11 +83,12 @@ export async function createSupervisorReplyConnector({
   createProvidersFn = null,
   log = () => {}
 } = {}) {
+  const dailyCapUsd = readSupervisorDailyCap(environment);
   if (!supervisorRepliesEnabled(environment)) return null;
   const draftAccess = access?.supervisorDraftAccess;
   if (!draftAccess || typeof draftAccess.authorize !== "function" || !draftAccess.source) throw new TypeError("An access service with supervisorDraftAccess is required.");
   const built = modelRuntime === undefined
-    ? await buildSupervisorReviewRuntime({ environment, source: draftAccess.source, loadConfigFn, createProvidersFn })
+    ? await buildSupervisorReviewRuntime({ environment, source: draftAccess.source, privateRoot: access.rootDir, dailyCapUsd, loadConfigFn, createProvidersFn })
     : { runtime: modelRuntime, reason: modelRuntime ? null : "NO_PROVIDER_MODE", backendDrafts: modelRuntime !== null, maximumInvocationAttempts: DEFAULT_INVOCATION_ATTEMPTS };
   const reviewAvailable = built.runtime !== null;
   const backendDraftsAvailable = reviewAvailable && built.backendDrafts === true;
@@ -87,11 +98,13 @@ export async function createSupervisorReplyConnector({
     modelRuntime: built.runtime,
     maximumInvocationAttempts: built.maximumInvocationAttempts
   });
-  return createSupervisorReplyTools({
+  const tools = createSupervisorReplyTools({
     draftAccess,
     drafts,
     runner: createSupervisorReviewRunner(runnerOptions),
     reviewAvailable,
-    backendDraftsAvailable
+    backendDraftsAvailable,
+    reviewUnavailableReason: built.reason
   });
+  return Object.freeze({ ...tools, dailyCapUsd });
 }
