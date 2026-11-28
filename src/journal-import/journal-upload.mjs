@@ -3,7 +3,7 @@ import { setImmediate } from "node:timers/promises";
 import { RuntimeError } from "../core/errors.mjs";
 import { JOURNAL_GRAPH_CONTRACT } from "./contracts.mjs";
 import { QUOTE_DATE_DEFAULTS, QUOTE_NUMERIC_DATE_ORDERS, QUOTE_UNIT_DEFAULTS, entryDateLine, firstDayOf, resolveEntryDate,
-  splitQuoteUnitsInSlices, timeOrderRun } from "./quote-index.mjs";
+  splitQuoteUnitsInSlices, timeOrderRunInSlices } from "./quote-index.mjs";
 
 const PAGE_BYTES = 4096;
 const PAGE_PASSAGES = 40;
@@ -100,7 +100,8 @@ function passageGroups(units, bytes) {
     for (let split = end - 1; split > start && units[split].start_byte >= quarter; split -= 1) {
       if (units[split].entry_line) end = split;
     }
-    groups.push({ text: bytes.subarray(firstByte(start), units[end - 1].end_byte).toString("utf8"), units: units.slice(start, end) });
+    groups.push({ text: bytes.subarray(firstByte(start), units[end - 1].end_byte).toString("utf8"), units: units.slice(start, end),
+      joins_previous: start > 0 && units[start - 1].end_byte === firstByte(start) });
     start = end;
   }
   return groups;
@@ -115,7 +116,7 @@ function sourcesOf(parsed) {
   });
 }
 
-function entriesOf(sources, numericOrder) {
+async function entriesOf(sources, numericOrder, check) {
   const entries = [];
   const sections = [];
   let entry;
@@ -143,6 +144,7 @@ function entriesOf(sources, numericOrder) {
   boundary();
   // An uncertain page can have its own dates. Keep its date run separate from either neighbor.
   let outOfOrder = 0;
+  let budget;
   for (const run of sections) {
     const lines = [];
     for (const item of run) {
@@ -153,7 +155,8 @@ function entriesOf(sources, numericOrder) {
         lines.push({ item, day: firstDayOf(date), written: date });
       }
     }
-    const { kept, days } = timeOrderRun(lines);
+    const { kept, days, budget: remaining } = await timeOrderRunInSlices(lines, check, budget);
+    budget = remaining;
     for (const [index, line] of lines.entries()) {
       if (kept.has(index)) line.item.date = line.written?.from ?? days.get(index);
       else if (line.written) outOfOrder += 1;
@@ -191,10 +194,24 @@ function exactEntry(entry) {
   return entry.parts.map(({ source, start, end }) => source.bytes.subarray(start, end).toString("utf8")).join("\n\n");
 }
 
+function joinCutPages(sources) {
+  // Rejoin before splitting again, so a fragment at a hard cut can't become a date heading.
+  const runs = [];
+  for (const source of sources) {
+    const previous = runs.at(-1);
+    if (source.joins_previous && previous && !source.uncertain && !previous.source.uncertain) {
+      previous.parts.push(source.text);
+    } else {
+      runs.push({ source, parts: [source.text] });
+    }
+  }
+  return runs.map(({ source, parts }) => ({ ...source, text: parts.join("") }));
+}
+
 async function addMore(base, current, check) {
   const order = base.numericOrder ?? current.numericOrder;
   const sources = base.sources.map((source) => ({ ...source, bytes: Buffer.from(source.text, "utf8") }));
-  const earlier = entriesOf(await segment(sources, order, check), order);
+  const earlier = await entriesOf(await segment(sources, order, check), order, check);
   const entryDigest = (item) => digest(exactEntry(item).normalize("NFC").replace(/\s+/gu, " ").trim());
   const known = new Set(earlier.entries.map(entryDigest));
   const added = current.entries.filter((item) => !known.has(entryDigest(item)));
@@ -217,7 +234,10 @@ export async function inventoryJournalUpload(parsed, { base = null, heldBack = n
   const readings = {};
   const dateOrders = {};
   await checkInventoryBounds(sourceText, check);
-  if (base) await checkInventoryBounds(base.sources, check);
+  if (base) {
+    base = { ...base, sources: joinCutPages(base.sources) };
+    await checkInventoryBounds(base.sources, check);
+  }
   check();
   const sources = sourceText.map((source) => ({ ...source, bytes: Buffer.from(source.text, "utf8") }));
   for (const numericOrder of QUOTE_NUMERIC_DATE_ORDERS) {
@@ -226,7 +246,7 @@ export async function inventoryJournalUpload(parsed, { base = null, heldBack = n
       check();
     }
     const segmented = await segment(sources, numericOrder, check);
-    const current = entriesOf(segmented, numericOrder);
+    const current = await entriesOf(segmented, numericOrder, check);
     const comparison = base ? await addMore(base, current, check) : null;
     const passageCount = comparison ? comparison.added.reduce((sum, item) => sum + item.passages.length, comparison.previousPassages) : current.stats.passages;
     let toRead = segmented;
@@ -242,7 +262,8 @@ export async function inventoryJournalUpload(parsed, { base = null, heldBack = n
         ? readingPageHoldDigests(piece.text, piece.units.map((unit) => unit.text)).find((sha256) => heldBack.has(sha256))
         : null;
       return { pageNumber: index + 1, text: piece.text, sha256: digest(piece.text), uncertain: piece.uncertain === true,
-        unavailable, heldBack: heldBackDigest ? heldBack.get(heldBackDigest) : null };
+        unavailable, heldBack: heldBackDigest ? heldBack.get(heldBackDigest) : null,
+        ...(piece.joins_previous ? { joins_previous: true } : {}) };
     });
     readings[numericOrder] = pages;
     dateOrders[numericOrder] = { ...current.stats, addMore: comparison?.counts ?? null,

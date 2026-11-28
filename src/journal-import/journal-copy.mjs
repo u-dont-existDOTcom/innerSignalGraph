@@ -235,7 +235,8 @@ export async function readJournalUploadBase({ caseAccessService, caseId, corpusI
         .sort((a, b) => (order.get(a.data.representation_id) ?? Infinity) - (order.get(b.data.representation_id) ?? Infinity));
       const numericOrder = reference.active_generation.endsWith("-day-first") ? "day_first" : "month_first";
       return { reference, numericOrder, sources: sourceOrder.map(({ data }) => ({ representation_id: data.representation_id,
-        text: texts.get(data.representation_id), uncertain: data.parse_status !== "readable" })) };
+        text: texts.get(data.representation_id), uncertain: data.parse_status !== "readable",
+        ...(data.joins_previous === true ? { joins_previous: true } : {}) })) };
     }, authContext);
 }
 

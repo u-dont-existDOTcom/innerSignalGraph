@@ -154,7 +154,7 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
       pending.fill(0);
       pending = remainder;
       try {
-        check();
+        await check();
         refs.push(await writeObject({ objectId, objectVersion, chunkIndex, plaintextBytes: plaintext }));
         chunkIndex += 1;
       } finally { plaintext.fill(0); }

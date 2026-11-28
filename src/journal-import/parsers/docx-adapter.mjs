@@ -116,7 +116,7 @@ function documentText(xml) {
       frame.priorBreak = paragraph;
     }
     if (!frame.skip && inBody && word) {
-      if (local === "tab") write("\t");
+      if (local === "tab" && parent?.word && parent.local === "r") write("\t");
       if (local === "br" || local === "cr") write("\n");
     }
     stack.push(frame);

@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import fsPromises from "node:fs/promises";
 import { Readable } from "node:stream";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
+import { fork } from "node:child_process";
 import * as fsSync from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
@@ -63,7 +64,7 @@ const unwanted = () => { throw new Error("No worker may be called here."); };
 const noWorkers = () => ({ call: unwanted });
 
 // A trial folder made the start script's way, with its clients, and the trial's controller and server over its real vault.
-async function trialServer(t, { labels = [LABEL, "Synthetic client two"], launcher = null, wrapStepAccess = (service) => service } = {}) {
+async function trialServer(t, { labels = [LABEL, "Synthetic client two"], launcher = null, wrapStepAccess = (service) => service, parseFile } = {}) {
   const home = await tempDir(t, "runner-steps");
   await prepareTrialFolder({ home, provider: "codex" });
   for (const label of labels) await addClient({ home, label, now: () => new Date(T0) });
@@ -87,8 +88,10 @@ async function trialServer(t, { labels = [LABEL, "Synthetic client two"], launch
   const trial = createRunnerTrialController({ privateCaseSource: source, config, clientCaseIds: [...caseAuthContexts.keys()], settings: validateRunnerTrialSettings({ writerMode: "whole", checkerMode: "whole" }), parts, workerFor: noWorkers, createJournalStepAccess: (authorizationProvider) => wrapStepAccess(createPrivateCaseAccessService({
     rootDir: providers.rootDir, authorizationProvider, keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true })) });
   trialsOf.set(t, [...(trialsOf.get(t) ?? []), trial]);
+  const controller = parseFile ? { ...trial.controller, journalSteps: createRunnerJournalSteps({ trialDir: home,
+    grantedCaseIds: [...caseAuthContexts.keys()], inCaseQueue: (_id, fn) => fn(), parseFile }) } : trial.controller;
   const server = createInnerSignalServer({ config, providers: createProviders(config), privateCaseAccessService: service, privateAuthContext: Object.freeze({ bearerToken: prepared.token }), privateCaseAuthContexts: caseAuthContexts,
-    privateTherapyController: trial.controller, runnerTrialEvents: trial.events, ...(launcher ? { runnerLauncher: launcher } : {}) });
+    privateTherapyController: controller, runnerTrialEvents: trial.events, ...(launcher ? { runnerLauncher: launcher } : {}) });
   const base = localServer(t, server);
   return { home, prepared, trial, service, base, order, refuseNextDelete: () => { refuseNextDelete = true; }, ownCase: prepared.caseId, clientCases: Object.keys(prepared.clientTokens),
     authFor: (caseId) => caseAuthContexts.get(caseId) ?? { bearerToken: prepared.token } };
@@ -650,7 +653,22 @@ async function setWords(home, ...words) {
   await writeRunnerClients(home, list);
 }
 
-async function sealedExporter(t, trial, caseId, pages, change) {
+async function commandConsent(home, action) {
+  // Run the terminal command in a separate process with its prompt answered by the fixture.
+  const script = new URL("../scripts/runner-trial-start.mjs", import.meta.url);
+  const child = fork(home, [action], { stdio: ["ignore", "ignore", "inherit", "ipc"],
+    execArgv: ["--input-type=module", "--eval", `import { parseArguments, runListCommand } from ${JSON.stringify(script.href)};
+      const [, home, action] = process.argv;
+      const lines = [];
+      await runListCommand(parseArguments(["--dir", home, "--journal-consent", action]), home, { ask: async () => "1", say: (line) => lines.push(line) });
+      process.send(lines.join("\\n"));`] });
+  let output = "";
+  child.on("message", (message) => { output = message; });
+  assert.deepEqual(await once(child, "exit"), [0, null]);
+  assert.match(output, action === "withdraw" ? /client 1 withdrew their journal consent/u : /client 1's journal consent, in these words/u);
+}
+
+async function publishFixture(t, trial, caseId, pages, change) {
   const grant = journalStepGrant(caseId, "copy");
   const providers = await loadDevelopmentPrivateCaseProviders(trial.prepared.credentialsPath);
   t.after(() => providers.close());
@@ -665,10 +683,44 @@ async function sealedExporter(t, trial, caseId, pages, change) {
   const built = await service.withJournalCorpus(caseId, corpusId, { requiredScope: "case:write", requiredPurpose: "archive" },
     ({ corpusStore }) => persistInventedJournal({ corpusStore, caseId, corpusId, pages, change }), grant.authContext);
   await service.publishJournalGeneration(caseId, { corpusId, generation: built.generation, manifestObjectId: built.persisted.manifest_object_id }, grant.authContext);
+  return { service, corpusId, grant };
+}
+
+async function sealedExporter(t, trial, caseId, pages, change) {
+  const { service, corpusId, grant } = await publishFixture(t, trial, caseId, pages, change);
   return async (publicKey) => Buffer.from(JSON.stringify(await exportJournalCopy({
     caseAccessService: service, caseId, corpusId, authContext: grant.authContext, recipientPublicKey: publicKey
   })));
 }
+
+test("Add more matches an unchanged entry cut inside a word across stored reading pages", async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const original = `January 1, 2020\n\n${"pé".repeat(2_000)}.\n\n`;
+  const first = await (await upload(s.base, caseId, "text", Buffer.from(original))).json();
+  const steps = s.trial.journalSteps;
+  const pages = steps.getPreview(steps.admit(caseId), first.previewId).readings.month_first;
+  assert.ok(pages.length > 1);
+  assert.match(pages[0].text, /[pé]$/u);
+  assert.match(pages[1].text, /^[pé]/u);
+  const { corpusId } = await publishFixture(t, s, caseId, pages.map((page) => ({
+    text: page.text, joins_previous: page.joins_previous, page_number: page.pageNumber,
+    representation_id: `invented:reading:${page.pageNumber}`
+  })));
+  const list = await readRunnerClients(s.home);
+  list.clients[0].journal.corpus_id = corpusId;
+  await writeRunnerClients(s.home, list);
+  const added = "January 2, 2020\n\nNew invented entry.";
+  const updated = await upload(s.base, caseId, "text", Buffer.from(original + added));
+  assert.equal(updated.status, 200);
+  const result = await updated.json();
+  for (const order of ["month_first", "day_first"]) {
+    assert.deepEqual(result.dateOrders[order].addMore, { existingEntries: 1, newEntries: 1, earlyEntries: 0 });
+    assert.deepEqual(steps.getPreview(steps.admit(caseId), result.previewId).readings[order].map((page) => page.text), [added]);
+  }
+  steps.dropPreview(caseId);
+});
 
 async function sealedFor(t, trial, caseId, paragraphs) {
   const { json, status } = await post(trial.base, keyRoute, { caseId });
@@ -807,6 +859,41 @@ test("a date-heavy preview at the import limit finishes promptly, and the route 
   }
 });
 
+test("Cancel interrupts yearless date ordering in a date-heavy PDF preview", { timeout: 10_000 }, async (t) => {
+  const text = "January 1, 1900\n" + "December 31\nJanuary 1\n".repeat(200);
+  const pages = Array.from({ length: 30 }, () => ({ disposition: "review_required", image_inventory: [] }));
+  const representations = pages.map((_page, index) => ({ representation_id: `invented:pdf:${index}`, text }));
+  const parsed = { source: { format: "pdf", byte_length: 1 }, pages, representations };
+  const s = await trialServer(t, { parseFile: async () => parsed });
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const uploadId = randomUUID();
+  const cancelled = Promise.withResolvers();
+  let sections = 0;
+  let done = false;
+  const findLastIndex = Array.prototype.findLastIndex;
+  Array.prototype.findLastIndex = function (predicate) {
+    if (this.length === 401 && this[1]?.yearless && ++sections === 1) {
+      setImmediate(async () => {
+        try {
+          assert.equal(done, false, "Cancel is handled during date ordering");
+          assert.equal(sections, 1, "date ordering yields inside the first section");
+          cancelled.resolve(await post(s.base, cancelRoute, { caseId, uploadId }));
+        } catch (error) { cancelled.reject(error); }
+      });
+    }
+    return findLastIndex.call(this, predicate);
+  };
+  try {
+    const pending = upload(s.base, caseId, "pdf", Buffer.from("%PDF-invented"), { "x-runner-journal-upload": uploadId })
+      .finally(() => { done = true; });
+    const [preview, cancel] = await Promise.all([pending, cancelled.promise]);
+    assert.deepEqual([cancel.status, cancel.json], [200, { stopping: true }]);
+    assert.deepEqual([preview.status, (await preview.json()).code], [409, "RUNNER_JOURNAL_UPLOAD_CANCELLED"]);
+  } finally { Array.prototype.findLastIndex = findLastIndex; }
+  assert.equal(sections, 1, "the stop check skips later date sections");
+});
+
 test("a file with many short undated paragraphs is refused before quote segmentation", async (t) => {
   const s = await trialServer(t);
   const [caseId] = s.clientCases;
@@ -934,10 +1021,16 @@ test("previews are case-bound, replaceable, limited to three, expire at fifteen 
   let latestSignal;
   const timers = [];
   const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const cleared = new Set();
   t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
     const timer = realSetTimeout(callback, delay, ...args);
     if (delay === JOURNAL_PREVIEW_TTL_MS) timers.push({ callback, timer });
     return timer;
+  });
+  t.mock.method(globalThis, "clearTimeout", (timer) => {
+    if (timers.some((item) => item.timer === timer)) cleared.add(timer);
+    realClearTimeout(timer);
   });
   const freshService = () => createRunnerJournalSteps({ trialDir: s.home, grantedCaseIds: cases, inCaseQueue: (_id, fn) => fn(),
     now: () => new Date(clock), parseFile: (input) => { latestSignal = input.signal; return parseSourceFile(input); } });
@@ -949,10 +1042,24 @@ test("previews are case-bound, replaceable, limited to three, expire at fifteen 
   };
   const gone = { code: "RUNNER_JOURNAL_PREVIEW_GONE" };
   const [a, b, c, d] = cases;
-  const first = await add(a);
+  let firstSlot;
+  let first;
+  const set = Map.prototype.set;
+  Map.prototype.set = function (key, value) {
+    if (key === a && value?.controller instanceof AbortController && value.preview === null) firstSlot = value;
+    return set.call(this, key, value);
+  };
+  try { first = await add(a); }
+  finally { Map.prototype.set = set; }
+  assert.equal(firstSlot.preview.previewId, first.previewId);
+  assert.ok(firstSlot.preview.readings.month_first[0].text);
+  const firstSignal = signals.get(a);
   await assert.rejects(steps.cancel({ caseId: b, previewId: first.previewId }), gone);
   const replaced = await add(a);
   assert.notEqual(first.previewId, replaced.previewId);
+  assert.equal(firstSignal.aborted, true);
+  assert.ok(cleared.has(timers[0].timer), "the replaced preview's expiry timer was cleared");
+  assert.equal(firstSlot.preview, null, "the replaced slot no longer retains the reading bytes");
   assert.throws(() => steps.getPreview(steps.admit(a), first.previewId), gone);
   const bPreview = await add(b);
   await add(c);
@@ -1008,6 +1115,24 @@ test("Delete aborts live parsing before it takes the queue, and a committed file
   const current = (await readRunnerClients(s.home)).clients[0];
   assert.deepEqual(current.journal, { corpus_id: null, consent: stampConsent(2), tab_consent: { confirmed_at: T0, withdrawn_at: null } });
   assert.equal((await upload(s.base, b, "text", inventedText)).status, 200);
+});
+
+test("CLI journal withdrawal aborts a running file parser for that person", { timeout: 5_000 }, async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const entered = Promise.withResolvers();
+  const steps = createRunnerJournalSteps({ trialDir: s.home, grantedCaseIds: [caseId], inCaseQueue: (_id, fn) => fn(),
+    parseFile: ({ signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      entered.resolve(signal);
+    }) });
+  const pending = steps.preview({ caseId, kind: "text", readBytes: async () => inventedText, signal: AbortSignal.timeout(2_000) });
+  const checking = assert.rejects(pending, { code: "RUNNER_JOURNAL_CONSENT" });
+  const signal = await entered.promise;
+  await commandConsent(s.home, "withdraw");
+  await checking;
+  assert.equal(signal.aborted, true);
 });
 
 test("a server copy imports under version 1 or 2, shows only the public key and counts, enforces recipient and server-case ties, and clears past tests", async (t) => {
@@ -1165,11 +1290,11 @@ for (const kept of [false, true]) {
   });
 }
 
-async function pendingSealedCopy(t, options) {
+async function pendingSealedCopy(t, options, paragraphs = ["Invented passage for cancellation."]) {
   const s = await trialServer(t, options);
   const [caseId] = s.clientCases;
   await setWords(s.home, stampConsent(2));
-  const bytes = await sealedFor(t, s, caseId, ["Invented passage for cancellation."]);
+  const bytes = await sealedFor(t, s, caseId, paragraphs);
   const key = JSON.parse(await fs.readFile(path.join(clientJournalFolder(s.home, caseId), "copy-key.json"), "utf8"));
   const corpusId = journalCopyCorpusId(openJournalCopy(JSON.parse(bytes), { publicKey: key.public_key, privateKey: key.private_key }));
   const providers = await loadDevelopmentPrivateCaseProviders(s.prepared.credentialsPath);
@@ -1186,6 +1311,38 @@ async function pendingSealedCopy(t, options) {
     assert.equal(current.reference, null);
   }
   return { s, caseId, bytes, corpusId, directory, assertUnmadeCopy };
+}
+
+for (const chunks of [false, true]) {
+  test(`CLI journal withdrawal stops sealed writes between ${chunks ? "chunks despite reconfirmation" : "objects"}`, { timeout: 20_000 }, async (t) => {
+    const text = chunks ? `Invented passage. ${" ".repeat(JOURNAL_BINARY_CHUNK_BYTES)}` : "Invented passage.";
+    const { s, caseId, bytes, directory, assertUnmadeCopy } = await pendingSealedCopy(t, undefined, [text]);
+    const rename = fs.rename.bind(fs);
+    let stopped = false;
+    let writesAfterWithdrawal = 0;
+    const intercepted = t.mock.method(fs, "rename", async (from, to) => {
+      await rename(from, to);
+      if (path.dirname(to) !== directory || !to.endsWith(".journal-object.json")) return;
+      if (stopped) { writesAfterWithdrawal += 1; return; }
+      if (chunks) {
+        const object = JSON.parse(await fs.readFile(to, "utf8"));
+        if (!object.object_id.includes(":representation:") || object.chunk_index !== 0) return;
+      }
+      await commandConsent(s.home, "withdraw");
+      if (chunks) await commandConsent(s.home, "confirm");
+      stopped = true;
+    });
+    try {
+      const response = await upload(s.base, caseId, "sealed", bytes);
+      assert.equal(stopped, true);
+      assert.equal(writesAfterWithdrawal, 0);
+      assert.equal(response.status, 409);
+      assert.equal((await response.json()).code, "RUNNER_JOURNAL_CONSENT");
+      await assertUnmadeCopy();
+    } finally { intercepted.mock.restore(); }
+    if (!chunks) await commandConsent(s.home, "confirm");
+    assert.equal((await upload(s.base, caseId, "sealed", bytes)).status, 200);
+  });
 }
 
 test("disconnect during sealed corpus writes removes the unpublished staging copy", { timeout: 15_000 }, async (t) => {

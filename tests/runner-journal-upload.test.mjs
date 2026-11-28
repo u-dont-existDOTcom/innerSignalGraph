@@ -24,7 +24,8 @@ const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 
 test("the permission-restricted Word child reads the main document paragraphs, visible revisions and table cells only", async () => {
   const bytes = wordZip(wordXml(`
-    <w:p><w:r><w:t xml:space="preserve">Alpha &amp; </w:t><w:tab/><w:t>Bravo</w:t><w:br/><w:t>Charlie</w:t><w:cr/><w:t>Delta</w:t></w:r></w:p>
+    <w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/><w:tab w:val="right" w:pos="1440"/></w:tabs></w:pPr>
+      <w:r><w:t xml:space="preserve">Alpha &amp; </w:t><w:tab/><w:t>Bravo</w:t><w:br/><w:t>Charlie</w:t><w:cr/><w:t>Delta</w:t></w:r></w:p>
     <w:p><w:del><w:r><w:delText>DeletedPlanted</w:delText><w:t>DeletedRun</w:t></w:r></w:del>
       <w:moveFrom><w:r><w:t>MovedAwayPlanted</w:t></w:r></w:moveFrom>
       <w:ins><w:r><w:t>Inserted </w:t></w:r></w:ins><w:moveTo><w:r><w:t>moved in</w:t></w:r></w:moveTo>
@@ -108,7 +109,9 @@ test("the running Word and text children restrict reads, reject writes, and bloc
   let format;
   childProcess.fork = (module, args, options) => {
     const probe = path.join(directory, `${format}.mjs`);
-    return fork(probe, args, { ...options, execArgv: [...options.execArgv, `--allow-fs-read=${probe}`] });
+    return fork(probe, args, { ...options, execArgv: [...options.execArgv, `--allow-fs-read=${probe}`,
+      "--report-on-signal", "--report-on-fatalerror", "--report-uncaught-exception", `--report-directory=${directory}`,
+      "--report-filename=parser-report.json"] });
   };
   syncBuiltinESMExports();
   try {
@@ -122,6 +125,10 @@ test("the running Word and text children restrict reads, reject writes, and bloc
         import assert from "node:assert/strict";
         try {
           const read = (url) => readFileSync(new URL(url));
+          assert.equal(process.report.reportOnSignal, false);
+          assert.equal(process.report.reportOnFatalError, false);
+          assert.equal(process.report.reportOnUncaughtException, false);
+          assert.equal(process.report.directory, "");
           assert.ok(read(${file(`${format}-adapter.mjs`)}).length);
           assert.ok(read(${file("network-guard.mjs")}).length);
           for (const denied of [${file("pdfjs-adapter.mjs")}, ${file("../../../node_modules/pdfjs-dist/package.json")},
@@ -143,6 +150,9 @@ test("the running Word and text children restrict reads, reject writes, and bloc
           assert.throws(() => process.binding("tcp_wrap"), { code: "ERR_ACCESS_DENIED" });
           assert.throws(() => fetch(), /PARSER_NETWORK_ACCESS_BLOCKED/);
           assert.throws(() => new WebSocket("ws://127.0.0.1"), /PARSER_NETWORK_ACCESS_BLOCKED/);
+          const signalSeen = new Promise((resolve) => process.once("SIGUSR2", resolve));
+          process.kill(process.pid, "SIGUSR2");
+          await signalSeen;
         } catch (error) {
           await process.send({ ok: false, error: { code: "SANDBOX_PROBE_FAILED" } });
           process.exit(1);
@@ -152,6 +162,7 @@ test("the running Word and text children restrict reads, reject writes, and bloc
       assert.equal((await parse(input, format)).representations[0].text, "Invented");
     }
     await assert.rejects(fs.stat(path.join(directory, "denied-write")), { code: "ENOENT" });
+    await assert.rejects(fs.stat(path.join(directory, "parser-report.json")), { code: "ENOENT" });
   } finally {
     childProcess.fork = fork;
     syncBuiltinESMExports();

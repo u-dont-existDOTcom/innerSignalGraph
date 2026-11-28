@@ -1,5 +1,10 @@
 import "./network-guard.mjs";
 
+process.report.reportOnSignal = false;
+process.report.reportOnFatalError = false;
+process.report.reportOnUncaughtException = false;
+process.report.directory = "";
+
 let handled = false;
 let terminating = false;
 

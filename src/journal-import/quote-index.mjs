@@ -308,7 +308,7 @@ const TIME_ORDER_YEARS = Object.freeze({ first: 1900, last: 2100 });
  * and keeps at most as many runs, in typed arrays (Codex: expanding every earlier run for each yearless line grew without
  * bound).
  */
-export function timeOrderRun(lines) {
+function* timeOrderWork(lines) {
   const kept = new Set(), days = new Map();
   if (!lines.some((entry) => entry.yearless === undefined)) return { kept, days };
   const { first: firstYear, last: lastYear } = TIME_ORDER_YEARS;
@@ -365,7 +365,8 @@ export function timeOrderRun(lines) {
   const lastDated = lines.findLastIndex((entry) => entry.yearless === undefined);
   const pendingRuns = new Int32Array(4 * 2 * (lastYear - firstYear + 1));
   let end = -1;
-  lines.forEach((entry, index) => {
+  for (const [index, entry] of lines.entries()) {
+    yield;
     if (entry.yearless === undefined) {
       const weight = lineWeight(entry), position = place(entry.day);
       const open = upTo(OPENING, position), go = upTo(GOING, position);
@@ -373,7 +374,7 @@ export function timeOrderRun(lines) {
       const run = go !== -1 && best[go] + weight >= begins ? found(index, position, best[go] + weight, go) : found(index, position, begins, open);
       add(GOING, run);
       if (end === -1 || best[run] >= best[end]) end = run;
-      return;
+      continue;
     }
     const { month, day } = entry.yearless;
     const years = yearsHolding(month, day);
@@ -404,7 +405,7 @@ export function timeOrderRun(lines) {
       add(kind, run);
       if (kind === GOING && best[run] >= best[end]) end = run;
     }
-  });
+  }
   const path = [];
   for (let run = end; run !== -1; run = previous[run]) path.push(run);
   path.reverse();
@@ -432,6 +433,29 @@ export function timeOrderRun(lines) {
     before = value;
   }
   return { kept, days };
+}
+
+export function timeOrderRun(lines) {
+  const work = timeOrderWork(lines);
+  let step = work.next();
+  while (!step.done) step = work.next();
+  return step.value;
+}
+
+const TIME_ORDER_SLICE = 64;
+
+export async function timeOrderRunInSlices(lines, check, budget = TIME_ORDER_SLICE) {
+  const work = timeOrderWork(lines);
+  let step = work.next();
+  while (!step.done) {
+    if (--budget === 0) {
+      await setImmediate();
+      check();
+      budget = TIME_ORDER_SLICE;
+    }
+    step = work.next();
+  }
+  return { ...step.value, budget };
 }
 
 const monthKey = (number) => `${String(Math.floor(number / 12)).padStart(4, "0")}-${pad((number % 12) + 1)}`;
@@ -771,6 +795,7 @@ export function buildQuoteGeneration({ caseId, corpusId, generation, originalObj
         media_type: mediaType,
         byte_length: Buffer.byteLength(text, "utf8"),
         parse_status: parseStatus,
+        joins_previous: representation.joins_previous,
         page
       },
       units,

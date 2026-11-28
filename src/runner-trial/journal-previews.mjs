@@ -1,10 +1,11 @@
 import fs from "node:fs/promises";
+import { watch } from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
 import { hasSealedJournalCopyPrefix } from "../journal-import/sealed-copy-format.mjs";
 import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, clientJournalFolder, journalConsentCurrent,
-  readReadingHeldBack, readRunnerClients, runnerListEntry, syncFolder, writeRunnerClients } from "./clients.mjs";
+  readReadingHeldBack, readRunnerClients, RUNNER_CLIENTS_FILE, runnerListEntry, syncFolder, writeRunnerClients } from "./clients.mjs";
 import { ensureJournalCopyKeyLocked, readJournalCopyKey } from "./journal-server-copy.mjs";
 
 export const JOURNAL_UPLOAD_LIMIT = 64 * 1024 * 1024;
@@ -56,6 +57,8 @@ export const JOURNAL_UPLOAD_STATUS = Object.freeze({
 const error = (code, words) => new RuntimeError(words, { code });
 const gone = () => error("RUNNER_JOURNAL_PREVIEW_GONE", "This preview expired, was replaced, or belongs to another person. Add the journal again.");
 const cancelled = () => error("RUNNER_JOURNAL_UPLOAD_CANCELLED", "The journal upload was cancelled.");
+const consentChanged = () => error("RUNNER_JOURNAL_CONSENT", "This person's journal consent changed. Start the upload again.");
+const journalConsentRevision = ({ journal: { consent } }) => JSON.stringify([consent.confirmed_at, consent.withdrawn_at, consent.words]);
 const baseChanged = () => error("RUNNER_JOURNAL_BASE_CHANGED", "This person's journal changed meanwhile. Add the journal again.");
 
 function checkKind(kind) {
@@ -87,7 +90,12 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     if (!slot) return;
     slots.delete(caseId);
     clearTimeout(slot.timer);
+    slot.preview = null;
     slot.controller.abort(reason);
+  }
+
+  function expireAfterDelay(caseId, slot) {
+    return setTimeout(() => { if (slots.get(caseId) === slot) drop(caseId); }, JOURNAL_PREVIEW_TTL_MS).unref();
   }
 
   function expire() {
@@ -96,7 +104,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     }
   }
 
-  async function permitted(ticket, kind, guard = () => check(ticket)) {
+  async function permitted(ticket, kind, guard = () => check(ticket), revision) {
     guard();
     const list = await readRunnerClients(trialDir);
     guard();
@@ -108,6 +116,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
       throw error("RUNNER_JOURNAL_NOT_READY", "This person is ready after a restart.");
     }
     if (!journalConsentCurrent(found.entry)) throw error("RUNNER_JOURNAL_CONSENT", "Record this person's journal consent first.");
+    if (revision !== undefined && journalConsentRevision(found.entry) !== revision) throw consentChanged();
     if (kind === "file" && !journalConsentCurrent(found.entry, { words: 2 })) {
       throw error("RUNNER_JOURNAL_CONSENT_WORDS", "Ask again in the new words before adding a file.");
     }
@@ -128,7 +137,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     return { caseAccessService: createStepAccess(grant.authorizationProvider), authContext: grant.authContext };
   }
 
-  async function importSealed(ticket, bytes, guard) {
+  async function importSealed(ticket, bytes, guard, rereadConsent) {
     const { importJournalCopy, journalCopyCorpusId, journalCopySourceDigest, openJournalCopy, parseSealedJournalCopy } =
       await import("../journal-import/journal-copy.mjs");
     let sealed;
@@ -148,7 +157,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     const corpusId = journalCopyCorpusId(bundle);
     const { caseAccessService, authContext } = access(ticket, "copy", guard);
     const locked = (operation) => inQueue(ticket, async () => {
-      const state = await permitted(ticket, "sealed", guard);
+      const state = await rereadConsent();
       return operation(state);
     }, { lock: true });
     function checkSource({ list, found }) {
@@ -202,8 +211,17 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
           guard();
           return operation({ ...state, corpusStore: {
             ...state.corpusStore,
-            writeJsonObject(input) { guard(); return state.corpusStore.writeJsonObject(input); },
-            writeChunkedOriginal(input) { guard(); return state.corpusStore.writeChunkedOriginal({ ...input, check: guard }); }
+            async writeJsonObject(input) {
+              await rereadConsent();
+              guard();
+              return state.corpusStore.writeJsonObject(input);
+            },
+            writeChunkedOriginal(input) {
+              return state.corpusStore.writeChunkedOriginal({ ...input, check: async () => {
+                await rereadConsent();
+                guard();
+              } });
+            }
           } });
         }, context);
       }
@@ -285,12 +303,15 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     const uploadSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
     const slot = { controller, preview: null, expires: 0, timer: null };
     let admitted = false;
+    let consentWatch;
     const guard = () => { check(ticket); uploadSignal.throwIfAborted(); };
     if (uploadId !== undefined) requests.set(uploadId, { caseId, controller });
     try {
       const result = await track(ticket, async () => {
         const expected = kind === "sealed" ? "sealed" : "file";
         const { found } = await inQueue(ticket, () => permitted(ticket, expected, guard));
+        const revision = journalConsentRevision(found.entry);
+        const rereadConsent = () => permitted(ticket, expected, guard, revision);
         expire();
         guard();
         const previous = slots.get(caseId);
@@ -303,13 +324,28 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
         if (kind !== "sealed" && found.entry.journal.source_sha256) {
           throw error("RUNNER_JOURNAL_BASE_SERVER", "Bring this server journal up to date with a newer sealed copy from the server.");
         }
+        if (kind !== "sealed") {
+          // Watch the folder, since the CLI replaces clients.json with an atomic rename.
+          const stop = (failure) => {
+            if (!uploadSignal.aborted && slots.get(caseId) === slot) {
+              drop(caseId, failure?.code === "RUNNER_JOURNAL_CONSENT" ? failure : consentChanged());
+            }
+          };
+          consentWatch = watch(trialDir, { persistent: false }, (_event, filename) => {
+            if (filename === null || filename === RUNNER_CLIENTS_FILE) void rereadConsent().catch(stop);
+          });
+          consentWatch.on("error", stop);
+          await rereadConsent();
+        }
         guard();
         const bytes = await readBytes(uploadSignal);
         guard();
         if (bytes.length > JOURNAL_UPLOAD_LIMIT) throw error("RUNNER_JOURNAL_FILE_INVALID", FILE_ERRORS.SOURCE_BYTE_LIMIT_EXCEEDED);
         if (kind === "sealed") {
-          try { return await runCopy(() => importSealed(ticket, bytes, guard)); }
-          catch (failure) {
+          try {
+            await rereadConsent();
+            return await runCopy(() => importSealed(ticket, bytes, guard, rereadConsent));
+          } catch (failure) {
             if (failure?.code === "RUNNER_CLOSING" || Object.hasOwn(JOURNAL_UPLOAD_STATUS, failure?.code) || /^RUNNER_(FOLDER|JOURNAL_CASE)_/u.test(failure?.code ?? "")) throw failure;
             throw error("RUNNER_COPY_IMPORT_FAILED", "The server copy couldn't be imported. Try the same copy again or export a new one.");
           }
@@ -322,7 +358,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
           }
         }
         const basis = await inQueue(ticket, async () => {
-          const current = await permitted(ticket, expected, guard);
+          const current = await rereadConsent();
           assertUnique(current.list);
           if (current.found.entry.journal.source_sha256 || newest(current.found.entry) !== newest(found.entry)) throw baseChanged();
           return newest(current.found.entry);
@@ -357,20 +393,20 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
           throw error("RUNNER_JOURNAL_FILE_INVALID", "This file has no passages to preview.");
         }
         return inQueue(ticket, async () => {
-          const current = await permitted(ticket, expected, guard);
+          const current = await rereadConsent();
           assertUnique(current.list);
           if (current.found.entry.journal.source_sha256 || newest(current.found.entry) !== basis) throw baseChanged();
           if (base) {
             const reading = access(ticket, "preview", guard);
             const latest = await reading.caseAccessService.inspectJournalCorpus(caseId, basis, { requiredScope: "case:read", requiredPurpose: "session_use" }, reading.authContext);
             if (latest.reference?.manifest_object_id !== base.reference.manifest_object_id || latest.reference?.visibility_epoch !== base.reference.visibility_epoch) throw baseChanged();
+            await rereadConsent();
           }
           guard();
           const previewId = randomBytes(32).toString("hex");
           slot.preview = { previewId, sourceSha256, mediaType: parsed.source.mime_type, base: base?.reference ?? null, readings: inventory.readings, summary: inventory.summary };
           slot.expires = now() + JOURNAL_PREVIEW_TTL_MS;
-          slot.timer = setTimeout(() => { if (slots.get(caseId) === slot) drop(caseId); }, JOURNAL_PREVIEW_TTL_MS);
-          slot.timer.unref();
+          slot.timer = expireAfterDelay(caseId, slot);
           return { previewId, ...inventory.summary };
         });
       }, { stop: () => controller.abort() });
@@ -382,6 +418,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
       if (Object.hasOwn(JOURNAL_UPLOAD_STATUS, failure?.code) || ["RUNNER_BODY_TOO_LARGE", "RUNNER_CASE_UNKNOWN", "RUNNER_CLOSING", "VALIDATION_ERROR", "RUNNER_FOLDER_BUSY"].includes(failure?.code)) throw failure;
       throw error("RUNNER_JOURNAL_FILE_INVALID", "The journal couldn't be previewed.");
     } finally {
+      consentWatch?.close();
       requests.delete(uploadId);
       if (admitted) active.delete(caseId);
       if (slots.get(caseId) === slot && (!slot.preview || uploadSignal.aborted)) drop(caseId);
