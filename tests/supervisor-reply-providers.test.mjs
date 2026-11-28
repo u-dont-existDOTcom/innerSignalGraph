@@ -200,6 +200,26 @@ test("an unpriced audit or repair model leaves review unavailable from startup",
 
 const CAP_REFUSAL = "InnerSignal cannot review a draft right now because the Anthropic daily spending cap was reached. Nothing was approved.";
 
+test("a ledger read failure after startup refuses the review with the fixed tool code", async (t) => {
+  const rig = await hostedConnector(t, { ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY });
+  assert.equal(rig.tools.reviewAvailable, true);
+  const file = path.join(rig.env.rootDir, "supervisor-spend.json");
+  const readFile = fs.readFile;
+  t.mock.method(fs, "readFile", async (filename, ...args) => {
+    if (filename === file) throw Object.assign(new Error("synthetic permission denied"), { code: "EACCES" });
+    return readFile(filename, ...args);
+  });
+  const idempotency_key = "ledger-read-failure";
+  const answer = await rig.call("submit_reply_draft", { case_id: CASE_ID, source: "external_draft", text: "Synthetic reply.", idempotency_key });
+  const code = "SUPERVISOR_SPEND_LEDGER_UNREADABLE";
+  assert.equal(answer.isError, true);
+  assert.deepEqual(answer.structured, { code });
+  assert.equal(answer.text, "InnerSignal cannot review a draft right now because the Anthropic spending ledger is unusable. Nothing was approved.");
+  assert.equal((await rig.refused("get_reply_draft_status", { case_id: CASE_ID, idempotency_key })).code, code);
+  assert.equal(rig.services.requests.length, 0);
+  assert.ok((await rig.env.reload()).candidate_responses.every((candidate) => candidate.status !== "approved_for_delivery"));
+});
+
 test("an above-hold drafting receipt stops review with the fixed tool refusal", async (t) => {
   const rig = await hostedConnector(t, { ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY, OPENAI_API_KEY: OPENAI_KEY, PRIVATE_RUNTIME_INVOCATION_ATTEMPTS: "1" }, {
     backendUsage: { input_tokens: 0, output_tokens: 200_000 }

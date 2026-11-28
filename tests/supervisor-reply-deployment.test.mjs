@@ -405,12 +405,43 @@ for (const [missing, overrides, reason] of [
   });
 }
 
-test("two connector processes cannot share a spend ledger and shutdown lets the next startup acquire it", async (t) => {
+for (const [description, putLedger] of [
+  ["a directory", (file) => fs.mkdir(file)],
+  ["a symlink loop", (file) => fs.symlink(path.basename(file), file)],
+  ["corrupt JSON", (file) => fs.writeFile(file, "{broken")],
+  ["a future date", (file) => {
+    const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+    return fs.writeFile(file, JSON.stringify({ day: tomorrow, spendUnits: 0 }));
+  }]
+]) {
+  test(`a ledger containing ${description} disables review at startup and releases the lock`, async (t) => {
+    const environment = await setup(t);
+    const file = path.join(environment.base, "shared-spend.json");
+    const settings = { [SETTING]: "true", ...API_SETTINGS, [SPEND_SETTING]: file };
+    await putLedger(file);
+
+    const unusable = await start(t, environment, { settings });
+    assert.equal(unusable.ready.supervisorReview, "unavailable");
+    assert.equal(unusable.ready.supervisorBackendDrafts, "unavailable");
+    const reason = "SUPERVISOR_SPEND_LEDGER_UNREADABLE";
+    assert.deepEqual(reviewEvents(unusable), [{ event: "supervisor_review", available: false, reason, backend_drafts: false }]);
+    const answer = await unusable.call("submit_reply_draft", { case_id: CASE_ID, source: "external_draft", text: "Synthetic reply.", idempotency_key: "ledger-unreadable" }, environment.tokens.scoped);
+    assert.equal(answer.isError, true);
+    assert.deepEqual(answer.structured, { code: "SUPERVISOR_REVIEW_UNAVAILABLE", reasons: [reason] });
+
+    await fs.rm(file, { recursive: true });
+    assert.equal((await start(t, environment, { settings })).ready.supervisorReview, "available");
+  });
+}
+
+test("two connector processes cannot share a spend ledger and a contender does not read it", async (t) => {
   const environment = await setup(t);
   const file = path.join(environment.base, "shared-spend.json");
   const settings = { [SETTING]: "true", ...API_SETTINGS, [SPEND_SETTING]: file };
   const first = await start(t, environment, { settings });
   assert.equal(first.ready.supervisorReview, "available");
+  await assert.rejects(fs.stat(file), { code: "ENOENT" });
+  await fs.writeFile(file, "{broken");
   const contender = await start(t, environment, { settings });
   assert.equal(contender.ready.supervisorReview, "unavailable");
   assert.equal(contender.ready.supervisorBackendDrafts, "unavailable");
@@ -418,16 +449,24 @@ test("two connector processes cannot share a spend ledger and shutdown lets the 
   const answer = await contender.call("submit_reply_draft", { case_id: CASE_ID, source: "external_draft", text: "Synthetic reply.", idempotency_key: "ledger-busy" }, environment.tokens.scoped);
   assert.equal(answer.isError, true);
   assert.deepEqual(answer.structured, { code: "SUPERVISOR_REVIEW_UNAVAILABLE", reasons: ["SUPERVISOR_SPEND_LEDGER_BUSY"] });
-  await assert.rejects(fs.stat(file), { code: "ENOENT" });
+  assert.equal(await fs.readFile(file, "utf8"), "{broken");
 
   const other = await start(t, environment, { settings: { ...settings, [SPEND_SETTING]: path.join(environment.base, "other-spend.json") } });
   assert.equal(other.ready.supervisorReview, "available", "each ledger has its own lock");
   await first.stop();
+  await fs.unlink(file);
   assert.equal((await start(t, environment, { settings })).ready.supervisorReview, "available");
 });
 
-test("closing the supervisor connector releases its ledger lock in the live process", async (t) => {
-  const { access } = await makeReplyEnvironment(t, { withTools: false });
+test("starting reads the ledger once under lock and closing releases the ledger lock in the live process", async (t) => {
+  const { access, rootDir } = await makeReplyEnvironment(t, { withTools: false });
+  const file = path.join(rootDir, "supervisor-spend.json");
+  const readFile = fs.readFile;
+  let reads = 0;
+  t.mock.method(fs, "readFile", async (filename, ...args) => {
+    if (filename === file) reads += 1;
+    return readFile(filename, ...args);
+  });
   const open = () => createSupervisorReplyConnector({
     access,
     environment: { [SETTING]: "true", ...API_SETTINGS },
@@ -437,11 +476,14 @@ test("closing the supervisor connector releases its ledger lock in the live proc
   const first = await open();
   t.after(() => first.close());
   assert.equal(first.reviewAvailable, true);
+  assert.equal(reads, 1);
   assert.equal((await open()).reviewAvailable, false);
+  assert.equal(reads, 1);
   await first.close();
   const next = await open();
   t.after(() => next.close());
   assert.equal(next.reviewAvailable, true);
+  assert.equal(reads, 2);
 });
 
 test("in the hosted image's file layout the connector starts whether the setting is off, or on with a model", async (t) => {

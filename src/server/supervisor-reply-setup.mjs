@@ -4,7 +4,7 @@ import { acquireFileWriterLock } from "../storage/shared-case-coordinator.mjs";
 import { hasAnthropicPrice } from "../providers/anthropic-prices.mjs";
 import { createPrivateSupervisorDraftService } from "../supervisor/private-supervisor-draft.mjs";
 import { createSupervisorReviewRunner } from "../supervisor/private-supervisor-review-runner.mjs";
-import { createSupervisorSpendLedger, readSupervisorDailyCap, readSupervisorMonthlyCap, SUPERVISOR_SPEND_FILENAME } from "../supervisor/supervisor-spend.mjs";
+import { createSupervisorSpendLedger, readSupervisorDailyCap, readSupervisorMonthlyCap, readSupervisorSpendLedger, SUPERVISOR_SPEND_FILENAME } from "../supervisor/supervisor-spend.mjs";
 import { createSupervisorReplyTools } from "./supervisor-reply-tools.mjs";
 
 // Turns the reply-draft connector tools on, from configuration. They are off unless INNER_SIGNAL_MCP_SUPERVISOR_DRAFTS is set to
@@ -74,6 +74,12 @@ export async function buildSupervisorReviewRuntime({ environment = process.env, 
         spendLock = await acquireFileWriterLock({ lockPath: `${file}.lock` });
       } catch (error) {
         return unavailable(error?.code === "PRIVATE_ROOT_WRITER_ACTIVE" ? "SUPERVISOR_SPEND_LEDGER_BUSY" : "PROVIDER_SETUP_FAILED");
+      }
+      try {
+        await readSupervisorSpendLedger(file);
+      } catch (error) {
+        await spendLock.release();
+        throw error;
       }
     }
     return {

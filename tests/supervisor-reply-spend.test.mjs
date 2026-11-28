@@ -12,6 +12,7 @@ import { createSupervisorSpendLedger, readSupervisorDailyCap, readSupervisorMont
 const MODEL = "claude-sonnet-5-5";
 const DAILY = { code: "SUPERVISOR_DAILY_CAP_REACHED" };
 const MONTHLY = { code: "SUPERVISOR_MONTHLY_CAP_REACHED" };
+const UNREADABLE = { code: "SUPERVISOR_SPEND_LEDGER_UNREADABLE" };
 const ABOVE_HOLD = { code: "SUPERVISOR_SPEND_ABOVE_HOLD" };
 const LATE = Date.parse("2026-11-29T23:59:59Z");
 const MIDNIGHT = Date.parse("2026-11-30T00:00:00Z");
@@ -165,7 +166,7 @@ test("an unreadable, corrupt or invalid ledger refuses a call without replacing 
     const file = await spendFile(t);
     if (bad === null) await fs.mkdir(file);
     else await fs.writeFile(file, bad);
-    await assert.rejects(invoke(budget(file), 1, mustNotDispatch), DAILY);
+    await assert.rejects(invoke(budget(file), 1, mustNotDispatch), UNREADABLE);
     if (bad === null) assert.ok((await fs.stat(file)).isDirectory());
     else assert.equal(await fs.readFile(file, "utf8"), bad);
   }
@@ -175,7 +176,7 @@ test("a valid date in the future refuses a call without overwriting the ledger",
   const file = await spendFile(t);
   const future = row("2026-11-30", 100);
   await fs.writeFile(file, JSON.stringify(future));
-  await assert.rejects(invoke(budget(file), 1, mustNotDispatch), DAILY);
+  await assert.rejects(invoke(budget(file), 1, mustNotDispatch), UNREADABLE);
   assert.deepEqual(await read(file), future);
 });
 
@@ -223,7 +224,7 @@ test("queued calls check the ledger only after the preceding call records its ac
 test("a request cannot dispatch without a writable ledger and a restart retains an unsettled hold", async (t) => {
   const file = await spendFile(t);
   const options = { dailyCapUsd: 1 };
-  await assert.rejects(invoke(budget(path.join(file, "missing-parent.json"), options), 1, mustNotDispatch), DAILY);
+  await assert.rejects(invoke(budget(path.join(file, "missing-parent.json"), options), 1, mustNotDispatch), UNREADABLE);
 
   await invoke(budget(file, options), 100_000, async () => {
     await assert.rejects(invoke(budget(file, options), 1, mustNotDispatch), DAILY);
@@ -241,9 +242,9 @@ test("a failed settlement write keeps the hold and blocks a same-day call that w
     if (++renames === 2) throw new Error("synthetic settlement write failure");
     return rename(...args);
   });
-  await assert.rejects(invoke(ledger, 25_000, charge(1)), DAILY);
+  await assert.rejects(invoke(ledger, 25_000, charge(1)), UNREADABLE);
   assert.deepEqual(await read(file), row("2026-11-29", 2_500_000));
-  await assert.rejects(invoke(ledger, 1, mustNotDispatch), DAILY);
+  await assert.rejects(invoke(ledger, 1, mustNotDispatch), UNREADABLE);
   time = MIDNIGHT;
   await invoke(ledger, 1);
   assert.deepEqual(await read(file), row("2026-11-30", 100, 2_500_100));
@@ -310,7 +311,9 @@ for (const [status, type] of ERRORS) {
 
 for (const [name, response, message] of [
   ["a different HTTP status with an Anthropic error type", () => Response.json(ERROR, { status: 500 }), /HTTP 500/u],
-  ["an allowed status with an unknown error type", () => Response.json({ error: { type: "synthetic_gateway_error" } }, { status: 529 }), /HTTP 529/u],
+  ["an allowed status with an unknown error type", () => Response.json({ type: "error", error: { type: "synthetic_gateway_error" } }, { status: 529 }), /HTTP 529/u],
+  ["HTTP 429 with a mismatched timeout error type", () => Response.json({ type: "error", error: { type: "timeout_error" } }, { status: 429 }), /HTTP 429/u],
+  ["HTTP 429 with the matching error type but no error envelope", () => Response.json({ error: { type: "rate_limit_error" } }, { status: 429 }), /HTTP 429/u],
   ["an allowed status with unparseable JSON", () => new Response("truncated {", { status: 529 }), /HTTP 529/u],
   ["an allowed status with an unreadable body", () => ({ status: 529, headers: new Headers(), ok: false, json: async () => { throw new Error("synthetic disconnect"); } }), /HTTP 529/u],
   ["no response", async () => { throw new TypeError("synthetic network failure"); }, /request failed/u],

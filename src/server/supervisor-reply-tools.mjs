@@ -134,6 +134,7 @@ const REFUSALS = Object.freeze({
   SUPERVISOR_REVIEW_UNAVAILABLE: "InnerSignal cannot review a draft right now. Nothing was approved.",
   SUPERVISOR_MONTHLY_CAP_REACHED: "InnerSignal cannot review a draft right now because the Anthropic monthly spending cap was reached. Nothing was approved.",
   SUPERVISOR_DAILY_CAP_REACHED: "InnerSignal cannot review a draft right now because the Anthropic daily spending cap was reached. Nothing was approved.",
+  SUPERVISOR_SPEND_LEDGER_UNREADABLE: "InnerSignal cannot review a draft right now because the Anthropic spending ledger is unusable. Nothing was approved.",
   SUPERVISOR_SPEND_ABOVE_HOLD: "InnerSignal cannot review a draft right now because an Anthropic receipt exceeded its spending hold. Nothing was approved.",
   SUPERVISOR_REVIEW_BUSY: "InnerSignal is reviewing other drafts right now. Nothing was approved; try again shortly.",
   VALIDATION_ERROR: "The request was rejected as invalid, for example because a text is blank."
@@ -206,6 +207,9 @@ export function createSupervisorReplyTools({ draftAccess, drafts, runner, review
     }
     if (reviewUnavailableReason === "SUPERVISOR_SPEND_LEDGER_BUSY") {
       return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", "InnerSignal cannot review a draft because another process holds the spending ledger. Nothing was approved.", { reasons: ["SUPERVISOR_SPEND_LEDGER_BUSY"] });
+    }
+    if (reviewUnavailableReason === "SUPERVISOR_SPEND_LEDGER_UNREADABLE") {
+      return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", REFUSALS[reviewUnavailableReason], { reasons: [reviewUnavailableReason] });
     }
     return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", REFUSALS.SUPERVISOR_REVIEW_UNAVAILABLE);
   };

@@ -1,9 +1,8 @@
 import { ProviderError } from "../core/errors.mjs";
 
-const UNBILLED_STATUSES = new Set([400, 401, 403, 404, 413, 429, 529]);
-const ANTHROPIC_ERROR_TYPES = new Set([
-  "invalid_request_error", "authentication_error", "permission_error", "not_found_error", "request_too_large",
-  "rate_limit_error", "overloaded_error", "api_error", "billing_error", "timeout_error"
+const UNBILLED_ERROR_TYPES = new Map([
+  [400, "invalid_request_error"], [401, "authentication_error"], [403, "permission_error"], [404, "not_found_error"],
+  [413, "request_too_large"], [429, "rate_limit_error"], [529, "overloaded_error"]
 ]);
 
 function extractText(payload) {
@@ -57,8 +56,9 @@ export class AnthropicProvider {
     const requestId = response.headers.get("request-id") ?? undefined;
     const payload = await response.json().catch(() => ({}));
     if (recordReceipt) {
+      const expectedErrorType = UNBILLED_ERROR_TYPES.get(response.status);
       if (payload?.usage != null) recordReceipt({ usage: payload.usage });
-      else if (UNBILLED_STATUSES.has(response.status) && ANTHROPIC_ERROR_TYPES.has(payload?.error?.type)) {
+      else if (expectedErrorType && payload?.type === "error" && payload.error?.type === expectedErrorType) {
         recordReceipt({ unbilled: true });
       }
     }

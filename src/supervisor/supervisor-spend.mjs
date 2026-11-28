@@ -34,25 +34,29 @@ const utcMonth = (day) => day.slice(0, 7);
 const capReached = (period = "daily") => new RuntimeError(`The supervisor review's ${period} spending cap has been reached.`, {
   code: `SUPERVISOR_${period.toUpperCase()}_CAP_REACHED`
 });
+const ledgerUnreadable = () => new RuntimeError("The supervisor review's spending ledger is unusable.", {
+  code: "SUPERVISOR_SPEND_LEDGER_UNREADABLE"
+});
 const spendAboveHold = () => new RuntimeError("An Anthropic usage receipt exceeded its spending hold.", {
   code: "SUPERVISOR_SPEND_ABOVE_HOLD"
 });
 const validUnits = (units) => Number.isSafeInteger(units) && units >= 0;
 
-async function readSpend(file, day) {
-  const raw = await fs.readFile(file, "utf8").catch((error) => {
+export async function readSupervisorSpendLedger(file, day = utcDay(Date.now())) {
+  let entry;
+  try {
+    entry = JSON.parse(await fs.readFile(file, "utf8"));
+  } catch (error) {
     if (error?.code === "ENOENT") return null;
-    throw error;
-  });
-  if (raw === null) return null;
-  const entry = JSON.parse(raw);
-  if (typeof entry?.day !== "string" || entry.day !== utcDay(Date.parse(`${entry.day}T00:00:00.000Z`)) || entry.day > day
-    || !validUnits(entry.spendUnits)) throw capReached();
+    throw ledgerUnreadable();
+  }
+  const entryDate = typeof entry?.day === "string" ? Date.parse(`${entry.day}T00:00:00.000Z`) : NaN;
+  if (!Number.isFinite(entryDate) || entry.day !== utcDay(entryDate) || entry.day > day || !validUnits(entry.spendUnits)) throw ledgerUnreadable();
   // A daily-only ledger has no record of earlier days. Carry forward the spend it does record.
   if (entry.month === undefined && entry.monthSpendUnits === undefined) {
     return { ...entry, month: utcMonth(entry.day), monthSpendUnits: entry.spendUnits };
   }
-  if (entry.month !== utcMonth(entry.day) || !validUnits(entry.monthSpendUnits) || entry.monthSpendUnits < entry.spendUnits) throw capReached();
+  if (entry.month !== utcMonth(entry.day) || !validUnits(entry.monthSpendUnits) || entry.monthSpendUnits < entry.spendUnits) throw ledgerUnreadable();
   return entry;
 }
 
@@ -97,25 +101,26 @@ export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, 
   const write = async (balance, units) => {
     const entry = { ...balance, spendUnits: balance.spendUnits + units, monthSpendUnits: balance.monthSpendUnits + units };
     try {
-      if (!validUnits(entry.spendUnits) || !validUnits(entry.monthSpendUnits)) throw capReached();
+      if (!validUnits(entry.spendUnits) || !validUnits(entry.monthSpendUnits)) throw ledgerUnreadable();
       await writeSpend(file, entry);
       remembered = entry;
     } catch {
       blockedDay = balance.day;
-      throw capReached();
+      throw ledgerUnreadable();
     }
   };
 
   async function reserve(day, holdUnits) {
     if (utcMonth(day) === aboveHoldMonth) throw spendAboveHold();
-    if (day === blockedDay || dailyCapUsd === 0) throw capReached();
+    if (day === blockedDay) throw ledgerUnreadable();
+    if (dailyCapUsd === 0) throw capReached();
     if (monthlyCapUsd === 0) throw capReached("monthly");
     let disk;
     try {
-      disk = await readSpend(file, day);
-    } catch {
+      disk = await readSupervisorSpendLedger(file, day);
+    } catch (error) {
       blockedDay = day;
-      throw capReached();
+      throw error;
     }
     const balance = spendForDay(day, disk, remembered);
     remembered = balance;
