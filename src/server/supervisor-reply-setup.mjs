@@ -83,8 +83,8 @@ export async function createSupervisorReplyConnector({
   createProvidersFn = null,
   log = () => {}
 } = {}) {
-  const dailyCapUsd = readSupervisorDailyCap(environment);
   if (!supervisorRepliesEnabled(environment)) return null;
+  const dailyCapUsd = readSupervisorDailyCap(environment);
   const draftAccess = access?.supervisorDraftAccess;
   if (!draftAccess || typeof draftAccess.authorize !== "function" || !draftAccess.source) throw new TypeError("An access service with supervisorDraftAccess is required.");
   const built = modelRuntime === undefined

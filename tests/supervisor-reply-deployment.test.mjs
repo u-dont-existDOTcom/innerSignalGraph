@@ -228,6 +228,15 @@ test("with reply drafts off the connector keeps its tools and reports advisory r
   assert.deepEqual(await unset.toolNames(), await disabled.toolNames());
 });
 
+test("with reply drafts off the connector starts with an invalid cap and offers no supervisor tools", async (t) => {
+  const environment = await setup(t);
+  const run = await start(t, environment, { settings: { [SETTING]: "false", [CAP_SETTING]: "invalid" } });
+  assert.equal(run.ready.supervisorDailyCapUsd, undefined);
+  const names = await run.toolNames(environment.tokens.scoped);
+  assert.ok(names.includes("load_case_context"));
+  assert.deepEqual(names.filter((name) => REPLY_TOOLS.includes(name)), []);
+});
+
 test("a setting that is neither true nor false stops the connector from starting", async (t) => {
   const environment = await setup(t);
   const run = spawn(process.execPath, [path.join(repositoryRoot, "src/cli/private-case-mcp.mjs"), "--credentials", environment.credentialsPath, "--port", "0"], {
