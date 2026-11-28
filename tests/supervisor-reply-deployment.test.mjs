@@ -445,8 +445,7 @@ test("two connector processes cannot share a spend ledger and a contender does n
   const settings = { [SETTING]: "true", ...API_SETTINGS, [SPEND_SETTING]: file };
   const first = await start(t, environment, { settings });
   assert.equal(first.ready.supervisorReview, "available");
-  await assert.rejects(fs.stat(file), { code: "ENOENT" });
-  await fs.writeFile(file, "{broken");
+  await fs.writeFile(file, "{broken", { flag: "wx" });
   const contender = await start(t, environment, { settings });
   assert.equal(contender.ready.supervisorReview, "unavailable");
   assert.equal(contender.ready.supervisorBackendDrafts, "unavailable");
