@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import fsPromises from "node:fs/promises";
-import http from "node:http";
+import { Readable } from "node:stream";
+import { createHash } from "node:crypto";
+import * as fsSync from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
@@ -12,6 +14,7 @@ import { loadConfig } from "../src/core/config.mjs";
 import { createProviders } from "../src/providers/factory.mjs";
 import { loadTherapyProtocol } from "../src/protocol/therapy-protocol.mjs";
 import { createInnerSignalServer } from "../src/server/create-server.mjs";
+import { createPrivateJournalCorpusStore, JOURNAL_BINARY_CHUNK_BYTES } from "../src/storage/private-journal-corpus.mjs";
 import { createPrivateCaseAccessService, loadDevelopmentPrivateCaseProviders } from "../src/storage/private-case-access.mjs";
 import { cutRuleParts } from "../src/runner-trial/rule-parts.mjs";
 import { validateRunnerTrialSettings } from "../src/runner-trial/settings.mjs";
@@ -21,6 +24,11 @@ import {
   JOURNAL_CONSENT_WORDS, TAB_CONSENT_WORDS, consentRevision, forgetClientCopy, journalConsentCurrent, readRunnerClients, tabConsentCounts, upgradeRunnerClients, validateRunnerClients,
   writeRunnerClients
 } from "../src/runner-trial/clients.mjs";
+import { JOURNAL_PREVIEW_TTL_MS, JOURNAL_UPLOAD_LIMIT } from "../src/runner-trial/journal-previews.mjs";
+import { createStoredZip } from "../src/core/zip.mjs";
+import { exportJournalCopy } from "../src/journal-import/journal-copy.mjs";
+import { persistInventedJournal, inventedPages, inventedParagraphs } from "./helpers/invented-journal.mjs";
+import { clientJournalFolder, COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE } from "../src/runner-trial/clients.mjs";
 import { JOURNAL_STEP_WORDS, createRunnerJournalSteps, journalStepGrant } from "../src/runner-trial/journal-steps.mjs";
 import { recordRunnerConsentLocked } from "../src/runner-trial/people.mjs";
 import { addClient, prepareTrialFolder, runListCommand, setJournalConsent } from "../scripts/runner-trial-start.mjs";
@@ -50,7 +58,7 @@ const unwanted = () => { throw new Error("No worker may be called here."); };
 const noWorkers = () => ({ call: unwanted });
 
 // A trial folder made the start script's way, with its clients, and the trial's controller and server over its real vault.
-async function trialServer(t, { labels = [LABEL, "Synthetic client two"], launcher = null } = {}) {
+async function trialServer(t, { labels = [LABEL, "Synthetic client two"], launcher = null, wrapStepAccess = (service) => service } = {}) {
   const home = await tempDir(t, "runner-steps");
   await prepareTrialFolder({ home, provider: "codex" });
   for (const label of labels) await addClient({ home, label, now: () => new Date(T0) });
@@ -71,14 +79,13 @@ async function trialServer(t, { labels = [LABEL, "Synthetic client two"], launch
     order.push("vault");
     return service.deletePrivateCase(...args);
   } } });
-  const trial = createRunnerTrialController({ privateCaseSource: source, config, clientCaseIds: [...caseAuthContexts.keys()], settings: validateRunnerTrialSettings({ writerMode: "whole", checkerMode: "whole" }), parts, workerFor: noWorkers });
+  const trial = createRunnerTrialController({ privateCaseSource: source, config, clientCaseIds: [...caseAuthContexts.keys()], settings: validateRunnerTrialSettings({ writerMode: "whole", checkerMode: "whole" }), parts, workerFor: noWorkers, createJournalStepAccess: (authorizationProvider) => wrapStepAccess(createPrivateCaseAccessService({
+    rootDir: providers.rootDir, authorizationProvider, keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true })) });
   trialsOf.set(t, [...(trialsOf.get(t) ?? []), trial]);
   const server = createInnerSignalServer({ config, providers: createProviders(config), privateCaseAccessService: service, privateAuthContext: Object.freeze({ bearerToken: prepared.token }), privateCaseAuthContexts: caseAuthContexts,
     privateTherapyController: trial.controller, runnerTrialEvents: trial.events, ...(launcher ? { runnerLauncher: launcher } : {}) });
-  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  const base = `http://127.0.0.1:${server.address().port}`;
-  return { home, prepared, trial, base, order, refuseNextDelete: () => { refuseNextDelete = true; }, ownCase: prepared.caseId, clientCases: Object.keys(prepared.clientTokens),
+  const base = localServer(t, server);
+  return { home, prepared, trial, service, base, order, refuseNextDelete: () => { refuseNextDelete = true; }, ownCase: prepared.caseId, clientCases: Object.keys(prepared.clientTokens),
     authFor: (caseId) => caseAuthContexts.get(caseId) ?? { bearerToken: prepared.token } };
 }
 // The consent revision the People tab shows for a case now.
@@ -87,13 +94,44 @@ async function revisionOf(base, caseId) {
 }
 
 async function post(base, route, body, headers = {}) {
-  const response = await fetch(`${base}${route}`, { method: "POST", headers: { "content-type": "application/json", origin: base, ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) });
+  const response = await request(`${base}${route}`, { method: "POST", headers: { "content-type": "application/json", origin: base, ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) });
   return { status: response.status, json: await response.json().catch(() => null), text: null };
 }
 async function people(base) {
-  const response = await fetch(`${base}/v1/runner/people`, { headers: { origin: base } });
+  const response = await request(`${base}/v1/runner/people`, { headers: { origin: base } });
   return { status: response.status, cacheControl: response.headers.get("cache-control"), json: await response.json().catch(() => null) };
 }
+const listeners = new Map();
+function localServer(t, server) {
+  const base = `http://127.0.0.1:${19010 + listeners.size}`;
+  listeners.set(base, server.listeners("request")[0]);
+  t.after(() => listeners.delete(base));
+  return base;
+}
+function request(address, { method = "GET", headers = {}, body = null } = {}) {
+  const url = new URL(address);
+  const req = Readable.from(body === null ? [] : (Array.isArray(body) ? body : [body]).map((chunk) => Buffer.from(chunk)));
+  Object.assign(req, { method, url: url.pathname + url.search, headers: { host: url.host, ...headers } });
+  return new Promise((resolve, reject) => {
+    let status;
+    const fields = new Headers();
+    const res = {
+      headersSent: false, writableEnded: false,
+      setHeader(key, value) { fields.set(key, value); },
+      writeHead(code, values) {
+        status = code;
+        for (const [key, value] of Object.entries(values)) fields.set(key, value);
+        this.headersSent = true;
+      },
+      end(text = "") {
+        this.writableEnded = true;
+        resolve(new Response(text, { status, headers: fields }));
+      }
+    };
+    Promise.resolve(listeners.get(url.origin)(req, res)).catch(reject);
+  });
+}
+
 const listWith = (clients, ownJournal = null) => ({ schema_version: 2, own_journal: ownJournal, clients });
 const client = (caseId, label, journal = {}) => ({ case_id: caseId, label, added_at: T0, journal: { corpus_id: null, consent: null, tab_consent: null, ...journal } });
 
@@ -224,7 +262,7 @@ test("Add a client from the page shares the command's function: the keys first, 
   assert.deepEqual([view.status, view.cacheControl, view.json.people.slice(1)], [200, "no-store",
     [{ caseId: listed.case_id, kind: "client", number: 1, label: LABEL, ready: false, revision: consentRevision(listed), journal: { consent: "none", words: null, tabConsent: "none" } }]]);
   assert.deepEqual(view.json.words, { journal: { version: 2, text: JOURNAL_CONSENT_WORDS }, tab: { text: TAB_CONSENT_WORDS } });
-  const clients = await (await fetch(`${s.base}/v1/runner/clients`, { headers: { origin: s.base } })).json();
+  const clients = await (await request(`${s.base}/v1/runner/clients`, { headers: { origin: s.base } })).json();
   assert.deepEqual([clients.clientsAwaitingRestart, clients.cases.map((entry) => entry.kind)], [1, ["own"]], "the conversations wait for the restart");
   // A consent may be recorded for them before the restart: it holds from the next start.
   assert.equal((await post(s.base, "/v1/runner/consent", { caseId: listed.case_id, action: "confirm", parts: ["journal", "tab"], words: 2, revision: await revisionOf(s.base, listed.case_id) })).status, 200);
@@ -253,16 +291,9 @@ test("Add a client from the page shares the command's function: the keys first, 
 // A request as given, Host and all, which fetch won't send: the status alone.
 // `text` as chunks is sent with no length, chunk by chunk.
 function rawPost(base, route, headers, text) {
-  const { hostname, port } = new URL(base);
-  const chunked = Array.isArray(text);
-  return new Promise((resolve, reject) => {
-    const request = http.request({ hostname, port, path: route, method: "POST", headers: { ...(chunked ? {} : { "content-length": Buffer.byteLength(text) }), ...headers } }, (response) => { response.resume(); resolve(response.statusCode); });
-    request.once("error", (error) => { if (chunked && ["ECONNRESET", "EPIPE"].includes(error?.code)) return; reject(error); });
-    request.setTimeout(5000, () => { request.destroy(); resolve(null); });
-    if (!chunked) { request.end(text); return; }
-    for (const chunk of text) request.write(chunk);
-    request.end();
-  });
+  return request(`${base}${route}`, { method: "POST", headers: {
+    ...(Array.isArray(text) ? {} : { "content-length": Buffer.byteLength(text) }), ...headers
+  }, body: text }).then((response) => response.status);
 }
 
 test("the people and consent routes answer only the owner's page on this machine, as a JSON object of at most 1 KiB naming a case on the trial's list; with the trial off they don't exist", async (t) => {
@@ -291,14 +322,12 @@ test("the people and consent routes answer only the owner's page on this machine
   const list = await readRunnerClients(s.home);
   assert.deepEqual([list.clients.length, list.clients[0].journal.consent], [1, null], "nothing refused was recorded or added");
   for (const headers of [{ origin: "http://synthetic.invalid" }, { origin: s.base, authorization: "Bearer synthetic" }]) {
-    assert.notEqual((await fetch(`${s.base}/v1/runner/people`, { headers })).status, 200, JSON.stringify(headers));
+    assert.notEqual((await request(`${s.base}/v1/runner/people`, { headers })).status, 200, JSON.stringify(headers));
   }
   assert.equal((await post(s.base, "/v1/runner/people", {})).status, 404, "the people view is read with GET only");
   const offConfig = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: false });
   const off = createInnerSignalServer({ config: offConfig, providers: createProviders(offConfig) });
-  await new Promise((resolve) => { off.listen(0, "127.0.0.1", resolve); });
-  t.after(() => new Promise((resolve) => { off.close(resolve); }));
-  const offBase = `http://127.0.0.1:${off.address().port}`;
+  const offBase = localServer(t, off);
   for (const route of ["/v1/runner/consent", "/v1/runner/people/add"]) assert.equal((await post(offBase, route, JSON.parse(consent))).status, 404, route);
   assert.equal((await people(offBase)).status, 404);
 });
@@ -435,7 +464,7 @@ async function peoplePage(t, { view, launcher = "on", answers = {} }) {
     $: (selector) => document.querySelector(selector),
     runnerTrial: { launcher },
     fetch: async (url, init = {}) => {
-      fetched.push({ url, method: init.method ?? "GET", body: init.body ?? null });
+      fetched.push({ url, method: init.method ?? "GET", body: init.body ?? null, ...(init.body && typeof init.body !== "string" ? { headers: init.headers } : {}) });
       if (url === "/v1/runner/people") return page.view ? { ok: true, status: 200, json: async () => structuredClone(page.view) } : { ok: false, status: 503, json: async () => ({}) };
       const queue = queues[url] ?? [];
       const next = queue.length > 1 ? queue.shift() : queue[0] ?? { status: 200, body: {} };
@@ -468,7 +497,7 @@ test("the People tab lists You and each client by number and label as text, says
   assert.deepEqual(p.rows(), [
     ["You", "Your journal: no consent recorded.", "Use my journal"],
     [`1. ${markup}`, "Ready after a restart. Press Restart at the top.", "Journal: no consent recorded.", "Journal tab: not allowed.", "Record consent"],
-    [`2. ${LABEL}`, "Journal: consent given in the earlier words, which don't name the reading of the whole journal by OpenAI's GPT: ask again in the new words before a journal file is added.", "Journal tab: not allowed.", "Ask again in the new words", "Withdraw journal consent"]
+    [`2. ${LABEL}`, "Journal: consent given in the earlier words, which don't name the reading of the whole journal by OpenAI's GPT: ask again in the new words before a journal file is added.", "Journal tab: not allowed.", "Ask again in the new words", "Withdraw journal consent", "Add journal", "Key for a copy from the server"]
   ]);
   assert.equal(p.document.querySelector("#runner-people b"), null, "a label is text, never markup");
   // Ask again in the new words: both questions, in the server's words.
@@ -585,4 +614,353 @@ test("Add a client sends the label in a JSON body alone and clears the field; th
   assert.equal(p.fetched.every((entry) => !entry.url.includes(PLANTED)), true, "no label in an address");
   assert.equal(p.stored().includes(PLANTED), false, "no label in the page's storage or address");
   assert.equal(p.changes(), 1);
+});
+
+const previewRoute = "/v1/runner/journal/preview";
+const cancelRoute = "/v1/runner/journal/cancel";
+const keyRoute = "/v1/runner/journal/copy-key";
+const stampConsent = (words) => ({ confirmed_at: T0, withdrawn_at: null, words });
+const inventedText = Buffer.from("﻿Quillabrandt prologue.\n\nDate: March 20, 2020\n\nFirst invented line.\n\n## 3/4/2020\n\nSecond invented line.\n\nMonday\n\nThird invented line.");
+const upload = (base, caseId, kind, bytes, extra = {}) => request(`${base}${previewRoute}`, {
+  method: "POST", headers: { "content-type": "application/octet-stream", "x-runner-case": caseId,
+    "x-runner-journal-kind": kind, origin: base, ...extra }, body: bytes
+});
+async function setWords(home, ...words) {
+  const list = await readRunnerClients(home);
+  list.clients.forEach((person, index) => { person.journal.consent = words[index] ?? null; });
+  await writeRunnerClients(home, list);
+}
+
+test("the preview byte route is owner-only, octet-stream only, case- and consent-gated before reading, and caps both declared and streamed bodies", async (t) => {
+  const s = await trialServer(t);
+  const [a, b] = s.clientCases;
+  await setWords(s.home, stampConsent(2), stampConsent(1));
+  for (const headers of [{ authorization: "Bearer madeup" }, { origin: "http://elsewhere.invalid" }, { origin: undefined }, { host: "elsewhere.invalid" }]) {
+    assert.equal((await upload(s.base, a, "text", inventedText, headers)).status, 403);
+  }
+  for (const type of ["application/json", "application/octet-stream; charset=utf-8", "multipart/form-data"]) {
+    assert.equal((await upload(s.base, a, "text", inventedText, { "content-type": type })).status, 415);
+  }
+  assert.equal((await upload(s.base, a, "text", inventedText, { "content-encoding": "gzip" })).status, 415);
+  assert.equal((await upload(s.base, a, "text", inventedText, { "content-length": JOURNAL_UPLOAD_LIMIT + 1 })).status, 413);
+  const chunk = Buffer.alloc(JOURNAL_UPLOAD_LIMIT / 2);
+  assert.equal((await upload(s.base, a, "text", [chunk, chunk, Buffer.from("x")])).status, 413);
+  assert.equal((await (await upload(s.base, CASE_A, "text", inventedText)).json()).code, "RUNNER_CASE_UNKNOWN");
+  await addClient({ home: s.home, label: "Synthetic pending" });
+  const added = (await readRunnerClients(s.home)).clients.at(-1);
+  await setWords(s.home, stampConsent(2), stampConsent(1), stampConsent(2));
+  assert.equal((await (await upload(s.base, added.case_id, "text", inventedText)).json()).code, "RUNNER_JOURNAL_NOT_READY");
+  assert.equal((await (await upload(s.base, b, "text", inventedText)).json()).code, "RUNNER_JOURNAL_CONSENT_WORDS");
+  await setWords(s.home, stampConsent(2), { ...stampConsent(2), withdrawn_at: T0 });
+  assert.equal((await (await upload(s.base, b, "sealed", inventedText)).json()).code, "RUNNER_JOURNAL_CONSENT");
+  const offConfig = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: false });
+  const off = localServer(t, createInnerSignalServer({ config: offConfig, providers: createProviders(offConfig) }));
+  assert.equal((await upload(off, a, "text", inventedText)).status, 404);
+  assert.equal((await post(off, cancelRoute, { caseId: a, previewId: "d".repeat(64) })).status, 404);
+  assert.equal((await post(off, keyRoute, { caseId: a })).status, 404);
+});
+
+test("mismatched kinds and unsupported uploads are refused without a preview or journal text in the response", async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const nonWordZip = createStoredZip([{ name: "invented.txt", data: inventedText }]);
+  for (const [kind, bytes, code, words] of [
+    ["zip", nonWordZip, "RUNNER_JOURNAL_KIND", /Choose a PDF/u],
+    ["text", Buffer.from("%PDF-1.4 " + PLANTED), "RUNNER_JOURNAL_MISMATCH", /don't match/u],
+    ["pdf", inventedText, "RUNNER_JOURNAL_MISMATCH", /don't match/u],
+    ["text", nonWordZip, "RUNNER_JOURNAL_MISMATCH", /don't match/u],
+    ["text", Buffer.from(`Invented ${PLANTED} café`, "latin1"), "RUNNER_JOURNAL_FILE_INVALID", /UTF-8/u],
+    ["docx", nonWordZip, "RUNNER_JOURNAL_FILE_INVALID", /aren't a Word/u],
+    ["text", Buffer.from("   "), "RUNNER_JOURNAL_FILE_INVALID", /no passages/u],
+    ["text", Buffer.from(JSON.stringify({ schema_version: 1, kind: "runner_journal_copy_sealed" })), "RUNNER_JOURNAL_MISMATCH", /don't match/u]
+  ]) {
+    const response = await upload(s.base, caseId, kind, bytes);
+    assert.equal(response.status, 400, kind);
+    const problem = await response.json();
+    assert.equal(problem.code, code, kind);
+    assert.match(problem.error, words);
+    assert.doesNotMatch(JSON.stringify(problem), new RegExp(PLANTED, "u"));
+    assert.equal(problem.previewId, undefined);
+  }
+});
+
+test("a text preview writes nothing, shows only counts, dates and opaque id, picks the ordered dates, and hands BOM and text to stage 3 only", async (t) => {
+  const s = await trialServer(t);
+  const [a] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const overridden = [];
+  const fsDefault = fsSync.default;
+  const attempts = [];
+  const forbid = (object, name) => {
+    if (!Object.hasOwn(object, name)) return;
+    const previous = object[name];
+    overridden.push(() => { object[name] = previous; });
+    object[name] = (...args) => {
+      if (/^open/u.test(name) && (args[1] === undefined || args[1] === "r" ||
+        (typeof args[1] === "number" && !(args[1] & (fsSync.constants.O_WRONLY | fsSync.constants.O_RDWR | fsSync.constants.O_CREAT | fsSync.constants.O_TRUNC))))) {
+        return previous(...args);
+      }
+      attempts.push(name);
+      throw new Error("Preview attempted a write");
+    };
+  };
+  for (const name of ["appendFile", "chmod", "chown", "copyFile", "cp", "createWriteStream", "fchmod", "fchown", "fdatasync",
+    "fsync", "ftruncate", "futimes", "lchmod", "lchown", "link", "lutimes", "mkdir", "mkdtemp", "mkdtempDisposable", "open",
+    "rename", "rm", "rmdir", "symlink", "truncate", "unlink", "utimes", "writeFile", "write", "writev"]) {
+    forbid(fsDefault, name);
+    forbid(fsDefault, `${name}Sync`);
+    forbid(fsPromises, name);
+  }
+  const consoleLines = [];
+  let result, response;
+  t.mock.method(console, "error", (...args) => consoleLines.push(args));
+  t.mock.method(console, "warn", (...args) => consoleLines.push(args));
+  t.mock.method(console, "log", (...args) => consoleLines.push(args));
+  try {
+    response = await upload(s.base, a, "text", inventedText);
+    result = await response.json();
+  } finally {
+    overridden.reverse().forEach((restore) => restore());
+    t.mock.restoreAll();
+  }
+  assert.deepEqual(attempts, []);
+  assert.equal(response.status, 200, JSON.stringify(result));
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(Object.keys(result).sort(), ["bytes", "dateOrders", "kind", "pdf", "preferred", "previewId"]);
+  assert.equal(result.preferred, "day_first");
+  const { day_first: day, month_first: month } = result.dateOrders;
+  assert.deepEqual([day.firstDate, day.lastDate, day.entries, day.undatedEntries, day.writingDays, day.ambiguousDates, day.outOfOrder, month.outOfOrder],
+    ["2020-03-20", "2020-04-03", 4, 2, 2, 1, 0, 1]);
+  assert.deepEqual(day.reading, { pages: 2, unreadablePages: 0, heldBackPages: 0, calls: 3, minimumSeconds: 60, maximumSeconds: 180 });
+  assert.match(result.previewId, /^[0-9a-f]{64}$/u);
+  const steps = s.trial.journalSteps;
+  const internal = steps.getPreview(steps.admit(a), result.previewId);
+  assert.equal(internal.readings.day_first.map(({ text }) => text).join("\n\n"), inventedText.toString("utf8"));
+  assert.equal(internal.sourceSha256, createHash("sha256").update(inventedText).digest("hex"));
+  assert.equal((await readRunnerClients(s.home)).clients[0].journal.corpus_id, null);
+  await s.trial.flushLogs();
+  assert.doesNotMatch(JSON.stringify([result, consoleLines, await fs.readdir(s.home, { recursive: true })]), new RegExp(PLANTED, "u"));
+});
+
+test("previews are case-bound, replaceable, limited to three, expire at fifteen minutes, and disappear on Cancel, Delete and restart", async (t) => {
+  const s = await trialServer(t, { labels: ["Synthetic one", "Synthetic two", "Synthetic three", "Synthetic four"] });
+  const cases = s.clientCases;
+  await setWords(s.home, ...cases.map(() => stampConsent(2)));
+  let clock = Date.parse(T0);
+  const freshService = () => createRunnerJournalSteps({ trialDir: s.home, grantedCaseIds: cases, inCaseQueue: (_id, fn) => fn(), now: () => new Date(clock) });
+  const steps = freshService();
+  const add = (caseId) => steps.preview({ caseId, kind: "text", readBytes: async () => inventedText });
+  const gone = { code: "RUNNER_JOURNAL_PREVIEW_GONE" };
+  const [a, b, c, d] = cases;
+  const first = await add(a);
+  await assert.rejects(steps.cancel({ caseId: b, previewId: first.previewId }), gone);
+  const replaced = await add(a);
+  assert.notEqual(first.previewId, replaced.previewId);
+  assert.throws(() => steps.getPreview(steps.admit(a), first.previewId), gone);
+  const bPreview = await add(b);
+  await add(c);
+  await assert.rejects(add(d), { code: "RUNNER_JOURNAL_PREVIEWS_FULL" });
+  assert.throws(() => freshService().getPreview(steps.admit(a), replaced.previewId), gone);
+  assert.deepEqual(await steps.cancel({ caseId: b, previewId: bPreview.previewId }), { cancelled: true });
+  assert.throws(() => steps.getPreview(steps.admit(b), bPreview.previewId), gone);
+  const dPreview = await add(d);
+  const release = await steps.stopForDeletion(d);
+  assert.throws(() => steps.admit(d), { code: "RUNNER_JOURNAL_CASE_DELETING" });
+  release();
+  assert.throws(() => steps.getPreview(steps.admit(d), dPreview.previewId), gone);
+  clock += JOURNAL_PREVIEW_TTL_MS - 1;
+  assert.equal(steps.getPreview(steps.admit(a), replaced.previewId).previewId, replaced.previewId);
+  clock += 1;
+  assert.throws(() => steps.getPreview(steps.admit(a), replaced.previewId), gone);
+  assert.ok((await add(d)).previewId);
+});
+
+test("Delete aborts live parsing before it takes the queue, and a committed file digest excludes other people until Delete clears it", async (t) => {
+  const s = await trialServer(t);
+  const [a, b] = s.clientCases;
+  await setWords(s.home, stampConsent(2), stampConsent(2));
+  let parsing, aborted = false;
+  const entered = new Promise((resolve) => { parsing = resolve; });
+  const steps = createRunnerJournalSteps({ trialDir: s.home, grantedCaseIds: [a, b], inCaseQueue: (_id, fn) => fn(),
+    parseFile: ({ signal }) => new Promise((_resolve, reject) => {
+      parsing();
+      signal.addEventListener("abort", () => { aborted = true; reject(signal.reason); }, { once: true });
+    }) });
+  const pending = steps.preview({ caseId: a, kind: "text", readBytes: async () => inventedText });
+  const checking = assert.rejects(pending, { code: "RUNNER_JOURNAL_CASE_DELETED" });
+  await entered;
+  const release = await steps.stopForDeletion(a);
+  await checking;
+  assert.equal(aborted, true);
+  release();
+  const list = await readRunnerClients(s.home);
+  const digest = createHash("sha256").update(inventedText).digest("hex");
+  list.clients[0].journal.uploads = [digest];
+  list.clients[0].journal.tab_consent = { confirmed_at: T0, withdrawn_at: null };
+  await writeRunnerClients(s.home, list);
+  for (const uploads of [digest, [digest, digest], ["fake"]]) {
+    const bad = structuredClone(list);
+    bad.clients[0].journal.uploads = uploads;
+    assert.throws(() => validateRunnerClients(bad), { code: "RUNNER_CLIENTS_INVALID" });
+  }
+  assert.equal((await (await upload(s.base, b, "text", inventedText)).json()).code, "RUNNER_JOURNAL_FILE_OTHER_CASE");
+  await forgetClientCopy(s.home, a);
+  const current = (await readRunnerClients(s.home)).clients[0];
+  assert.deepEqual(current.journal, { corpus_id: null, consent: stampConsent(2), tab_consent: { confirmed_at: T0, withdrawn_at: null } });
+  assert.equal((await upload(s.base, b, "text", inventedText)).status, 200);
+});
+
+test("a server copy imports under version 1 or 2, shows only the public key and counts, enforces recipient and server-case ties, and clears past tests", async (t) => {
+  let entered, allow;
+  const began = new Promise((resolve) => { entered = resolve; });
+  const proceed = new Promise((resolve) => { allow = resolve; });
+  const launcherCalls = [];
+  let pauseFirstWrite = true;
+  const s = await trialServer(t, { labels: ["Synthetic one", "Synthetic two", "Synthetic three"],
+    launcher: { ask: async (action) => launcherCalls.push(action) },
+    wrapStepAccess: (service) => ({ ...service, async createJournalCorpus(...args) {
+      if (pauseFirstWrite) {
+        pauseFirstWrite = false;
+        entered();
+        await proceed;
+      }
+      return service.createJournalCorpus(...args);
+    } }) });
+  const [a, b, c] = s.clientCases;
+  await setWords(s.home, stampConsent(1), stampConsent(2), stampConsent(2));
+  const keyFor = async (caseId) => {
+    const reply = await post(s.base, keyRoute, { caseId });
+    assert.equal(reply.status, 200, JSON.stringify(reply.json));
+    assert.deepEqual(Object.keys(reply.json), ["publicKey"]);
+    return reply.json.publicKey;
+  };
+  const aKey = await keyFor(a), bKey = await keyFor(b), cKey = await keyFor(c);
+  assert.equal(await keyFor(a), aKey);
+  assert.equal(new Set([aKey, bKey, cKey]).size, 3);
+  const keyPath = path.join(clientJournalFolder(s.home, a), "copy-key.json");
+  const pair = JSON.parse(await fs.readFile(keyPath, "utf8"));
+  assert.equal((await fs.stat(keyPath)).mode & 0o777, 0o600);
+  assert.equal(pair.public_key, aKey);
+  assert.notEqual(pair.private_key, aKey);
+  const original = async (caseId, exportOptions) => {
+    const grant = journalStepGrant(caseId, "copy");
+    const providers = await loadDevelopmentPrivateCaseProviders(s.prepared.credentialsPath);
+    t.after(() => providers.close());
+    const service = createPrivateCaseAccessService({ rootDir: providers.rootDir, authorizationProvider: {
+      async authorize(input) {
+        const authorization = await grant.authorizationProvider.authorize(input);
+        return { ...authorization, purposes: [...authorization.purposes, "export"] };
+      }
+    }, keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true });
+    const corpusId = "synthetic-original";
+    await service.createJournalCorpus(caseId, { corpusId, manifestObjectId: "staging" }, grant.authContext);
+    const pages = inventedPages([PLANTED + " " + inventedParagraphs({ size: 1 })[0], "Synthetic restricted passage."]);
+    const built = await service.withJournalCorpus(caseId, corpusId, { requiredScope: "case:write", requiredPurpose: "archive" }, ({ corpusStore }) =>
+      persistInventedJournal({ corpusStore, caseId, corpusId, pages, change: (node) => {
+        if (exportOptions && node.data.quote === "Synthetic restricted passage.") node.lifecycle = "revoked";
+        return node;
+      } }), grant.authContext);
+    await service.publishJournalGeneration(caseId, { corpusId, generation: built.generation, manifestObjectId: built.persisted.manifest_object_id }, grant.authContext);
+    return async (publicKey) => {
+      const sealed = await exportJournalCopy({ caseAccessService: service, caseId, corpusId, authContext: grant.authContext, recipientPublicKey: publicKey });
+      return Buffer.from(JSON.stringify(sealed));
+    };
+  };
+  const first = await original(s.ownCase, true);
+  const second = await original(c, false);
+  const aBytes = await first(aKey);
+  assert.equal((await (await upload(s.base, b, "sealed", aBytes)).json()).code, "RUNNER_COPY_OTHER_RECIPIENT");
+  assert.equal((await (await upload(s.base, a, "sealed", Buffer.from("invalid"))).json()).code, "RUNNER_COPY_INVALID");
+  assert.equal((await readRunnerClients(s.home)).clients[0].journal.source_sha256, undefined);
+  for (const file of [COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE]) await fs.writeFile(path.join(clientJournalFolder(s.home, a), file), "{}");
+  const uploading = upload(s.base, a, "sealed", aBytes);
+  await began;
+  try {
+    const busy = await post(s.base, "/v1/runner/restart", { confirmed: true });
+    assert.equal(busy.status, 409);
+    assert.deepEqual(busy.json.running, ["copy"]);
+    assert.deepEqual(launcherCalls, []);
+  } finally { allow(); }
+  const response = await uploading;
+  const result = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(result));
+  assert.deepEqual(Object.keys(result).sort(), ["kind", "passages", "records"]);
+  assert.equal(result.passages, 1);
+  assert.doesNotMatch(JSON.stringify(result), new RegExp(`${PLANTED}|private_key`, "u"));
+  const copied = (await readRunnerClients(s.home)).clients[0].journal;
+  assert.match(copied.corpus_id, /^journal-copy-/u);
+  assert.ok(copied.source_sha256);
+  for (const file of [COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE]) await assert.rejects(fs.stat(path.join(clientJournalFolder(s.home, a), file)), { code: "ENOENT" });
+  assert.equal((await (await upload(s.base, b, "sealed", await first(bKey))).json()).code, "RUNNER_COPY_SOURCE_IN_USE");
+  assert.equal((await (await upload(s.base, a, "sealed", await second(aKey))).json()).code, "RUNNER_COPY_SOURCE_CHANGED");
+  assert.equal((await upload(s.base, b, "sealed", await second(bKey))).status, 200);
+  assert.equal((await post(s.base, "/v1/case/delete", { caseId: a, confirmation: "DELETE" })).status, 200);
+  assert.equal((await readRunnerClients(s.home)).clients[0].journal.consent.words, 1);
+  await assert.rejects(fs.stat(keyPath), { code: "ENOENT" });
+  assert.equal((await upload(s.base, c, "sealed", await first(cKey))).status, 200);
+});
+
+test("People uploads bytes without a filename, shows both date orders and the disabled reading, and cancels by case and id", async (t) => {
+  const stats = (day) => ({ entries: 3, passages: 6, undatedEntries: 1, firstDate: day, lastDate: day, writingDays: 1,
+    ambiguousDates: 1, outOfOrder: 0, addMore: null, questionFloorMet: false,
+    reading: { pages: 1, unreadablePages: 0, heldBackPages: 0, calls: 2, minimumSeconds: 30, maximumSeconds: 90 } });
+  const previewId = "7".repeat(64);
+  const p = await peoplePage(t, { view: viewOf([ownEntry(), clientEntry({ consent: "confirmed", words: 2 }),
+    clientEntry({ consent: "confirmed", words: 1 }, { caseId: CASE_B, number: 2 }),
+    clientEntry({ consent: "confirmed", words: 2 }, { caseId: "case-44444444-4444-4444-8444-444444444444", number: 3, ready: false })]),
+  answers: { [previewRoute]: [{ status: 200, body: { previewId, kind: "text", bytes: inventedText.length, pdf: null,
+    preferred: "day_first", dateOrders: { day_first: stats("2020-04-03"), month_first: stats("2020-03-04") } } }],
+  [keyRoute]: [{ status: 200, body: { publicKey: "SyntheticPublicKey" } }] } });
+  assert.equal(p.button(0, "Add journal"), undefined);
+  assert.equal(p.button(3, "Add journal"), undefined);
+  p.button(2, "Add journal").click();
+  const fileInput = p.document.querySelector("#runner-journal-file");
+  assert.equal(fileInput.accept, ".sealed.json");
+  p.button(1, "Add journal").click();
+  assert.equal(fileInput.accept, ".pdf,.txt,.md,.markdown,.docx,.sealed.json");
+  const filename = "Quillabrandt-file.markdown";
+  const file = { name: filename, size: inventedText.length };
+  const initialStorage = p.stored();
+  await vm.runInContext(`uploadRunnerJournal(${JSON.stringify(file)})`, p.context);
+  const request = p.fetched.find(({ url }) => url === previewRoute);
+  assert.equal(request.body.name, filename, "the File is the HTTP body, not a serialized envelope");
+  assert.equal(request.headers["content-type"], "application/octet-stream");
+  assert.equal(request.headers["x-runner-case"], CASE_A);
+  assert.equal(request.headers["x-runner-journal-kind"], "text");
+  assert.doesNotMatch(JSON.stringify([request.url, request.headers]), new RegExp(filename, "u"));
+  assert.equal(p.stored(), initialStorage);
+  const counts = p.document.querySelector("#runner-journal-counts");
+  assert.match(counts.textContent, /2020-04-03/u);
+  const order = p.document.querySelector("#runner-journal-date-order");
+  order.value = "month_first";
+  order.dispatchEvent(new p.document.defaultView.Event("change"));
+  assert.match(counts.textContent, /2020-03-04/u);
+  const read = p.document.querySelector("#runner-journal-read");
+  assert.equal(read.disabled, true);
+  assert.equal(read.hidden, false);
+  assert.match(p.document.querySelector("#runner-journal-preview").textContent, /Comes with the next build/u);
+  p.document.querySelector("#runner-journal-cancel").click();
+  await p.settle();
+  assert.equal(p.document.querySelector("#runner-journal-preview").hidden, true);
+  assert.deepEqual(JSON.parse(p.fetched.find(({ url }) => url === cancelRoute).body), { caseId: CASE_A, previewId });
+  p.button(1, "Key for a copy from the server").click();
+  await p.settle();
+  assert.equal(p.document.querySelector("#runner-people output:not([hidden])").textContent, "SyntheticPublicKey");
+});
+
+
+test("a sealed copy's chunked write checks cancellation before each encrypted chunk", async (t) => {
+  const home = await tempDir(t, "journal-stoppable-chunks");
+  const store = createPrivateJournalCorpusStore({ rootDir: home, caseId: CASE_A, corpusId: "synthetic-chunks", corpusKey: Buffer.alloc(32, 1) });
+  t.after(() => store.close());
+  const stopped = new Error("Synthetic Delete");
+  let checks = 0;
+  const bytes = Buffer.alloc(JOURNAL_BINARY_CHUNK_BYTES + 10, 0x61);
+  await assert.rejects(store.writeChunkedOriginal({ objectId: "synthetic-source", bytes,
+    check() { if (++checks === 2) throw stopped; }
+  }), (error) => error === stopped);
+  assert.equal(checks, 2);
+  const files = await fs.readdir(home, { recursive: true, withFileTypes: true });
+  assert.equal(files.filter((item) => item.isFile()).length, 1);
 });

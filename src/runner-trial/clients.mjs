@@ -76,7 +76,11 @@ function validateConsent(value, name, { words = false } = {}) {
 // touched the vault, the server case its copies come from.
 function validateJournalFields(journal, name, { version, tab }) {
   const fields = ["corpus_id", "consent", ...(version === 2 && tab ? ["tab_consent"] : [])];
-  exactKeys(journal, Object.hasOwn(journal ?? {}, "source_sha256") ? [...fields, "source_sha256"] : fields, `${name}.journal`);
+  const optional = ["source_sha256", ...(version === 2 ? ["uploads"] : [])].filter((field) => Object.hasOwn(journal ?? {}, field));
+  exactKeys(journal, [...fields, ...optional], `${name}.journal`);
+  if (Object.hasOwn(journal, "uploads") && (!Array.isArray(journal.uploads)
+    || journal.uploads.some((digest) => typeof digest !== "string" || !DIGEST.test(digest))
+    || new Set(journal.uploads).size !== journal.uploads.length)) invalid(`${name}'s journal upload digests are invalid.`);
   if (Object.hasOwn(journal, "source_sha256") && !/^[0-9a-f]{64}$/u.test(journal.source_sha256 ?? "")) invalid(`${name}'s journal source is invalid.`);
   if (journal.corpus_id !== null && (typeof journal.corpus_id !== "string" || !CORPUS_ID.test(journal.corpus_id))) invalid(`${name}'s journal corpus id is invalid.`);
   validateConsent(journal.consent, `${name}'s journal consent`, { words: version === 2 });
@@ -244,10 +248,14 @@ export async function writeRunnerClients(trialDir, value) {
 // changed it and not got that far. The caller holds the folder's lock.
 export async function forgetClientCopy(trialDir, caseId, { keepSource = false } = {}) {
   const list = await readRunnerClients(trialDir);
-  const client = list.clients.find((entry) => entry.case_id === caseId);
-  const tied = Boolean(client) && Object.hasOwn(client.journal, "source_sha256");
-  if (!client || (client.journal.corpus_id === null && (keepSource || !tied))) return syncFolder(trialDir);
-  client.journal = { corpus_id: null, consent: client.journal.consent, tab_consent: client.journal.tab_consent, ...(keepSource && tied ? { source_sha256: client.journal.source_sha256 } : {}) };
+  const found = runnerListEntry(list, caseId);
+  if (!found) return syncFolder(trialDir);
+  const { journal } = found.entry;
+  const tied = Object.hasOwn(journal, "source_sha256");
+  if (journal.corpus_id === null && !Object.hasOwn(journal, "uploads") && (keepSource || !tied)) return syncFolder(trialDir);
+  const cleared = { corpus_id: null, consent: journal.consent, ...(keepSource && tied ? { source_sha256: journal.source_sha256 } : {}) };
+  if (found.kind === "own") list.own_journal = { case_id: caseId, ...cleared };
+  else found.entry.journal = { ...cleared, tab_consent: journal.tab_consent };
   await writeRunnerClients(trialDir, list);
 }
 
@@ -347,6 +355,23 @@ const heldBackPath = (trialDir, caseId) => path.join(clientJournalFolder(trialDi
 
 // The passages the questions tool holds back for a client, as digests: none when the file isn't there. A file that isn't the tool's
 // stops the tool (what it holds back can't be told), as any private file of the trial folder does.
+export const READING_HELD_BACK_FILE = "reading-held-back.json";
+const READING_REFUSAL_REASONS = new Set(["tool_refused", "reader_output_invalid"]);
+
+export async function readReadingHeldBack(trialDir, caseId) {
+  const text = await readPrivateFile(path.join(clientJournalFolder(trialDir, caseId), READING_HELD_BACK_FILE), READING_HELD_BACK_FILE);
+  if (text === null) return new Map();
+  let value;
+  try { value = JSON.parse(text); } catch { invalid(`${READING_HELD_BACK_FILE} isn't valid JSON.`); }
+  exactKeys(value, ["schema_version", "kind", "digests"], READING_HELD_BACK_FILE);
+  if (value.schema_version !== 1 || value.kind !== "runner_reading_held_back" || !plainObject(value.digests)) invalid("The reading's held-back file is invalid.");
+  const entries = Object.entries(value.digests);
+  if (entries.length > MAX_HELD_BACK || entries.some(([digest, reason]) => !DIGEST.test(digest) || !READING_REFUSAL_REASONS.has(reason))) {
+    invalid("The reading's held-back file is invalid.");
+  }
+  return new Map(entries);
+}
+
 export async function readQuestionsHeldBack(trialDir, caseId) {
   const text = await readPrivateFile(heldBackPath(trialDir, caseId), QUESTIONS_HELD_BACK_FILE);
   if (text === null) return new Set();

@@ -73,6 +73,10 @@ test("Word rejects DTDs, custom entities, encryption, invalid packages, a thousa
   encrypted.writeUInt16LE(1, central + 8);
   const compressed = deflatedDocument(xml);
   assert.equal((await parse(compressed, "docx")).representations[0].text, "Invented words.");
+  const unrelated = wordZip(xml, entry("word/comments.xml", "Discarded"));
+  // The checksum of the second entry is wrong, so extracting that entry would be observable.
+  unrelated[30 + DOC.length + Buffer.byteLength(xml) + 30 + "word/comments.xml".length] ^= 1;
+  assert.equal((await parse(unrelated, "docx")).representations[0].text, "Invented words.");
   const falselySmall = deflatedDocument(xml, 1);
   // The inflation fails at its output cap, before the post-inflation size comparison.
   assert.throws(() => readZipEntries(falselySmall), /cannot inflate/u);
@@ -189,4 +193,38 @@ test("the real parser child is killed on abort and its invocation allows no writ
     childProcess.fork = fork;
     syncBuiltinESMExports();
   }
+});
+
+
+test("file preview inventory works with generation, graph and word-list builders replaced by throwing functions", () => {
+  // A fresh module graph lets the test guard each builder without replacing the segmentation functions.
+  const result = childProcess.spawnSync(process.execPath, ["--input-type=module", "--eval", `
+    import { registerHooks } from "node:module";
+    const guarded = new Map([
+      [new URL("./src/journal-import/quote-index.mjs", import.meta.url).href, ["buildQuoteGeneration"]],
+      [new URL("./src/journal-import/graph.mjs", import.meta.url).href, ["adaptExtractionToGraph", "buildGraphIndexes", "persistGraphGeneration"]],
+      [new URL("./src/journal-import/word-forms.mjs", import.meta.url).href, ["formsReadingTokens"]]
+    ]);
+    const prefix = "guarded-builder:";
+    registerHooks({
+      resolve(specifier, context, nextResolve) {
+        const result = nextResolve(specifier, context);
+        const url = prefix + result.url;
+        return guarded.has(result.url) && context.parentURL !== url ? { url, shortCircuit: true } : result;
+      },
+      load(url, context, nextLoad) {
+        if (!url.startsWith(prefix)) return nextLoad(url, context);
+        const original = url.slice(prefix.length);
+        const denied = guarded.get(original).map((name) => "export function " + name + "() { throw Error('Preview tried to build an index'); }");
+        return { format: "module", source: ["export * from " + JSON.stringify(original) + ";", ...denied].join(" "), shortCircuit: true };
+      }
+    });
+    const { inventoryJournalUpload } = await import("./src/journal-import/journal-upload.mjs");
+    const text = "Date: 17 May 2020\\n\\nAn invented passage in a local preview.";
+    const parsed = { source: { format: "text", byte_length: Buffer.byteLength(text) },
+      representations: [{ representation_id: "invented:preview", text }], pages: [] };
+    const inventory = inventoryJournalUpload(parsed);
+    if (inventory.summary.dateOrders.month_first.entries !== 1) throw Error("Preview didn't run");
+  `], { cwd: new URL("..", import.meta.url), encoding: "utf8", timeout: 5000 });
+  assert.equal(result.status, 0, result.stderr);
 });

@@ -325,6 +325,8 @@ send here without a preflight the server never answers; no label, theme or file 
 As built (pull request 3, stage 1): the People tab reads `GET /v1/runner/people` (each person, label and consent, and the words), a route
 the table didn't name.
 
+As built (pull request 3, stage 2): the preview reads `X-Runner-Case` and `X-Runner-Journal-Kind`, preview Cancel takes `{caseId, previewId}`, and `POST /v1/runner/journal/copy-key` shows or creates only the recipient key's public half on the person's row.
+
 **4.2 Add a client.** A text field and "Add", with `validateClientLabel`'s rule (one line of 1 to 80 characters; no two labels alike
 but for capitals). The server does what `addClientLocked` does (the keys first, then the list), and the command and the page share
 that one function. The label goes into `clients.json` alone (no log, URL or report), and the page shows it as text, as it shows
@@ -387,6 +389,8 @@ export ("Key for a copy from the server"). So neither `--copy-key` nor `--import
 again: 1b is about an uploaded file, and a server copy is the server's published generation as it was built there, which the order
 leaves as it is; so it needs no reading, and a consent in version 1's words is enough for it, as today.
 
+As built (pull request 3, stage 2): a sealed server copy goes straight through the checked import on the upload route and returns counts; the file preview stays separate. Restart and Stop wait during the sealed import.
+
 **4.5 What is shown before anything is kept.** The file is parsed in the child process (no network, no file read beyond its code, and
 no write at all). In the server's memory its text is then cut by the quote index's own segmentation (`splitQuoteUnits`), its date
 lines are read by the index's date reader (`entryDateLine`, `dateLineValue`, `timeOrderRun`), once each way for all-numeric dates,
@@ -409,6 +413,8 @@ Its answer holds numbers and dates only:
   calls (one a page, and about one more for every twelve pages to sum them up) and roughly how long, at half a minute to a minute and
   a half a page (a guess, not a measure; the reading's progress shows its own pace);
 - "Nothing is kept until you press Read it and copy it in. This step sends nothing anywhere."
+
+As built (pull request 3, stage 2): a ready preview is held for 15 minutes from its creation and the three slots include uploads still being processed. A replacement takes the previous ready preview's slot. The page shows the date order and keeps “Read it and copy it in” disabled with “Comes with the next build”.
 
 **4.6 The reading (i81 1b).** "Read it and copy it in" starts it, once the page has said again what goes where, while the preview is
 live and under a journal consent in version 2's words, read again under the trial folder's lock.

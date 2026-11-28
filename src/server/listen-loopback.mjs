@@ -39,6 +39,7 @@ export async function listenInnerSignalLoopback({
   privateAuthContext = null,
   // The runner trial's clients: each client case's own token, for that case alone (src/storage/private-runtime-environment.mjs).
   privateCaseAuthContexts = new Map(),
+  createJournalStepAccess = null,
   privateTherapyController = null,
   privateSupervisorService = null,
   runnerTrialEvents = null,
@@ -52,7 +53,7 @@ export async function listenInnerSignalLoopback({
   // still taken one at a time and each page's stream hears its own turn whichever address it used. It stops startup when the
   // trial can't be built (no vault, or settings that don't pass their checks), before anything listens.
   const runnerTrial = config.runnerTrialEnabled === true && !privateTherapyController
-    ? createRunnerTrialController({ privateCaseSource, config, clientCaseIds: [...privateCaseAuthContexts.keys()] })
+    ? createRunnerTrialController({ privateCaseSource, config, clientCaseIds: [...privateCaseAuthContexts.keys()], createJournalStepAccess })
     : null;
   const sharedPrivateTherapyController = privateTherapyController ?? runnerTrial?.controller ?? (privateCaseSource
     ? createPrivateTherapyTurnController({

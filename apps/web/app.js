@@ -774,6 +774,154 @@ function closeRunnerConsentForm() {
   $("#runner-consent-form").hidden = true;
 }
 
+const RUNNER_JOURNAL_FORMATS = Object.freeze({ pdf: "PDF", text: "Text or Markdown", docx: "Word document" });
+const runnerJournal = { person: null, preview: null, request: 0 };
+const runnerJournalFormats = (person) => person.words === 2 ? ".pdf,.txt,.md,.markdown,.docx,.sealed.json" : ".sealed.json";
+const canAddRunnerJournal = (person) => person.ready && person.consent === "confirmed";
+
+function runnerJournalFileKind(name) {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".sealed.json")) return "sealed";
+  if (lower.endsWith(".pdf")) return "pdf";
+  if (lower.endsWith(".docx")) return "docx";
+  if (/\.(?:txt|md|markdown)$/u.test(lower)) return "text";
+  return null;
+}
+
+function showRunnerJournalStatus(words) {
+  $("#runner-journal-status").textContent = words;
+}
+
+function renderRunnerJournalPreview() {
+  const preview = runnerJournal.preview;
+  const dateOrder = $("#runner-journal-date-order");
+  const counts = $("#runner-journal-counts");
+  counts.replaceChildren();
+  $("#runner-journal-date-choice").hidden = !preview || !Object.values(preview.dateOrders).some((order) => order.ambiguousDates);
+  for (const id of ["runner-journal-note", "runner-journal-read", "runner-journal-next-build"]) $(`#${id}`).hidden = !preview;
+  if (!preview) return;
+  const { kind, bytes, pdf, dateOrders } = preview;
+  const { entries, passages, undatedEntries, firstDate, lastDate, writingDays, ambiguousDates, outOfOrder,
+    addMore, questionFloorMet, reading } = dateOrders[dateOrder.value];
+  const lines = [
+    `${RUNNER_JOURNAL_FORMATS[kind]}, ${bytes.toLocaleString()} bytes`,
+    ...(pdf ? [`PDF pages: ${pdf.pages}. No text: ${pdf.pagesWithoutText}. With pictures: ${pdf.pagesWithPictures}. Reading order uncertain: ${pdf.uncertainOrderPages}.`] : []),
+    `Entries: ${entries}. Passages: ${passages}. Entries without a date of their own: ${undatedEntries}.`,
+    `First date: ${firstDate ?? "None"}. Last date: ${lastDate ?? "None"}. Days with writing: ${writingDays}.`,
+    `Dates that read two ways: ${ambiguousDates}. Dates left out of order: ${outOfOrder}.`,
+    ...(addMore ? [`Entries already in the copy: ${addMore.existingEntries}. New entries: ${addMore.newEntries}. New entries before the copy's last date: ${addMore.earlyEntries}.`] : []),
+    questionFloorMet ? "Enough passages for the cold test's questions tool." : "Too few passages for the cold test's questions tool.",
+    `Reading pages: ${reading.pages}. Can't be read: ${reading.unreadablePages}. Held back: ${reading.heldBackPages}.`,
+    `Estimated reading: ${reading.calls} calls, ${reading.minimumSeconds / 60}–${reading.maximumSeconds / 60} minutes.`,
+    ...(kind === "docx" ? ["Word headers, footers, footnotes, comments, pictures, text boxes and their fallback copies are skipped."] : [])
+  ];
+  for (const words of lines) {
+    const line = document.createElement("li");
+    line.textContent = words;
+    counts.append(line);
+  }
+}
+
+function cancelRunnerJournalPreview(person, preview) {
+  return sendRunnerPeopleChange("/v1/runner/journal/cancel", { caseId: person.caseId, previewId: preview.previewId });
+}
+
+function clearRunnerJournal() {
+  const { person, preview } = runnerJournal;
+  runnerJournal.request += 1;
+  runnerJournal.person = null;
+  runnerJournal.preview = null;
+  $("#runner-journal-preview").hidden = true;
+  $("#runner-journal-file").value = "";
+  renderRunnerJournalPreview();
+  return preview && cancelRunnerJournalPreview(person, preview);
+}
+
+function openRunnerJournal(person) {
+  void clearRunnerJournal();
+  runnerJournal.person = person;
+  $("#runner-journal-heading").textContent = `Add journal · ${runnerPersonName(person)}`;
+  const file = $("#runner-journal-file");
+  file.accept = runnerJournalFormats(person);
+  $("#runner-journal-preview").hidden = false;
+  showRunnerJournalStatus(person.words === 2 ? "Choose one file up to 64 MB." : "Choose a .sealed.json server copy. Ask again in the new words to add a journal file.");
+  file.focus();
+  file.click();
+}
+
+async function uploadRunnerJournal(file) {
+  const person = runnerJournal.person;
+  if (!person || !file) return;
+  const kind = runnerJournalFileKind(file.name);
+  if (!kind || (person.words !== 2 && kind !== "sealed")) {
+    showRunnerJournalStatus(person.words === 2 ? "Choose a PDF, UTF-8 text or Markdown, a Word .docx, or a .sealed.json server copy." : "Choose a .sealed.json server copy, or ask again in the new words to add a journal file.");
+    return;
+  }
+  if (file.size > 64 * 1024 * 1024) { showRunnerJournalStatus("Choose one file no larger than 64 MB."); return; }
+  const request = ++runnerJournal.request;
+  const previous = runnerJournal.preview;
+  runnerJournal.preview = null;
+  renderRunnerJournalPreview();
+  showRunnerJournalStatus(kind === "sealed" ? "Importing the server copy…" : "Preparing the preview…");
+  if (previous) await cancelRunnerJournalPreview(person, previous);
+  if (request !== runnerJournal.request) return;
+  let result;
+  let response;
+  try {
+    response = await fetch("/v1/runner/journal/preview", {
+      method: "POST", cache: "no-store", headers: { "content-type": "application/octet-stream",
+        "x-runner-case": person.caseId, "x-runner-journal-kind": kind }, body: file
+    });
+    result = await response.json();
+  } catch { /* reported below */ }
+  if (request !== runnerJournal.request) {
+    if (response?.ok && result?.previewId) void cancelRunnerJournalPreview(person, result);
+    return;
+  }
+  if (!response?.ok || !result) { showRunnerJournalStatus(result?.error ?? "The runner couldn't preview the journal."); return; }
+  if (result.kind === "sealed") {
+    showRunnerJournalStatus("Server copy imported. It needs to pass its cold test before replies can use it.");
+    await runnerPeople.afterChange();
+    return;
+  }
+  if (!Object.hasOwn(RUNNER_JOURNAL_FORMATS, result.kind) || !result.dateOrders?.[result.preferred]) {
+    showRunnerJournalStatus("The runner couldn't show the preview.");
+    return;
+  }
+  runnerJournal.preview = result;
+  $("#runner-journal-date-order").value = result.preferred;
+  showRunnerJournalStatus("");
+  renderRunnerJournalPreview();
+}
+
+function appendRunnerJournalActions(actions, person) {
+  if (!canAddRunnerJournal(person)) return;
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "secondary";
+  add.textContent = "Add journal";
+  add.addEventListener("click", () => openRunnerJournal(person));
+  const key = document.createElement("button");
+  key.type = "button";
+  key.className = "secondary";
+  key.textContent = "Key for a copy from the server";
+  const value = document.createElement("output");
+  value.className = "runner-copy-key";
+  value.hidden = true;
+  key.addEventListener("click", async () => {
+    key.disabled = true;
+    const sent = await sendRunnerPeopleChange("/v1/runner/journal/copy-key", { caseId: person.caseId });
+    key.disabled = false;
+    if (sent.ok && typeof sent.payload?.publicKey === "string") {
+      value.textContent = sent.payload.publicKey;
+      value.hidden = false;
+    } else {
+      setRunnerPeopleStatus(sent.words ?? "The key for a copy from the server couldn't be read.");
+    }
+  });
+  actions.append(add, key, value);
+}
+
 function renderRunnerPeople() {
   const list = $("#runner-people");
   const view = runnerPeople.view;
@@ -802,6 +950,7 @@ function renderRunnerPeople() {
       });
       actions.append(button);
     }
+    appendRunnerJournalActions(actions, person);
     if (actions.childElementCount) item.append(actions);
     return item;
   }));
@@ -819,6 +968,9 @@ async function loadRunnerPeople() {
   if (!view) setRunnerPeopleStatus(RUNNER_PEOPLE_WORDS.unreadable);
   else if ($("#runner-people-status").textContent === RUNNER_PEOPLE_WORDS.unreadable) setRunnerPeopleStatus("");
   if (runnerPeople.form && !view?.people.some((person) => person.caseId === runnerPeople.form.person.caseId)) closeRunnerConsentForm();
+  if (runnerJournal.person && !view?.people.some((person) => person.caseId === runnerJournal.person.caseId && canAddRunnerJournal(person))) {
+    void clearRunnerJournal();
+  }
   renderRunnerPeople();
 }
 
@@ -921,6 +1073,13 @@ async function addRunnerClient() {
 // `afterChange`: what else the page reads again after a change (the conversation's list of cases).
 function initRunnerPeople({ afterChange = () => {} } = {}) {
   runnerPeople.afterChange = afterChange;
+  $("#runner-journal-file").addEventListener("change", (event) => {
+    const [file] = event.target.files;
+    event.target.value = "";
+    void uploadRunnerJournal(file);
+  });
+  $("#runner-journal-date-order").addEventListener("change", renderRunnerJournalPreview);
+  $("#runner-journal-cancel").addEventListener("click", () => { void clearRunnerJournal(); });
   $("#runner-add-client").addEventListener("submit", (event) => {
     event.preventDefault();
     void addRunnerClient();
@@ -1765,6 +1924,7 @@ function activateTab(id) {
     panel.classList.toggle("active", active);
   }
   if (id === "people") void loadRunnerPeople();
+  else if (runnerJournal.person) void clearRunnerJournal();
 }
 
 // The menu of cases (design, point 3), the line at the top of the conversation saying whose case it is, and whether Send works:
@@ -2161,6 +2321,7 @@ $("#runner-delete-case").addEventListener("click", async () => {
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.error || `Request failed with status ${response.status}.`);
     runnerCases.epochs.set(deleting, runnerEpoch(deleting) + 1);
+    if (runnerJournal.person?.caseId === deleting) void clearRunnerJournal();
     if (deleting === state.caseId) clearDeletedCase();
     else runnerCases.buckets.delete(deleting);
     if (payload.handoffsKept) alert(`${payload.handoffsKept} handoff file(s) couldn't be confirmed as this case's and were kept.`);

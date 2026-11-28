@@ -158,16 +158,21 @@ export async function writeSealedJournalCopy(file, sealed, { fileSystem = fs } =
 
 // `file`: a path, or a handle the caller opened and checked.
 export async function readSealedJournalCopy(file) {
+  return parseSealedJournalCopy(await fs.readFile(file, "utf8").catch(() => invalid("JOURNAL_COPY_UNREADABLE", "The sealed journal copy can't be read.")));
+}
+
+export function parseSealedJournalCopy(text) {
   let value;
-  try { value = JSON.parse(await fs.readFile(file, "utf8")); } catch { return invalid("JOURNAL_COPY_UNREADABLE", "The sealed journal copy can't be read."); }
+  try { value = JSON.parse(text); } catch { return invalid("JOURNAL_COPY_UNREADABLE", "The sealed journal copy can't be read."); }
   if (value?.schema_version !== 1 || value.kind !== "runner_journal_copy_sealed") invalid("JOURNAL_COPY_INVALID");
   return value;
 }
 
 // A whole index, its pieces joined in stored order (graph.mjs, postingPieces and packIndex).
-async function readWholeIndex(corpusStore, descriptors) {
+async function readWholeIndex(corpusStore, descriptors, check = () => {}) {
   const index = new Map();
   for (const descriptor of descriptors ?? []) {
+    check();
     const shard = await corpusStore.readJsonObject({ objectId: descriptor.object_id });
     for (const [key, values] of shard.entries) index.set(key, [...(index.get(key) ?? []), ...values]);
   }
@@ -175,10 +180,12 @@ async function readWholeIndex(corpusStore, descriptors) {
 }
 
 // The generation's source texts, by representation id.
-async function readRepresentations(corpusStore, manifest) {
+async function readRepresentations(corpusStore, manifest, check = () => {}) {
+  check();
   const directory = await readGenerationDirectory(manifest, corpusStore);
   const texts = new Map();
   for (const [id, descriptor] of Object.entries(directory.objects)) {
+    check();
     if (Array.isArray(descriptor.chunks)) {
       const bytes = await corpusStore.reassembleOriginal(descriptor);
       try {
@@ -195,10 +202,40 @@ async function readRepresentations(corpusStore, manifest) {
   return texts;
 }
 
-async function readRecords(corpusStore, manifest) {
+async function readRecords(corpusStore, manifest, check = () => {}) {
   const records = [];
-  for (const shard of manifest.record_shards) records.push(...(await corpusStore.readJsonObject({ objectId: shard.object_id })).records);
+  for (const shard of manifest.record_shards) {
+    check();
+    for (const record of (await corpusStore.readJsonObject({ objectId: shard.object_id })).records) records.push(record);
+  }
   return records;
+}
+
+export async function readJournalUploadBase({ caseAccessService, caseId, corpusId, authContext, check }) {
+  check();
+  return caseAccessService.withJournalCorpus(caseId, corpusId, { requiredScope: "case:read", requiredPurpose: "session_use" },
+    async ({ corpusStore, reference }) => {
+      check();
+      if (!reference.active_generation) invalid("RUNNER_JOURNAL_BASE_CHANGED", "This person's journal changed meanwhile. Add the journal again.");
+      const manifest = await corpusStore.readJsonObject({ objectId: reference.manifest_object_id });
+      if (manifest.generation !== reference.active_generation || manifest.visibility_epoch !== reference.visibility_epoch
+        || !manifest.permitted_uses?.includes("session_use")) invalid("RUNNER_JOURNAL_BASE_CHANGED", "This person's journal changed meanwhile. Add the journal again.");
+      const records = await readRecords(corpusStore, manifest, check);
+      if (records.some((record) => record.kind === "passage" && (record.lifecycle !== "active" || record.data.disclosure === "restricted"))) {
+        invalid("RUNNER_JOURNAL_BASE_RESTRICTED", "This copy has passages that can't be carried into Add more.");
+      }
+      const lookup = await readWholeIndex(corpusStore, manifest.indexes?.record_lookup, check);
+      const order = new Map();
+      for (const record of records) {
+        if (record.kind === "passage") order.set(record.data.representation_id, lookup.get(record.id)?.[0]?.order?.[0]);
+      }
+      const texts = await readRepresentations(corpusStore, manifest, check);
+      const sourceOrder = records.filter((record) => record.kind === "source")
+        .sort((a, b) => (order.get(a.data.representation_id) ?? Infinity) - (order.get(b.data.representation_id) ?? Infinity));
+      const numericOrder = reference.active_generation.endsWith("-day-first") ? "day_first" : "month_first";
+      return { reference, numericOrder, sources: sourceOrder.map(({ data }) => ({ representation_id: data.representation_id,
+        text: texts.get(data.representation_id), uncertain: data.parse_status !== "readable" })) };
+    }, authContext);
 }
 
 const isEdge = (record) => typeof record.relation === "string" && "from" in record && "to" in record;
@@ -280,7 +317,8 @@ const keepsNothing = Object.freeze({
 // builder compared with the export's. The caller holds the vault (the runner stopped) and a one-time grant with write and the archive,
 // organize_search and session_use purposes the store asks, for that case alone. A copy already imported (the same corpus, published with
 // the same generation) is checked again rather than written twice; one an earlier import left unpublished is refused.
-export async function importJournalCopy({ caseAccessService, caseId, corpusId, authContext, bundle }) {
+export async function importJournalCopy({ caseAccessService, caseId, corpusId, authContext, bundle, check = () => {} }) {
+  check();
   validateJournalCopyBundle(bundle);
   if (!ID.test(corpusId)) invalid("JOURNAL_COPY_INVALID");
   const rebind = (record) => ({ ...record, case_id: caseId, corpus_id: corpusId });
@@ -315,17 +353,20 @@ export async function importJournalCopy({ caseAccessService, caseId, corpusId, a
     const reader = await openPrivateJournalGraph({ corpusStore, cursorSecret, caseId, corpusId, generation: reference.active_generation,
       manifestObjectId: reference.manifest_object_id, visibilityEpoch: reference.visibility_epoch, purpose: "session_use" });
     try {
-      for (let start = 0; start < passageIds.length; start += EVIDENCE_BATCH) await reader.resolveEvidence(passageIds.slice(start, start + EVIDENCE_BATCH));
+      for (let start = 0; start < passageIds.length; start += EVIDENCE_BATCH) {
+        check();
+        await reader.resolveEvidence(passageIds.slice(start, start + EVIDENCE_BATCH));
+      }
     } finally { reader.close(); }
     const manifest = await corpusStore.readJsonObject({ objectId: reference.manifest_object_id });
-    const stored = await readRecords(corpusStore, manifest);
+    const stored = await readRecords(corpusStore, manifest, check);
     if (stored.length !== expected.size || stored.some((record) => expected.get(record.id) !== JSON.stringify(record))) invalid("JOURNAL_COPY_RECORDS_MISMATCH", "The stored copy differs from the export.");
-    const texts = await readRepresentations(corpusStore, manifest);
+    const texts = await readRepresentations(corpusStore, manifest, check);
     const exported = new Map(Object.entries(bundle.source_representations));
     if (texts.size !== exported.size || [...texts].some(([id, text]) => exported.get(id) !== text)) invalid("JOURNAL_COPY_SOURCE_MISMATCH", "The stored copy differs from the export.");
     const byKey = (left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0);
     for (const [name, entries] of Object.entries(bundle.extra_indexes)) {
-      const kept = [...(await readWholeIndex(corpusStore, manifest.indexes?.[name]))];
+      const kept = [...(await readWholeIndex(corpusStore, manifest.indexes?.[name], check))];
       if (JSON.stringify(kept.sort(byKey)) !== JSON.stringify([...entries].sort(byKey))) invalid("JOURNAL_COPY_INDEX_MISMATCH", "The stored copy differs from the export.");
     }
     return { generation: reference.active_generation, manifest_object_id: reference.manifest_object_id, visibility_epoch: reference.visibility_epoch,

@@ -145,11 +145,12 @@ does without a terminal what `--add-client` and `--journal-consent` do, through 
 - **Delete this case** first stops the case's journal work and admits none until it is over (`createRunnerJournalSteps`,
   `stopForDeletion`); both consents stay as recorded.
 
+**Add journal** previews one PDF, UTF-8 text or Markdown, or Word file of up to 64 MB under version 2 consent. The filename stays in the browser. The preview shows counts and dates, expires after 15 minutes, and leaves nothing on disk. The preview sends nothing to a model. A `.sealed.json` server copy uses the same button under either standing consent version and goes straight into the encrypted vault after the import checks. **Key for a copy from the server** shows the public key for the export. The file reading and copy come in the next build. See `journal-previews.mjs` and `tests/runner-journal-upload.test.mjs`.
+
 A change of the list waits up to ten seconds for the trial folder's lock, then the page says the runner is busy. A confirmation names the
 consent it was asked on, and one asked on a view that changed since (a withdrawal from the command, say) is refused; a withdrawal always
 holds. The routes are the owner page's only, with the Run log's checks (`GET /v1/runner/people`; `POST /v1/runner/people/add` and
-`/v1/runner/consent`, each a JSON object of at most 1 KiB); with the trial off they don't exist. Tests: `tests/runner-journal-steps.test.mjs`. Limit: the Journal-tab consent's words are new with this
-build and are the owner's to approve; nothing here uses the journal yet beyond what the consent already allowed.
+`/v1/runner/consent`, each a JSON object of at most 1 KiB); with the trial off they don't exist. Tests: `tests/runner-journal-steps.test.mjs`. Limit: the Journal-tab consent's words are the owner's to approve. The preview and sealed import use the existing consent boundaries.
 
 ## A client's journal
 

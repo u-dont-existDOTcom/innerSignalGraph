@@ -6,7 +6,7 @@ const DOCUMENT = "word/document.xml";
 const MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const WORD = new Set(["http://schemas.openxmlformats.org/wordprocessingml/2006/main", "http://purl.oclc.org/ooxml/wordprocessingml/main"]);
 const COMPATIBILITY = "http://schemas.openxmlformats.org/markup-compatibility/2006";
-const OMITTED = new Set(["del", "delText", "moveFrom", "instrText", "delInstrText", "txbxContent", "drawing", "pict", "object"]);
+const OMITTED = new Set(["del", "delText", "moveFrom", "instrText", "delInstrText", "txbxContent", "drawing", "pict", "object", "hdr", "ftr", "comment", "footnote", "endnote"]);
 const ENTITIES = Object.freeze({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" });
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const invalid = (code = "DOCX_INVALID") => { throw Object.assign(new Error(code), { code }); };

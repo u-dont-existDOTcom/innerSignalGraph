@@ -23,6 +23,7 @@ import { COLD_TEST_RULE } from "../src/runner-trial/cold-test-rule.mjs";
 import { COLD_QUESTIONS_TOOL } from "../src/runner-trial/cold-questions.mjs";
 import { COLD_TEST_JOB_WORDS, ColdTestJobError, createGptQuestionsWriter, runColdTestJob } from "../src/runner-trial/cold-test-job.mjs";
 import { validateColdQuestionsFile } from "../src/runner-trial/journal-cold-test.mjs";
+import { CLIENT_COPY_KEY_FILE } from "../src/runner-trial/journal-server-copy.mjs";
 import { JOURNAL_STEP_GRANTS, oneTimeGrant } from "../src/runner-trial/journal-steps.mjs";
 import { SealedCodexWorker } from "../src/runner-trial/sealed-codex.mjs";
 import { createRunnerWorkerFactory } from "../src/runner-trial/settings.mjs";
@@ -35,7 +36,7 @@ import { LAUNCHER_SETTINGS_FILE } from "./runner-launcher.mjs";
 
 // Each client's key for journal copies, in their journal folder: their Delete removes it, and with it the means to open any copy
 // sealed for them.
-export const CLIENT_COPY_KEY_FILE = "copy-key.json";
+export { CLIENT_COPY_KEY_FILE };
 const MAX_SEALED_BYTES = 1024 * 1024 * 1024;
 // The file that sets a trial folder apart for invented journals, the only place GPT's questions run until a consent in its new words
 // names them (--cold-test --gpt-questions; design, section 3). No command writes it.
@@ -261,6 +262,7 @@ export async function importClientJournal({ home, number, sealedPath, lockWaitMs
       throw new StartError(`That file isn't a sealed journal copy that client ${number}'s key opens (${codeOf(error) ?? "unreadable"}); nothing was changed.`);
     }
     const sourceDigest = journalCopySourceDigest(bundle);
+    if (list.own_journal?.source_sha256 === sourceDigest) throw new StartError("That journal was already copied for you (or a copy of it begun); nothing was imported.");
     const other = list.clients.findIndex((entry) => entry !== client && entry.journal?.source_sha256 === sourceDigest);
     if (other >= 0) throw new StartError(`That journal was already copied for client ${other + 1} (or a copy of it begun); nothing was imported.`);
     const reserved = client.journal.source_sha256 ?? null;

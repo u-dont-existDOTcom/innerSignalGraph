@@ -38,6 +38,7 @@ import { summarizeTrackerWindow } from "../case-state/tracker.mjs";
 import { createPrivateTherapyModelRuntime } from "../supervisor/private-therapy-model-runtime.mjs";
 import { createPrivateTherapyTurnController } from "../supervisor/private-therapy-turn-controller.mjs";
 import { createPrivateSupervisorDraftService } from "../supervisor/private-supervisor-draft.mjs";
+import { JOURNAL_UPLOAD_LIMIT, JOURNAL_UPLOAD_STATUS } from "../runner-trial/journal-previews.mjs";
 import { createRunnerTrialController, isRunnerEventHub, runnerEventLine } from "../runner-trial/trial-controller.mjs";
 import { loadRunnerRules } from "../runner-trial/released-rules.mjs";
 import { runnerLogFromRecord } from "../runner-trial/run-log.mjs";
@@ -236,13 +237,14 @@ const RUNNER_PAGE_GETS = Object.freeze(["/v1/runner/clients", "/v1/runner/people
 // a JSON object of at most this many bytes that confirms it.
 const RUNNER_CONTROL_ROUTES = Object.freeze({ "/v1/runner/restart": "restart", "/v1/runner/stop": "stop" });
 const RUNNER_CONTROL_BODY_LIMIT = 1024;
-// The journal steps' routes (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, 4.1; stage 1 of the build: people
-// and consent), each a JSON object of at most RUNNER_CONTROL_BODY_LIMIT bytes from the owner's page. No label goes in a URL.
-const RUNNER_JOURNAL_STEP_ROUTES = Object.freeze(["/v1/runner/people/add", "/v1/runner/consent"]);
+const JOURNAL_PREVIEW_ROUTE = "/v1/runner/journal/preview";
+const RUNNER_JOURNAL_STEP_ROUTES = Object.freeze(["/v1/runner/people/add", "/v1/runner/consent", JOURNAL_PREVIEW_ROUTE,
+  "/v1/runner/journal/cancel", "/v1/runner/journal/copy-key"]);
 // What the page is told while it can't restart or stop, in fixed words.
 const RUNNER_BUSY_WORDS = "Restart and Stop wait while a reply is being written or a case is being deleted: try again when it has finished.";
 const RUNNER_STARTED_FROM_TERMINAL_WORDS = "This runner was started from a terminal: restart or stop it there.";
 const RUNNER_STATUS = Object.freeze({
+  ...JOURNAL_UPLOAD_STATUS,
   RUNNER_BODY_TOO_LARGE: 413,
   RUNNER_CLOSING: 503,
   RUNNER_CASE_UNKNOWN: 404,
@@ -410,33 +412,7 @@ async function readRunnerControlBody(req, res) {
   if (!/^application\/json(?:\s*;|$)/iu.test(String(req.headers["content-type"] ?? ""))) {
     throw supervisorError("SUPERVISOR_UNSUPPORTED_MEDIA_TYPE", "Runner requests must be sent as application/json.");
   }
-  const tooLarge = () => {
-    res.setHeader("connection", "close");
-    return Object.assign(new Error(`The request body must be at most ${RUNNER_CONTROL_BODY_LIMIT} bytes.`), { code: "RUNNER_BODY_TOO_LARGE" });
-  };
-  if (Number(req.headers["content-length"]) > RUNNER_CONTROL_BODY_LIMIT) throw tooLarge();
-  const body = await new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    let settled = false;
-    const settle = (finish, value) => {
-      if (settled) return;
-      settled = true;
-      req.off("data", onData);
-      finish(value);
-    };
-    const onData = (chunk) => {
-      size += chunk.length;
-      if (size <= RUNNER_CONTROL_BODY_LIMIT) { chunks.push(chunk); return; }
-      req.pause();
-      settle(resolve, null);
-    };
-    req.on("data", onData);
-    req.once("end", () => settle(resolve, Buffer.concat(chunks)));
-    req.once("error", (error) => settle(reject, error));
-    req.once("close", () => settle(reject, Object.assign(new Error("The request ended before its body did."), { code: "VALIDATION_ERROR" })));
-  });
-  if (body === null) throw tooLarge();
+  const body = await readRunnerBytes(req, res, RUNNER_CONTROL_BODY_LIMIT);
   let input;
   try { input = JSON.parse(body.toString("utf8")); }
   catch { throw Object.assign(new Error("The request body must be valid JSON."), { code: "VALIDATION_ERROR" }); }
@@ -444,7 +420,48 @@ async function readRunnerControlBody(req, res) {
   return input;
 }
 
-export function createInnerSignalServer({ config, providers, privateCaseStore = null, privateCaseAccessService = null, privateAuthContext = null, privateCaseAuthContexts = new Map(), privateTherapyController = null, privateSupervisorService = null, runnerTrialEvents = null, runnerTrialSettings = null, runnerLauncher = null }) {
+async function readRunnerBytes(req, res, limit, signal) {
+  const tooLarge = () => {
+    res.setHeader("connection", "close");
+    return supervisorError("RUNNER_BODY_TOO_LARGE", `The request body must be at most ${limit} bytes.`);
+  };
+  signal?.throwIfAborted();
+  const declared = Number(req.headers["content-length"]);
+  if (declared > limit) throw tooLarge();
+  const body = await new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    const settle = (finish, value) => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("close", onClose);
+      signal?.removeEventListener("abort", onAbort);
+      finish(value);
+    };
+    const onData = (chunk) => {
+      size += chunk.length;
+      if (size <= limit) { chunks.push(chunk); return; }
+      req.pause();
+      settle(resolve, null);
+    };
+    const onEnd = () => settle(resolve, Buffer.concat(chunks, size));
+    const onClose = () => settle(reject, supervisorError("VALIDATION_ERROR", "The request ended before its body did."));
+    const onAbort = () => {
+      req.pause();
+      res.setHeader("connection", "close");
+      settle(reject, signal.reason);
+    };
+    req.once("error", () => onClose());
+    req.once("close", onClose);
+    req.once("end", onEnd);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    req.on("data", onData);
+  });
+  if (body === null) throw tooLarge();
+  return body;
+}
+
+export function createInnerSignalServer({ config, providers, privateCaseStore = null, privateCaseAccessService = null, privateAuthContext = null, privateCaseAuthContexts = new Map(), privateTherapyController = null, privateSupervisorService = null, runnerTrialEvents = null, runnerTrialSettings = null, runnerLauncher = null, createJournalStepAccess = null }) {
   const privateCaseSource = privateCaseAccessService ?? privateCaseStore;
   // The runner trial (INNER_SIGNAL_RUNNER_TRIAL): its controller and the hub that carries its events to the page. A caller that
   // brings its own controller (the loopback launcher, which shares one between its listeners, or a test) brings the hub too.
@@ -457,7 +474,7 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
       if (typeof privateTherapyController.authorizeTurn !== "function") throw new RuntimeError("A runner trial controller needs its turn authorization.", { code: "BAD_CONFIG" });
       runnerTrial = { controller: privateTherapyController, events: runnerTrialEvents };
     } else {
-      runnerTrial = createRunnerTrialController({ privateCaseSource, config, clientCaseIds: [...privateCaseAuthContexts.keys()] });
+      runnerTrial = createRunnerTrialController({ privateCaseSource, config, clientCaseIds: [...privateCaseAuthContexts.keys()], createJournalStepAccess });
     }
   }
   const automaticPrivateTherapy = runnerTrial?.controller ?? privateTherapyController ?? (privateCaseSource
@@ -716,7 +733,10 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
         if (input.confirmed !== true) return send(res, 400, { error: action === "stop" ? "Confirm to stop the runner." : "Confirm to restart the runner.", code: "VALIDATION_ERROR" });
         if (!launcherLink) return send(res, 409, { error: RUNNER_STARTED_FROM_TERMINAL_WORDS, code: "RUNNER_STARTED_FROM_TERMINAL" });
         const closed = workGate.close(action);
-        if (!closed.closed && closed.reason === "busy") return send(res, 409, { error: RUNNER_BUSY_WORDS, code: "RUNNER_BUSY", running: [...closed.running] });
+        if (!closed.closed && closed.reason === "busy") {
+          const error = closed.running.includes("copy") ? "Restart and Stop wait while a journal copy is being imported." : RUNNER_BUSY_WORDS;
+          return send(res, 409, { error, code: "RUNNER_BUSY", running: [...closed.running] });
+        }
         if (!closed.closed) return send(res, 409, { error: "The runner is already restarting or stopping.", code: "RUNNER_CLOSING" });
         try { await launcherLink.ask(action); } catch {
           // Nothing was asked of the launcher, so the runner goes on taking work.
@@ -725,20 +745,31 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
         }
         return send(res, 202, { action, accepted: true });
       }
-      // The journal steps (design of 26 Nov 2026, 4.1 to 4.3): "Add a client" and a consent's record or withdrawal, only with the trial on
-      // and its journal steps built, only from the owner's page on this machine, as the Run log's routes are, and only as a small JSON
-      // object. A consent's case must be the owner's own or a client's on the trial's list, read under the folder's lock.
       if (req.method === "POST" && RUNNER_JOURNAL_STEP_ROUTES.includes(url.pathname)) {
         const steps = runnerEvents ? automaticPrivateTherapy?.journalSteps ?? null : null;
         if (!steps) return send(res, 404, { error: "Not found" });
-        if (supervisorChannelFor(req) !== "owner_ui") throw supervisorError("SUPERVISOR_ORIGIN_REFUSED", "This action is only available from the application on this machine.");
+        res.setHeader("Cache-Control", "no-store");
+        if (supervisorChannelFor(req) !== "owner_ui" || Object.hasOwn(req.headers, "authorization")) {
+          throw supervisorError("SUPERVISOR_ORIGIN_REFUSED", "This action is only available from the application on this machine.");
+        }
         assertOwnerChannelRequest(req);
+        if (url.pathname === JOURNAL_PREVIEW_ROUTE) {
+          if (!/^application\/octet-stream$/iu.test(req.headers["content-type"] ?? "") || Object.hasOwn(req.headers, "content-encoding")) {
+            throw supervisorError("SUPERVISOR_UNSUPPORTED_MEDIA_TYPE", "Send the file's bytes as application/octet-stream.");
+          }
+          const caseId = readCaseId(req.headers["x-runner-case"]);
+          const kind = req.headers["x-runner-journal-kind"];
+          const result = await steps.preview({ caseId, kind, readBytes: (signal) => readRunnerBytes(req, res, JOURNAL_UPLOAD_LIMIT, signal) });
+          return send(res, 200, result);
+        }
         const input = await readRunnerControlBody(req, res);
         if (url.pathname === "/v1/runner/people/add") {
           const added = await steps.addClient({ label: input.label });
           return send(res, 200, { added: true, number: added.number, ready: false });
         }
         const caseId = readCaseId(input.caseId);
+        if (url.pathname === "/v1/runner/journal/cancel") return send(res, 200, await steps.cancel({ caseId, previewId: input.previewId }));
+        if (url.pathname === "/v1/runner/journal/copy-key") return send(res, 200, await steps.copyKey({ caseId }));
         const recorded = await steps.recordConsent({ caseId, action: input.action, parts: input.parts, words: input.words ?? null, revision: input.revision ?? null });
         return send(res, 200, { caseId, changed: recorded.changed });
       }

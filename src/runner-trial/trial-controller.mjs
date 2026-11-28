@@ -89,7 +89,7 @@ export function isRunnerEventHub(value) {
 // failure as well only when INNER_SIGNAL_RUNNER_FIXED_MESSAGE_ON_ANY_FAILURE is too (config.runnerFixedMessageOnAnyFailureEnabled).
 // `clientCaseIds`: the clients' cases the start script gave a grant (the design for clients, point 2); each has its own run log file
 // and journal folder, which "Delete this case" removes with the case.
-export function createRunnerTrialController({ privateCaseSource, config = {}, clientCaseIds = [], settings = null, parts = null, workerFor = null, events = null, now = undefined } = {}) {
+export function createRunnerTrialController({ privateCaseSource, config = {}, clientCaseIds = [], settings = null, parts = null, workerFor = null, events = null, now = undefined, createJournalStepAccess = null } = {}) {
   if (!privateCaseSource) {
     throw new RuntimeError(`${RUNNER_TRIAL_SETTING} is on, but encrypted private case storage isn't configured: the runner trial needs a vault of its own.`, { code: "BAD_CONFIG" });
   }
@@ -157,7 +157,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   // deletion that fails is told by the vault's own error, which also names the lock when that can't be let go either. The owner's own case
   // has the vault's part alone.
   const deletingSource = Object.create(privateCaseSource, { deletePrivateCase: { value: async (caseId, ...rest) => {
-    if (!clientCases.has(caseId) || !trialDirectory) return deleteFromVault(caseId, ...rest);
+    if ((!clientCases.has(caseId) && caseId !== config.runnerTrialCaseId) || !trialDirectory) return deleteFromVault(caseId, ...rest);
     const lock = await acquireTrialFolderLock(trialDirectory, { waitMs: DELETE_LOCK_WAIT_MS });
     let deleted;
     try { deleted = await deleteFromVault(caseId, ...rest); } catch (error) {
@@ -174,10 +174,14 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   // The runtime retries each worker itself (never after a plan limit, a lapsed sign-in or a refusal), so the controller tries once.
   const controller = createPrivateTherapyTurnController({ privateCaseSource: deletingSource, modelRuntime: runtime, runnerConfig, maximumInvocationAttempts: 1,
     ...(evidenceOn ? { responseEvidence: { enforced: true, journalTimeoutMs: JOURNAL_SEARCH_TIMEOUT_MS } } : {}), ...(evidenceOn && journalGate ? { journalEvidenceProvider: journalGate } : {}) });
+  // What the page's Restart and Stop wait for (src/runner-trial/work-gate.mjs): every turn, reconcile and deletion is counted from the
+  // moment it is admitted, its wait in the case's queue included, until it ends; once the gate closes for one of them, no new one starts.
+  // One gate for the controller, so both of the server's listeners (src/server/listen-loopback.mjs) count into it.
+  const workGate = createRunnerWorkGate();
   // The journal steps' service (src/runner-trial/journal-steps.mjs; design of 26 Nov 2026, 4.1): only with the trial's folder, over the
   // case's queue of this controller.
   const journalSteps = trialDirectory ? createRunnerJournalSteps({ trialDir: trialDirectory, ownCaseId: config.runnerTrialCaseId ?? null, grantedCaseIds: [...clientCases],
-    inCaseQueue: controller.inCaseQueue }) : null;
+    inCaseQueue: controller.inCaseQueue, createStepAccess: createJournalStepAccess, runCopy: (operation) => workGate.run("copy", operation) }) : null;
   const logWriters = new Map();
   const logWriterFor = (caseId) => {
     const fileName = clientCases.has(caseId) ? runnerClientLogFile(caseId) : RUNNER_LOG_FILE;
@@ -185,10 +189,6 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     return logWriters.get(fileName);
   };
   const logWriter = logWriterFor(config.runnerTrialCaseId ?? null);
-  // What the page's Restart and Stop wait for (src/runner-trial/work-gate.mjs): every turn, reconcile and deletion is counted from the
-  // moment it is admitted, its wait in the case's queue included, until it ends; once the gate closes for one of them, no new one starts.
-  // One gate for the controller, so both of the server's listeners (src/server/listen-loopback.mjs) count into it.
-  const workGate = createRunnerWorkGate();
   const loggedController = Object.freeze({
     ...controller,
     workGate,

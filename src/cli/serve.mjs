@@ -32,6 +32,7 @@ listener = await listenInnerSignalLoopback({
   privateCaseAccessService: privateRuntime?.privateCaseAccessService ?? null,
   privateAuthContext: privateRuntime?.privateAuthContext ?? null,
   privateCaseAuthContexts: privateRuntime?.privateCaseAuthContexts ?? new Map(),
+  createJournalStepAccess: privateRuntime?.createJournalStepAccess ?? null,
   runnerLauncher
 });
 

@@ -3,6 +3,7 @@ import { RuntimeError, ValidationError } from "../core/errors.mjs";
 import { PRIVATE_CASE_SCOPES, PRIVATE_JOURNAL_PURPOSES } from "../storage/private-case-access.mjs";
 import { readRunnerClients, runnerPeopleView } from "./clients.mjs";
 import { withTrialFolderLock } from "./folder-lock.mjs";
+import { createJournalPreviews } from "./journal-previews.mjs";
 import { addRunnerClientLocked, recordRunnerConsentLocked } from "./people.mjs";
 
 // The journal steps' service in the trial's server (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, 4.1),
@@ -15,8 +16,7 @@ import { addRunnerClientLocked, recordRunnerConsentLocked } from "./people.mjs";
 //   before each batch of object writes and each call); the work it tracks (`track`) is stopped and waited for before Delete takes the
 //   case's queue, since a copy's own last step needs that queue.
 // - A step writes to the vault under a grant made in the process for that step and that case alone (`journalStepGrant`).
-// Stage 1 of the build (docs/superpowers/plans/2026-11-28-runner-journal-steps.md) brings people and consent; previews, the reading, the
-// copy and the test come with later stages and use the same machinery. Tests: tests/runner-journal-steps.test.mjs.
+// Tests: tests/runner-journal-steps.test.mjs.
 
 export const JOURNAL_STEP_LOCK_WAIT_MS = 10_000;
 
@@ -36,6 +36,7 @@ export function oneTimeGrant(caseId, { scopes, purposes }) {
 // What the store asks of each step's grant: a copy and its checks read and write with the import's purposes; a tombstone writes with
 // `delete`.
 export const JOURNAL_STEP_GRANTS = Object.freeze({
+  preview: Object.freeze({ scopes: Object.freeze([PRIVATE_CASE_SCOPES.READ]), purposes: Object.freeze([PRIVATE_JOURNAL_PURPOSES.SESSION_USE]) }),
   copy: Object.freeze({ scopes: Object.freeze([PRIVATE_CASE_SCOPES.READ, PRIVATE_CASE_SCOPES.WRITE]),
     purposes: Object.freeze([PRIVATE_JOURNAL_PURPOSES.ARCHIVE, PRIVATE_JOURNAL_PURPOSES.ORGANIZE_SEARCH, PRIVATE_JOURNAL_PURPOSES.SESSION_USE]) }),
   tombstone: Object.freeze({ scopes: Object.freeze([PRIVATE_CASE_SCOPES.WRITE]), purposes: Object.freeze([PRIVATE_JOURNAL_PURPOSES.DELETE]) })
@@ -55,7 +56,7 @@ export const JOURNAL_STEP_WORDS = Object.freeze({
 
 const stepError = (code) => new RuntimeError(JOURNAL_STEP_WORDS[code], { code });
 
-export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCaseIds = [], inCaseQueue, lockWaitMs = JOURNAL_STEP_LOCK_WAIT_MS, now = () => new Date() } = {}) {
+export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCaseIds = [], inCaseQueue, lockWaitMs = JOURNAL_STEP_LOCK_WAIT_MS, now = () => new Date(), parseFile, createStepAccess, runCopy } = {}) {
   if (typeof trialDir !== "string" || !trialDir) throw new ValidationError("The journal steps need the trial folder.");
   if (typeof inCaseQueue !== "function") throw new ValidationError("The journal steps need the case's queue.");
   const granted = Object.freeze([...grantedCaseIds]);
@@ -115,6 +116,7 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     const entry = of(caseId);
     entry.deleting += 1;
     entry.count += 1;
+    previews.dropPreview(caseId);
     const running = [...entry.work];
     for (const work of running) {
       try { work.stop(); } catch { /* a stop that fails leaves the work to its next check */ }
@@ -128,7 +130,11 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     };
   }
 
+  const previews = createJournalPreviews({ trialDir, ownCaseId, granted, admit, track, inQueue, check, grantFor: journalStepGrant,
+    createStepAccess, parseFile, runCopy, now: () => now().getTime() });
+
   return Object.freeze({
+    ...previews,
     admit,
     check,
     current,
@@ -149,7 +155,11 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     // page's confirmation names the consent revision it showed.
     recordConsent({ caseId, action, parts, words = null, revision = null } = {}) {
       if (action === "confirm" && (typeof revision !== "string" || !/^[0-9a-f]{16}$/u.test(revision))) throw new ValidationError("A confirmation names the consent it was asked on.");
-      return underLock(() => recordRunnerConsentLocked({ trialDir, ownCaseId, caseId, action, parts, words, revision: action === "confirm" ? revision : null, now }));
+      return underLock(async () => {
+        const result = await recordRunnerConsentLocked({ trialDir, ownCaseId, caseId, action, parts, words, revision: action === "confirm" ? revision : null, now });
+        if (action === "withdraw" && parts.includes("journal")) previews.dropPreview(caseId);
+        return result;
+      });
     }
   });
 }

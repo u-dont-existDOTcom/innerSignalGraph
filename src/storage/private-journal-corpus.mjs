@@ -138,7 +138,7 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     return decryptJournalObject({ envelope: await readRegularJson(objectFile(identity)), corpusKey: key, expected: identity });
   };
 
-  const writeChunkedOriginalStream = async ({ objectId, objectVersion = 1, chunks }) => {
+  const writeChunkedOriginalStream = async ({ objectId, objectVersion = 1, chunks, check = () => {} }) => {
     ensureOpen();
     if (!chunks || (typeof chunks[Symbol.asyncIterator] !== "function" && typeof chunks[Symbol.iterator] !== "function")) {
       throw new ValidationError("chunks must be an iterable of bytes.");
@@ -154,6 +154,7 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
       pending.fill(0);
       pending = remainder;
       try {
+        check();
         refs.push(await writeObject({ objectId, objectVersion, chunkIndex, plaintextBytes: plaintext }));
         chunkIndex += 1;
       } finally { plaintext.fill(0); }
@@ -219,11 +220,11 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
       catch { throw new ValidationError("Journal JSON object is unreadable.", { code: "JOURNAL_JSON_INVALID" }); }
       finally { plaintext.fill(0); }
     },
-    async writeChunkedOriginal({ objectId, objectVersion = 1, bytes: originalBytes }) {
+    async writeChunkedOriginal({ objectId, objectVersion = 1, bytes: originalBytes, check }) {
       ensureOpen();
       const original = bytes(originalBytes, "bytes");
       try {
-        return await writeChunkedOriginalStream({ objectId, objectVersion, chunks: [original] });
+        return await writeChunkedOriginalStream({ objectId, objectVersion, chunks: [original], check });
       } finally { original.fill(0); }
     },
     writeChunkedOriginalStream,

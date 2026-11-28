@@ -128,6 +128,24 @@
         </div>
       </div>
       <ul id="runner-people" class="runner-people"></ul>
+      <section id="runner-journal-preview" class="runner-consent-form" aria-labelledby="runner-journal-heading" hidden>
+        <h3 id="runner-journal-heading">Journal preview</h3>
+        <label>Choose a journal <input id="runner-journal-file" type="file"></label>
+        <p id="runner-journal-status" class="small" role="status"></p>
+        <label id="runner-journal-date-choice" hidden>Numeric dates
+          <select id="runner-journal-date-order">
+            <option value="day_first">Day first</option>
+            <option value="month_first">Month first</option>
+          </select>
+        </label>
+        <ul id="runner-journal-counts"></ul>
+        <p id="runner-journal-note" class="small" hidden>Nothing is kept until you press Read it and copy it in. This step sends nothing anywhere.</p>
+        <div class="actions">
+          <button id="runner-journal-read" type="button" disabled hidden>Read it and copy it in</button>
+          <span id="runner-journal-next-build" class="small" hidden>Comes with the next build</span>
+          <button id="runner-journal-cancel" class="secondary" type="button">Cancel</button>
+        </div>
+      </section>
       <section id="runner-consent-form" class="runner-consent-form" aria-labelledby="runner-consent-heading" hidden>
         <h3 id="runner-consent-heading"></h3>
         <div id="runner-consent-questions"></div>
