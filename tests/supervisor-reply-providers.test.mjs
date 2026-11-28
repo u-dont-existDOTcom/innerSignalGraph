@@ -306,7 +306,7 @@ test("with both keys everything works as it did: Anthropic reviews, and InnerSig
   assert.deepEqual(await rig.env.reload(), before, "a drafting step that failed stored nothing in the case");
   assert.ok(rig.services.requests.filter((request) => request.stage === "other").every((request) => request.cachedSystem));
   const spend = JSON.parse(await fs.readFile(path.join(rig.env.rootDir, "supervisor-spend.json"), "utf8"));
-  assert.equal(spend.spendUnits, 10_000_360, "the unreported drafting call adds $1 to the audit and repair charges");
+  assert.equal(spend.spendUnits, 360, "the HTTP 500 drafting response adds nothing to the audit and repair charges");
 });
 
 test("a key that is blank counts as no key: no OpenAI provider is built from it", async (t) => {

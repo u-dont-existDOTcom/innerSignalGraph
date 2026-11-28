@@ -49,10 +49,11 @@ export class AnthropicProvider {
 
     const requestId = response.headers.get("request-id") ?? undefined;
     const payload = await response.json().catch(() => ({}));
-    recordUsage?.(payload?.usage);
+    // An HTTP error without a usage receipt settles at zero tokens.
+    recordUsage?.(payload?.usage ?? (response.status >= 400 ? { output_tokens: 0 } : undefined));
     if (!response.ok) {
       throw new ProviderError(`Anthropic returned HTTP ${response.status}.`, {
-        details: { requestId, status: response.status, error: payload.error ?? payload }
+        details: { requestId, status: response.status, error: payload?.error ?? payload }
       });
     }
     if (payload.stop_reason === "refusal") {

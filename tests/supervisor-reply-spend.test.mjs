@@ -118,17 +118,61 @@ test("a request cannot send without a writable ledger and an unsettled request s
   assert.deepEqual(await read(file), { day: "2026-11-28", spendUnits: 1_000_000 });
 });
 
-test("after dispatch an API timeout or interrupted body costs $1 and a refusal with usage is priced", async (t) => {
+for (const [status, body] of [[400, "null"], [429, '{"error":{"message":"Synthetic rate limit"}}'], [529, "Synthetic overload"]]) {
+  test(`an HTTP ${status} without usage costs $0 and the next call can run`, async (t) => {
+    const file = await spendFile(t);
+    const ledger = createSupervisorSpendLedger({ file, capUsd: 1, now: () => LATE });
+    const provider = new AnthropicProvider({ model: MODEL, apiKey: "synthetic", requestBudget: ledger });
+    const responses = [
+      new Response(body, { status }),
+      Response.json({ content: [{ type: "text", text: "Synthetic reply." }], usage: { output_tokens: 25_000 } })
+    ];
+    const fetch = t.mock.method(globalThis, "fetch", async () => responses.shift());
+    const request = { system: "Synthetic rules.", user: "Synthetic question?" };
+
+    await assert.rejects(provider.generate(request), { message: `Anthropic returned HTTP ${status}.` });
+    assert.deepEqual(await read(file), { day: "2026-11-28", spendUnits: 0 });
+    assert.equal((await provider.generate(request)).text, "Synthetic reply.");
+    assert.equal(fetch.mock.callCount(), 2);
+    assert.deepEqual(await read(file), { day: "2026-11-28", spendUnits: 2_500_000 });
+  });
+}
+
+test("a network error before any response keeps the $1 reserve", async (t) => {
+  const file = await spendFile(t);
+  const ledger = createSupervisorSpendLedger({ file, capUsd: 1, now: () => LATE });
+  const provider = new AnthropicProvider({ model: MODEL, apiKey: "synthetic", requestBudget: ledger });
+  const cause = new TypeError("Synthetic network failure");
+  t.mock.method(globalThis, "fetch", async () => { throw cause; });
+
+  await assert.rejects(provider.generate({ system: "Synthetic rules.", user: "Synthetic question?" }), {
+    message: "Anthropic request failed during generation.", cause
+  });
+  assert.deepEqual(await read(file), { day: "2026-11-28", spendUnits: 10_000_000 });
+});
+
+test("an HTTP 200 without usage keeps the $1 reserve", async (t) => {
+  const file = await spendFile(t);
+  const ledger = createSupervisorSpendLedger({ file, capUsd: 1, now: () => LATE });
+  const provider = new AnthropicProvider({ model: MODEL, apiKey: "synthetic", requestBudget: ledger });
+  t.mock.method(globalThis, "fetch", async () => Response.json({ content: [{ type: "text", text: "Synthetic reply." }] }));
+
+  assert.equal((await provider.generate({ system: "Synthetic rules.", user: "Synthetic question?" })).text, "Synthetic reply.");
+  assert.deepEqual(await read(file), { day: "2026-11-28", spendUnits: 10_000_000 });
+});
+
+test("an API timeout or interrupted success costs $1 and a response with usage is priced", async (t) => {
   const file = await spendFile(t);
   const ledger = createSupervisorSpendLedger({ file, capUsd: 5, now: () => LATE });
   const provider = new AnthropicProvider({ model: MODEL, apiKey: "synthetic", requestBudget: ledger });
   const responses = [
     () => Promise.reject(new DOMException("Synthetic timeout", "TimeoutError")),
     () => ({ ok: true, headers: new Headers(), json: async () => { throw new Error("Synthetic response disconnect"); } }),
-    () => Response.json({ stop_reason: "refusal", usage: { output_tokens: 25_000 } })
+    () => Response.json({ stop_reason: "refusal", usage: { output_tokens: 25_000 } }),
+    () => Response.json({ usage: { output_tokens: 25_000 } }, { status: 400 })
   ];
   t.mock.method(globalThis, "fetch", async () => responses.shift()());
-  for (const [message, spendUnits] of [[/request failed/u, 10_000_000], [/returned no text/u, 20_000_000], [/refused the request/u, 22_500_000]]) {
+  for (const [message, spendUnits] of [[/request failed/u, 10_000_000], [/returned no text/u, 20_000_000], [/refused the request/u, 22_500_000], [/returned HTTP 400/u, 25_000_000]]) {
     await assert.rejects(provider.generate({ system: "Synthetic rules.", user: "Synthetic question?" }), message);
     assert.deepEqual(await read(file), { day: "2026-11-28", spendUnits });
   }
