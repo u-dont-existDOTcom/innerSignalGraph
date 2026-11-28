@@ -39,11 +39,11 @@ function documentText(xml) {
   };
   const close = () => {
     const frame = stack.pop();
-    if (frame.removedRow) {
-      parts.length = frame.rowStart;
-      paragraph = frame.rowParagraph;
+    if (frame.removed) {
+      parts.length = frame.partStart;
+      paragraph = frame.priorBreak;
     }
-    if (!frame.skip && frame.word && (frame.local === "p" || frame.local === "tc")) paragraph = true;
+    if (!frame.skip && frame.word && ((frame.local === "p" && !frame.joinNext) || frame.local === "tc")) paragraph = true;
   };
   while (cursor < xml.length) {
     token.lastIndex = cursor;
@@ -95,17 +95,25 @@ function documentText(xml) {
     if (isBody && body) return invalid();
     body ||= isBody;
     const inBody = isBody || parent?.inBody;
-    const row = stack.at(-2);
-    if (word && (local === "del" || local === "moveFrom") && parent?.word && parent.local === "trPr" && row?.word && row.local === "tr") {
-      row.removedRow = true;
-      row.skip = true;
+    const owner = stack.at(-2);
+    if (word && parent?.word && !parent.skip && owner?.word) {
+      const deletedRow = owner.local === "tr" && parent.local === "trPr" && (local === "del" || local === "moveFrom");
+      const deletedCell = owner.local === "tc" && parent.local === "tcPr" && local === "cellDel";
+      if (deletedRow || deletedCell) {
+        owner.removed = true;
+        owner.skip = true;
+      }
+      if ((local === "del" || local === "moveFrom") && parent.local === "rPr" && owner.local === "pPr") {
+        const para = stack.at(-3);
+        if (para?.word && para.local === "p") para.joinNext = true;
+      }
     }
     const skip = parent?.skip || (word && OMITTED.has(local)) || (uri === COMPATIBILITY && local === "Fallback");
     const frame = { name, local, word, inBody, inText: inBody && word && local === "t", skip: !inBody && stack.length > 0 || skip,
       namespace: (key) => namespaces.get(key) ?? parent?.namespace(key) };
-    if (word && local === "tr") {
-      frame.rowStart = parts.length;
-      frame.rowParagraph = paragraph;
+    if (word && (local === "tr" || local === "tc")) {
+      frame.partStart = parts.length;
+      frame.priorBreak = paragraph;
     }
     if (!frame.skip && inBody && word) {
       if (local === "tab") write("\t");

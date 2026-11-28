@@ -58,6 +58,12 @@ for (const [name, rows, visible] of [
   ["a deleted row", `<w:tr><w:trPr><w:del/></w:trPr>${wordCell(wordRun("hidden"))}</w:tr>`, ""],
   ["a moved-from row", `<w:tr>${wordCell(wordRun("hidden"))}<w:trPr><w:moveFrom/></w:trPr></w:tr>`, ""],
   ["a wrapped moved-from row", `<w:moveFrom><w:tr>${wordCell(wordRun("hidden"))}</w:tr></w:moveFrom>`, ""],
+  ["a deleted cell property", `<w:tr>${wordCell(wordRun("left"))}<w:tc><w:tcPr><w:cellDel/></w:tcPr>
+    <w:p>${wordRun("hidden")}</w:p></w:tc>${wordCell(wordRun("right"))}</w:tr>`, "\n\nleft\n\nright"],
+  ["a deleted cell property after its text", `<w:tr><w:tc><w:p>${wordRun("hidden")}</w:p>
+    <w:tcPr><w:cellDel/></w:tcPr></w:tc>${wordCell(wordRun("right"))}</w:tr>`, "\n\nright"],
+  ["an inserted cell property", `<w:tr><w:tc><w:tcPr><w:cellIns/></w:tcPr>
+    <w:p>${wordRun("inserted cell")}</w:p></w:tc></w:tr>`, "\n\ninserted cell"],
   ["deleted cell content", `<w:tr>${wordCell(`<w:del>${wordRun("hidden")}</w:del>${wordRun("visible")}`)}</w:tr>`, "\n\nvisible"],
   ["moved-from cell content", `<w:tr>${wordCell(`<w:moveFrom>${wordRun("hidden")}</w:moveFrom>${wordRun("visible")}`)}</w:tr>`, "\n\nvisible"],
   ["inserted and moved-in rows", `<w:tr><w:trPr><w:ins/></w:trPr>${wordCell(wordRun("inserted"))}</w:tr>
@@ -66,6 +72,15 @@ for (const [name, rows, visible] of [
   test(`Word's table shows the correct text for ${name}`, async () => {
     const parsed = await parse(wordZip(wordXml(`<w:p>${wordRun("Before")}</w:p><w:tbl>${rows}</w:tbl><w:p>${wordRun("After")}</w:p>`)), "docx");
     assert.equal(parsed.representations[0].text, `Before${visible}\n\nAfter`);
+  });
+}
+
+for (const [mark, separator] of [["del", ""], ["moveFrom", ""], ["ins", "\n\n"], ["moveTo", "\n\n"]]) {
+  test(`Word keeps paragraph text and applies its ${mark} paragraph mark`, async () => {
+    const parsed = await parse(wordZip(wordXml(`<w:p>${wordRun("Before")}</w:p>
+      <w:p><w:pPr><w:rPr><w:${mark}/></w:rPr></w:pPr>${wordRun("First")}</w:p>
+      <w:p>${wordRun("Second")}</w:p><w:p>${wordRun("After")}</w:p>`)), "docx");
+    assert.equal(parsed.representations[0].text, `Before\n\nFirst${separator}Second\n\nAfter`);
   });
 }
 
@@ -103,6 +118,7 @@ test("the running Word and text children can read their own modules only, and re
       await fs.writeFile(path.join(directory, `${format}.mjs`), `
         import ${file("parser-child.mjs")};
         import { readFileSync } from "node:fs";
+        import { createRequire } from "node:module";
         import assert from "node:assert/strict";
         try {
           const read = (url) => readFileSync(new URL(url));
@@ -114,7 +130,15 @@ test("the running Word and text children can read their own modules only, and re
           }
           ${format === "docx" ? `assert.ok(read(${file("../../core/zip.mjs")}).length);` : ""}
           await assert.rejects(import("node:https"), /PARSER_NETWORK_MODULE_BLOCKED/);
+          const require = createRequire(import.meta.url);
+          for (const name of ["net", "node:tls", "http", "node:https", "http2", "node:dgram", "dns", "node:dns/promises"]) {
+            assert.throws(() => require(name), /PARSER_NETWORK_MODULE_BLOCKED/);
+            assert.throws(() => process.getBuiltinModule(name), /PARSER_NETWORK_MODULE_BLOCKED/);
+          }
+          assert.equal(process.getBuiltinModule("node:fs").readFileSync, readFileSync);
+          assert.throws(() => process.binding("tcp_wrap"), { code: "ERR_ACCESS_DENIED" });
           assert.throws(() => fetch(), /PARSER_NETWORK_ACCESS_BLOCKED/);
+          assert.throws(() => new WebSocket("ws://127.0.0.1"), /PARSER_NETWORK_ACCESS_BLOCKED/);
         } catch (error) {
           await process.send({ ok: false, error: { code: "SANDBOX_PROBE_FAILED" } });
           process.exit(1);
@@ -262,6 +286,21 @@ test("the second date reading yields to scheduled server work even for a small p
   } finally { await scheduled; }
 });
 
+test("segmentation yields more than once per date order for short undated paragraphs below the limit", async () => {
+  const parsed = await parse(Buffer.from("Invented.\n\n".repeat(10_000)), "text");
+  let turns = 0;
+  let pending;
+  const count = () => { turns += 1; pending = setImmediate(count); };
+  pending = setImmediate(count);
+  try {
+    const inventory = await inventoryJournalUpload(parsed);
+    assert.equal(inventory.summary.dateOrders.month_first.entries, 1);
+    assert.ok(inventory.summary.dateOrders.month_first.passages > 1);
+    assert.ok(turns >= 4, `only ${turns} event loop turns ran during both date orders`);
+  } finally {
+    clearImmediate(pending);
+  }
+});
 test("long spacing in a source line cannot stall the preview's date reader", () => {
   const result = childProcess.spawnSync(process.execPath, ["--input-type=module", "--eval", `
     import assert from "node:assert/strict";

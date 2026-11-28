@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
 import { TextDecoder } from "node:util";
 import { ValidationError } from "../core/errors.mjs";
 import { adaptExtractionToGraph } from "./graph.mjs";
@@ -494,8 +495,7 @@ function sentenceBreaks(text) {
 // Splits one paragraph's byte range into pieces no longer than the maximum, cutting after a sentence
 // where it can and on a character boundary otherwise. Each piece is trimmed, so pieces are exact
 // spans with no whitespace at either end.
-function splitLong(bytes, start, end, maximumBytes, keepFinalWhitespace) {
-  const pieces = [];
+function* splitLong(bytes, start, end, maximumBytes, keepFinalWhitespace, addPiece) {
   let cursor = start;
   while (cursor < end) {
     // Scan leading whitespace in bounded pieces so a long line doesn't decode its entire
@@ -508,11 +508,13 @@ function splitLong(bytes, start, end, maximumBytes, keepFinalWhitespace) {
         cursor += Buffer.byteLength(head.slice(0, spaces), "utf8");
         break;
       }
+      yield limit - cursor;
       cursor = limit;
     }
     if (cursor === end) break;
     if (end - cursor <= maximumBytes) {
-      pieces.push(keepFinalWhitespace ? { start: cursor, end } : trimmed(bytes, cursor, end));
+      const final = keepFinalWhitespace ? { start: cursor, end } : trimmed(bytes, cursor, end);
+      if (final) addPiece(final);
       break;
     }
     const text = utf8.decode(bytes.subarray(cursor, boundaryBefore(bytes, cursor + maximumBytes, cursor)));
@@ -524,10 +526,10 @@ function splitLong(bytes, start, end, maximumBytes, keepFinalWhitespace) {
       cut = cursor + Buffer.byteLength(space > text.length / 3 ? text.slice(0, space) : text, "utf8");
     }
     const piece = trimmed(bytes, cursor, cut);
-    if (piece) pieces.push(piece);
+    if (piece) addPiece(piece);
+    yield cut - cursor;
     cursor = cut;
   }
-  return pieces.filter(Boolean);
 }
 
 function boundaryBefore(bytes, offset, lowerBound) {
@@ -544,7 +546,7 @@ function boundaryBefore(bytes, offset, lowerBound) {
  * sentence; a short paragraph joins the next one when both fit. Whitespace between units is not in any
  * unit; every other byte is in exactly one.
  */
-export function splitQuoteUnits({ representationId, text, maximumBytes = QUOTE_UNIT_DEFAULTS.maximumBytes, minimumBytes = QUOTE_UNIT_DEFAULTS.minimumBytes,
+function* quoteUnitWork({ representationId, text, maximumBytes = QUOTE_UNIT_DEFAULTS.maximumBytes, minimumBytes = QUOTE_UNIT_DEFAULTS.minimumBytes,
   headingMaximumBytes = QUOTE_UNIT_DEFAULTS.headingMaximumBytes, numericOrder = QUOTE_DATE_DEFAULTS.numericOrder,
   keepFinalWhitespace = false, readEntryLine = entryDateLine }) {
   invariant(typeof representationId === "string" && representationId.length > 0, "REPRESENTATION_ID_INVALID");
@@ -553,56 +555,85 @@ export function splitQuoteUnits({ representationId, text, maximumBytes = QUOTE_U
     && minimumBytes < maximumBytes && Number.isSafeInteger(headingMaximumBytes) && headingMaximumBytes > 0, "QUOTE_UNIT_BOUNDS_INVALID");
   const order = checkedOrder(numericOrder);
   const bytes = Buffer.from(text, "utf8");
-  // Paragraphs: runs of non-blank lines. A short entry line stands alone.
-  const paragraphs = [];
-  let open = null;
-  const close = () => { if (open) { paragraphs.push(open); open = null; } };
-  for (const line of lines(bytes)) {
-    if (line.blank) { close(); continue; }
-    // A line that opens an entry starts a new one, so it never continues the paragraph above.
-    const entry = readEntryLine(line.text, { numericOrder: order });
-    if (entry) close();
-    const range = trimmed(bytes, line.start, line.end);
-    if (entry && range.end - range.start <= headingMaximumBytes) {
-      paragraphs.push({ start: range.start, end: range.end, entry, heading: true });
-      continue;
-    }
-    if (!open) open = { start: line.start, end: line.end, entry, heading: false };
-    else open.end = line.end;
-  }
-  close();
-  // Exact pieces, long paragraphs cut, short ones joined to the next when both fit.
-  const pieces = [];
-  for (const paragraph of paragraphs) {
-    if (paragraph.heading) { pieces.push(paragraph); continue; }
-    const split = splitLong(bytes, paragraph.start, paragraph.end, maximumBytes, keepFinalWhitespace);
-    split.forEach((range, index) => pieces.push({ ...range, entry: index === 0 ? paragraph.entry : null, heading: false }));
-  }
-  const merged = [];
-  for (const piece of pieces) {
-    const previous = merged.at(-1);
-    if (previous && !previous.heading && !piece.heading && !piece.entry && previous.end - previous.start < minimumBytes
-      && piece.end - previous.start <= maximumBytes) {
-      previous.end = piece.end;
-      continue;
-    }
-    merged.push({ ...piece });
-  }
-  return Object.freeze(merged.map((piece) => {
-    const core = bytes.subarray(piece.start, piece.end);
+  const units = [];
+  let previous = null;
+  const finishPiece = () => {
+    if (!previous) return;
+    const { start, end, entry, heading } = previous;
+    const core = bytes.subarray(start, end);
     const digest = sha256(core);
-    return Object.freeze({
-      unit_id: `unit:${sha256(Buffer.from(`${QUOTE_UNIT_NAMESPACE}\0${representationId}\0${piece.start}\0${piece.end}\0${digest}`, "utf8")).slice(0, 32)}`,
+    units.push(Object.freeze({
+      unit_id: `unit:${sha256(Buffer.from(`${QUOTE_UNIT_NAMESPACE}\0${representationId}\0${start}\0${end}\0${digest}`, "utf8")).slice(0, 32)}`,
       representation_id: representationId,
-      start_byte: piece.start,
-      end_byte: piece.end,
+      start_byte: start,
+      end_byte: end,
       utf8_byte_length: core.byteLength,
       sha256: digest,
       text: utf8.decode(core),
-      entry_line: piece.entry ? Object.freeze({ ...piece.entry }) : null,
-      heading: piece.heading
+      entry_line: entry ? Object.freeze({ ...entry }) : null,
+      heading
+    }));
+  };
+  const addPiece = (piece) => {
+    if (previous && !previous.heading && !piece.heading && !piece.entry && previous.end - previous.start < minimumBytes
+      && piece.end - previous.start <= maximumBytes) {
+      previous.end = piece.end;
+    } else {
+      finishPiece();
+      previous = piece;
+    }
+  };
+  // Paragraphs are runs of non-blank lines. A short entry line stands alone.
+  let open = null;
+  function* closeParagraph() {
+    if (!open) return;
+    let entry = open.entry;
+    yield* splitLong(bytes, open.start, open.end, maximumBytes, keepFinalWhitespace, (range) => {
+      addPiece({ ...range, entry, heading: false });
+      entry = null;
     });
-  }));
+    open = null;
+  }
+  for (const line of lines(bytes)) {
+    yield line.end - line.start + 1;
+    if (line.blank) { yield* closeParagraph(); continue; }
+    const entry = readEntryLine(line.text, { numericOrder: order });
+    if (entry) {
+      yield* closeParagraph();
+      const range = trimmed(bytes, line.start, line.end);
+      if (range.end - range.start <= headingMaximumBytes) {
+        addPiece({ ...range, entry, heading: true });
+        continue;
+      }
+    }
+    if (!open) open = { start: line.start, end: line.end, entry };
+    else open.end = line.end;
+  }
+  yield* closeParagraph();
+  finishPiece();
+  return Object.freeze(units);
+}
+
+export function splitQuoteUnits(options) {
+  const work = quoteUnitWork(options);
+  let step = work.next();
+  while (!step.done) step = work.next();
+  return step.value;
+}
+
+const QUOTE_SLICE_BYTES = 256 * 1024;
+
+export async function splitQuoteUnitsInSlices(options, check, budget = QUOTE_SLICE_BYTES) {
+  const work = quoteUnitWork(options);
+  let remaining = budget;
+  for (let step = work.next(); ; step = work.next()) {
+    if (step.done) return { units: step.value, remaining };
+    remaining -= Math.max(128, step.value);
+    if (remaining > 0) continue;
+    await setImmediate();
+    check();
+    remaining = QUOTE_SLICE_BYTES;
+  }
 }
 
 const EMPTY_EXTRACTION = (units) => ({

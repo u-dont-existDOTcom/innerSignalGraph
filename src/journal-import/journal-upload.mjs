@@ -2,21 +2,38 @@ import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { RuntimeError } from "../core/errors.mjs";
 import { JOURNAL_GRAPH_CONTRACT } from "./contracts.mjs";
-import { QUOTE_DATE_DEFAULTS, QUOTE_NUMERIC_DATE_ORDERS, entryDateLine, firstDayOf, resolveEntryDate, splitQuoteUnits, timeOrderRun } from "./quote-index.mjs";
+import { QUOTE_DATE_DEFAULTS, QUOTE_NUMERIC_DATE_ORDERS, QUOTE_UNIT_DEFAULTS, entryDateLine, firstDayOf, resolveEntryDate,
+  splitQuoteUnitsInSlices, timeOrderRun } from "./quote-index.mjs";
 
 const PAGE_BYTES = 4096;
 const PAGE_PASSAGES = 40;
 const READER_CHARACTERS = 60_000;
 const SUMMARY_BUNDLE = 12;
 const digest = (text) => createHash("sha256").update(text).digest("hex");
-// Use the source import's work-unit ceiling (its page limit) for entries and date lines.
+// Use the source import's page ceiling for each kind of work, before making quote units.
 const SOURCE_UNIT_LIMIT = JOURNAL_GRAPH_CONTRACT.source_defaults.file_max_pages;
+// A full split window loses at most three bytes to alignment. It holds at least one UTF-16
+// unit per three bytes, and the splitter advances by at least a third of those units.
+const MIN_QUOTE_ADVANCE = Math.floor((QUOTE_UNIT_DEFAULTS.maximumBytes - 3) / 9) - 1;
 // The date grammar treats horizontal spacing as a separator. Collapse runs before matching so
 // adjacent optional spaces in the date patterns cannot repeatedly backtrack over the same run.
 const uploadEntryLine = (line, options) => entryDateLine(line.replace(/[\s\p{Z}]+/gu, " "), options);
 
 async function checkInventoryBounds(sources, check) {
-  const counts = QUOTE_NUMERIC_DATE_ORDERS.map((numericOrder) => ({ numericOrder, entries: 0, dates: 0, open: false }));
+  const counts = QUOTE_NUMERIC_DATE_ORDERS.map((numericOrder) =>
+    ({ numericOrder, entries: 0, dates: 0, open: false, paragraphs: 0, pieces: 0, paragraphBytes: 0 }));
+  const finishParagraph = (count) => {
+    if (!count.paragraphBytes) return;
+    count.paragraphs += 1;
+    count.pieces += 1 + Math.ceil(Math.max(0, count.paragraphBytes - QUOTE_UNIT_DEFAULTS.maximumBytes) / MIN_QUOTE_ADVANCE);
+    count.paragraphBytes = 0;
+    if (count.paragraphs > SOURCE_UNIT_LIMIT) {
+      throw new RuntimeError("This file has too many paragraphs to preview.", { code: "RUNNER_JOURNAL_FILE_INVALID" });
+    }
+    if (count.pieces > SOURCE_UNIT_LIMIT) {
+      throw new RuntimeError("This file would make too many quote pieces to preview.", { code: "RUNNER_JOURNAL_FILE_INVALID" });
+    }
+  };
   let scanned = 0;
   for (const source of sources) {
     const separate = source.uncertain || source.noText || source.picture;
@@ -33,7 +50,12 @@ async function checkInventoryBounds(sources, check) {
         check();
         scanned = 0;
       }
-      if (!line.trim()) continue;
+      const trimmed = line.trim();
+      if (!trimmed) {
+        for (const count of counts) finishParagraph(count);
+        continue;
+      }
+      const lineBytes = Buffer.byteLength(line);
       for (const count of counts) {
         const heading = uploadEntryLine(line, { numericOrder: count.numericOrder });
         if (heading || !count.open) count.entries += 1;
@@ -42,8 +64,15 @@ async function checkInventoryBounds(sources, check) {
         if (count.entries > SOURCE_UNIT_LIMIT || count.dates > SOURCE_UNIT_LIMIT) {
           throw new RuntimeError("This file has too many entries or date lines to preview.", { code: "RUNNER_JOURNAL_FILE_INVALID" });
         }
+        if (heading) finishParagraph(count);
+        count.paragraphBytes += lineBytes + (count.paragraphBytes ? 1 : 0);
+        if (heading && Buffer.byteLength(trimmed) <= QUOTE_UNIT_DEFAULTS.headingMaximumBytes) {
+          count.paragraphBytes = Buffer.byteLength(trimmed);
+          finishParagraph(count);
+        }
       }
     }
+    for (const count of counts) finishParagraph(count);
     if (separate) for (const count of counts) count.open = false;
   }
 }
@@ -146,18 +175,26 @@ function entriesOf(sources, numericOrder) {
   return { entries, stats, numericOrder };
 }
 
-function segment(sources, numericOrder) {
-  return sources.map((source) => ({ ...source, units: splitQuoteUnits({ representationId: source.representation_id,
-    text: source.text, numericOrder, keepFinalWhitespace: true, readEntryLine: uploadEntryLine }) }));
+async function segment(sources, numericOrder, check) {
+  const segmented = [];
+  let budget;
+  for (const source of sources) {
+    const { units, remaining } = await splitQuoteUnitsInSlices({ representationId: source.representation_id,
+      text: source.text, numericOrder, keepFinalWhitespace: true, readEntryLine: uploadEntryLine }, check, budget);
+    budget = remaining;
+    segmented.push({ ...source, units });
+  }
+  return segmented;
 }
 
 function exactEntry(entry) {
   return entry.parts.map(({ source, start, end }) => source.bytes.subarray(start, end).toString("utf8")).join("\n\n");
 }
 
-function addMore(base, current) {
+async function addMore(base, current, check) {
   const order = base.numericOrder ?? current.numericOrder;
-  const earlier = entriesOf(segment(base.sources.map((source) => ({ ...source, bytes: Buffer.from(source.text, "utf8") })), order), order);
+  const sources = base.sources.map((source) => ({ ...source, bytes: Buffer.from(source.text, "utf8") }));
+  const earlier = entriesOf(await segment(sources, order, check), order);
   const entryDigest = (item) => digest(exactEntry(item).normalize("NFC").replace(/\s+/gu, " ").trim());
   const known = new Set(earlier.entries.map(entryDigest));
   const added = current.entries.filter((item) => !known.has(entryDigest(item)));
@@ -188,16 +225,15 @@ export async function inventoryJournalUpload(parsed, { base = null, heldBack = n
       await setImmediate();
       check();
     }
-    const segmented = segment(sources, numericOrder);
+    const segmented = await segment(sources, numericOrder, check);
     const current = entriesOf(segmented, numericOrder);
-    const comparison = base ? addMore(base, current) : null;
+    const comparison = base ? await addMore(base, current, check) : null;
     const passageCount = comparison ? comparison.added.reduce((sum, item) => sum + item.passages.length, comparison.previousPassages) : current.stats.passages;
-    const toRead = comparison
-      ? (() => {
-        const text = comparison.added.map(exactEntry).join("\n\n");
-        return segment([{ representation_id: "representation:upload:add-more", text, bytes: Buffer.from(text, "utf8") }], numericOrder);
-      })()
-      : segmented;
+    let toRead = segmented;
+    if (comparison) {
+      const text = comparison.added.map(exactEntry).join("\n\n");
+      toRead = await segment([{ representation_id: "representation:upload:add-more", text, bytes: Buffer.from(text, "utf8") }], numericOrder, check);
+    }
     const pieces = pdf && !comparison ? toRead : toRead.flatMap((source) => passageGroups(source.units, source.bytes));
     const pages = pieces.map((piece, index) => {
       const unavailable = piece.picture ? "visual_pending" : piece.noText ? "source_unavailable"
