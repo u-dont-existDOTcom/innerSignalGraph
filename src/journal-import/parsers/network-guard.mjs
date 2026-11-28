@@ -1,7 +1,8 @@
 import { registerHooks } from "node:module";
 
 const BLOCKED_NETWORK_MODULES = new Set([
-  "net", "tls", "http", "https", "http2", "dgram", "dns", "dns/promises"
+  "net", "tls", "http", "https", "http2", "dgram", "dns", "dns/promises",
+  "_http_client", "_http_agent", "_http_common", "_http_incoming", "_http_outgoing", "_http_server"
 ]);
 
 function checkModule(specifier) {

@@ -101,7 +101,7 @@ test("ZIP checks local names and methods even for entries skipped during selecti
   }
 });
 
-test("the running Word and text children can read their own modules only, and reject network modules and fetch", async (t) => {
+test("the running Word and text children restrict reads, reject writes, and block network loaders and globals", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "journal-parser-probe-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const fork = childProcess.fork;
@@ -117,7 +117,7 @@ test("the running Word and text children can read their own modules only, and re
       const file = (name) => JSON.stringify(new URL(name, parsers).href);
       await fs.writeFile(path.join(directory, `${format}.mjs`), `
         import ${file("parser-child.mjs")};
-        import { readFileSync } from "node:fs";
+        import { readFileSync, writeFileSync } from "node:fs";
         import { createRequire } from "node:module";
         import assert from "node:assert/strict";
         try {
@@ -129,11 +129,15 @@ test("the running Word and text children can read their own modules only, and re
             assert.throws(() => read(denied), { code: "ERR_ACCESS_DENIED" });
           }
           ${format === "docx" ? `assert.ok(read(${file("../../core/zip.mjs")}).length);` : ""}
-          await assert.rejects(import("node:https"), /PARSER_NETWORK_MODULE_BLOCKED/);
+          assert.throws(() => writeFileSync(${JSON.stringify(path.join(directory, "denied-write"))}, "Invented"), { code: "ERR_ACCESS_DENIED" });
           const require = createRequire(import.meta.url);
-          for (const name of ["net", "node:tls", "http", "node:https", "http2", "node:dgram", "dns", "node:dns/promises"]) {
-            assert.throws(() => require(name), /PARSER_NETWORK_MODULE_BLOCKED/);
-            assert.throws(() => process.getBuiltinModule(name), /PARSER_NETWORK_MODULE_BLOCKED/);
+          for (const name of ["net", "tls", "http", "https", "http2", "dgram", "dns", "dns/promises",
+              "_http_client", "_http_agent", "_http_common", "_http_incoming", "_http_outgoing", "_http_server"]) {
+            for (const specifier of [name, "node:" + name]) {
+              await assert.rejects(import(specifier), /PARSER_NETWORK_MODULE_BLOCKED/, specifier);
+              assert.throws(() => require(specifier), /PARSER_NETWORK_MODULE_BLOCKED/, specifier);
+              assert.throws(() => process.getBuiltinModule(specifier), /PARSER_NETWORK_MODULE_BLOCKED/, specifier);
+            }
           }
           assert.equal(process.getBuiltinModule("node:fs").readFileSync, readFileSync);
           assert.throws(() => process.binding("tcp_wrap"), { code: "ERR_ACCESS_DENIED" });
@@ -147,6 +151,7 @@ test("the running Word and text children can read their own modules only, and re
       const input = format === "docx" ? wordZip(wordXml(`<w:p>${wordRun("Invented")}</w:p>`)) : Buffer.from("Invented");
       assert.equal((await parse(input, format)).representations[0].text, "Invented");
     }
+    await assert.rejects(fs.stat(path.join(directory, "denied-write")), { code: "ENOENT" });
   } finally {
     childProcess.fork = fork;
     syncBuiltinESMExports();

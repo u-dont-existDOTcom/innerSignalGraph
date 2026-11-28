@@ -934,9 +934,14 @@ async function uploadRunnerJournal(file) {
     return;
   }
   if (result.kind === "sealed") {
-    showRunnerJournalStatus(upload.cancelling
+    const kept = upload.cancelling || result.warning;
+    const status = kept
       ? "The server copy was already kept. It needs to pass its cold test before replies can use it."
-      : "Server copy imported. It needs to pass its cold test before replies can use it.");
+      : "Server copy imported. It needs to pass its cold test before replies can use it.";
+    const warning = result.warning === "list_not_synced"
+      ? " The runner couldn't confirm the disk saved its list. Restart the runner before relying on this copy."
+      : result.warning === "lock_left" ? " The runner couldn't clear its folder lock. Stop the runner and follow the lock instructions when starting it again." : "";
+    showRunnerJournalStatus(status + warning);
     await runnerPeople.afterChange();
     return;
   }

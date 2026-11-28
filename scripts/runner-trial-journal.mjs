@@ -17,6 +17,7 @@ import { pathToFileURL } from "node:url";
 import { withOpenedRegularFile } from "../src/core/opened-regular-file.mjs";
 import { isOutside } from "../src/core/private-path.mjs";
 import { createJournalCopyKeyPair, importJournalCopy, journalCopyCorpusId, journalCopyRecipientDigest, journalCopySourceDigest, openJournalCopy, readSealedJournalCopy } from "../src/journal-import/journal-copy.mjs";
+import { MAX_SEALED_BYTES } from "../src/journal-import/sealed-copy-format.mjs";
 import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, clientJournalFolder, journalConsentState, readRunnerClients, syncFolder, writeRunnerClients } from "../src/runner-trial/clients.mjs";
 import { folderLockLeftNotice } from "../src/runner-trial/folder-lock.mjs";
 import { COLD_TEST_RULE } from "../src/runner-trial/cold-test-rule.mjs";
@@ -37,7 +38,6 @@ import { LAUNCHER_SETTINGS_FILE } from "./runner-launcher.mjs";
 // Each client's key for journal copies, in their journal folder: their Delete removes it, and with it the means to open any copy
 // sealed for them.
 export { CLIENT_COPY_KEY_FILE };
-const MAX_SEALED_BYTES = 1024 * 1024 * 1024;
 // The file that sets a trial folder apart for invented journals, the only place GPT's questions run until a consent in its new words
 // names them (--cold-test --gpt-questions; design, section 3). No command writes it.
 export const INVENTED_JOURNALS_ONLY_FILE = "invented-journals-only";

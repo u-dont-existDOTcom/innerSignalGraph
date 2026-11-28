@@ -220,7 +220,8 @@ export async function readRunnerClients(trialDir) {
 }
 
 // Written whole or not at all, mode 0600: a new file beside it, synced, then renamed over it. Always as version 2.
-export async function writeRunnerClients(trialDir, value, { check = () => {} } = {}) {
+// onRenamed marks when the replacement becomes visible, before the directory sync confirms durability.
+export async function writeRunnerClients(trialDir, value, { check = () => {}, onRenamed = () => {} } = {}) {
   value = upgradeRunnerClients(value);
   const file = runnerClientsPath(trialDir);
   const temporary = `${file}.${randomUUID()}.tmp`;
@@ -238,6 +239,7 @@ export async function writeRunnerClients(trialDir, value, { check = () => {} } =
     await fs.rm(temporary, { force: true });
     throw error;
   }
+  onRenamed();
   await syncFolder(trialDir);
 }
 

@@ -6,6 +6,7 @@ import { Readable } from "node:stream";
 import { EventEmitter } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
 import * as fsSync from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
@@ -20,7 +21,7 @@ import { createPrivateCaseAccessService, loadDevelopmentPrivateCaseProviders } f
 import { cutRuleParts } from "../src/runner-trial/rule-parts.mjs";
 import { validateRunnerTrialSettings } from "../src/runner-trial/settings.mjs";
 import { createRunnerTrialController } from "../src/runner-trial/trial-controller.mjs";
-import { acquireTrialFolderLock } from "../src/runner-trial/folder-lock.mjs";
+import { acquireTrialFolderLock, TRIAL_FOLDER_LOCK_FILE } from "../src/runner-trial/folder-lock.mjs";
 import {
   JOURNAL_CONSENT_WORDS, TAB_CONSENT_WORDS, consentRevision, forgetClientCopy, journalConsentCurrent, readRunnerClients, tabConsentCounts, upgradeRunnerClients, validateRunnerClients,
   writeRunnerClients
@@ -28,6 +29,7 @@ import {
 import { JOURNAL_PREVIEW_TTL_MS, JOURNAL_UPLOAD_LIMIT } from "../src/runner-trial/journal-previews.mjs";
 import { createStoredZip } from "../src/core/zip.mjs";
 import { exportJournalCopy, journalCopyCorpusId, openJournalCopy } from "../src/journal-import/journal-copy.mjs";
+import { hasSealedJournalCopyPrefix, MAX_SEALED_BYTES } from "../src/journal-import/sealed-copy-format.mjs";
 import { JOURNAL_GRAPH_CONTRACT } from "../src/journal-import/contracts.mjs";
 import { persistInventedJournal, inventedPages, inventedParagraphs } from "./helpers/invented-journal.mjs";
 import { clientJournalFolder, COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE } from "../src/runner-trial/clients.mjs";
@@ -737,7 +739,7 @@ test("sealed JSON with an escaped kind is sealed-only with or without a UTF-8 BO
   const [caseId] = s.clientCases;
   await setWords(s.home, stampConsent(2));
   const bytes = await sealedFor(t, s, caseId, ["Invented journal for the format check."]);
-  const escaped = bytes.toString().replace('"kind":"runner_journal_copy_sealed"', '"kind":"runner_journal_copy_seale\\u0064"');
+  const escaped = bytes.toString().replace('"kind":"runner_journal_copy_sealed"', '"kin\\u0064":"runner_journal_copy_seale\\u0064"');
   assert.notEqual(escaped, bytes.toString());
   for (const bom of ["", "\uFEFF"]) {
     const refused = await upload(s.base, caseId, "text", Buffer.from(bom + escaped));
@@ -749,6 +751,42 @@ test("sealed JSON with an escaped kind is sealed-only with or without a UTF-8 BO
     assert.equal(imported.status, 200, await imported.clone().text());
     assert.equal((await imported.json()).kind, "sealed");
   }
+});
+
+test("the text route does not decode or parse a large JSON journal on the server thread", async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const bytes = Buffer.from(`{"entry":{"kind":"runner_journal_copy_sealed","text":"${PLANTED}${"a".repeat(8 * 1024 * 1024)}"}}`);
+  const largeOperations = [];
+  const decode = TextDecoder.prototype.decode;
+  const parse = JSON.parse;
+  const decoder = t.mock.method(TextDecoder.prototype, "decode", function (input, ...args) {
+    if (input?.byteLength > 1024) largeOperations.push("decode");
+    return decode.call(this, input, ...args);
+  });
+  const parser = t.mock.method(JSON, "parse", (text, ...args) => {
+    if (typeof text === "string" && text.length > 1024) largeOperations.push("parse");
+    return parse(text, ...args);
+  });
+  let response;
+  const started = performance.now();
+  try { response = await upload(s.base, caseId, "text", bytes); }
+  finally { decoder.mock.restore(); parser.mock.restore(); }
+  assert.deepEqual(largeOperations, []);
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), {
+    code: "RUNNER_JOURNAL_FILE_INVALID", error: "This file would make too many quote pieces to preview."
+  });
+  assert.ok(performance.now() - started < 5_000, "large JSON journal refused within five seconds");
+});
+
+test("the sealed-copy sniff observes the import's own byte limit", () => {
+  const header = Buffer.from('{"schema_version":1,"kind":"runner_journal_copy_sealed","ciphertext":"');
+  // Model the byte count separately so testing the CLI limit needs no gigabyte allocation.
+  const atSize = (length) => ({ length, subarray: header.subarray.bind(header) });
+  assert.equal(hasSealedJournalCopyPrefix(atSize(MAX_SEALED_BYTES)), true);
+  assert.equal(hasSealedJournalCopyPrefix(atSize(MAX_SEALED_BYTES + 1)), false);
 });
 
 test("a date-heavy preview at the import limit finishes promptly, and the route refuses excess dates or weekday entries", async (t) => {
@@ -859,10 +897,12 @@ test("a text preview writes nothing, shows only counts, dates and opaque id, pic
   t.mock.method(console, "warn", (...args) => consoleLines.push(args));
   t.mock.method(console, "log", (...args) => consoleLines.push(args));
   try {
+    syncBuiltinESMExports();
     response = await upload(s.base, a, "text", inventedText);
     result = await response.json();
   } finally {
     overridden.reverse().forEach((restore) => restore());
+    syncBuiltinESMExports();
     t.mock.restoreAll();
   }
   assert.deepEqual(attempts, []);
@@ -1016,9 +1056,10 @@ test("a server copy imports under version 1 or 2, shows only the public key and 
   const uploading = upload(s.base, a, "sealed", aBytes);
   await began;
   try {
-    const busy = await post(s.base, "/v1/runner/restart", { confirmed: true });
-    assert.equal(busy.status, 409);
-    assert.deepEqual(busy.json.running, ["copy"]);
+    for (const action of ["restart", "stop"]) {
+      const busy = await post(s.base, `/v1/runner/${action}`, { confirmed: true });
+      assert.deepEqual([busy.status, busy.json.code, busy.json.running], [409, "RUNNER_BUSY", ["copy"]], action);
+    }
     assert.deepEqual(launcherCalls, []);
   } finally { allow(); }
   const response = await uploading;
@@ -1260,6 +1301,56 @@ test("the sealed upload reports success if Cancel arrives after the copy was nam
     assert.equal((await readRunnerClients(s.home)).clients[0].journal.corpus_id, corpusId);
   } finally { intercepted.mock.restore(); }
 });
+
+for (const warning of ["list_not_synced", "lock_left"]) {
+  test(`a named sealed copy stays kept after ${warning} and the page explains what to do`, { timeout: 15_000 }, async (t) => {
+    const { s, caseId, bytes, corpusId, directory } = await pendingSealedCopy(t);
+    const named = async () => (await readRunnerClients(s.home)).clients[0].journal.corpus_id === corpusId;
+    const open = fs.open.bind(fs);
+    const rm = fs.rm.bind(fs);
+    let faulted = false;
+    const intercepted = warning === "list_not_synced"
+      ? t.mock.method(fs, "open", async (file, ...args) => {
+        const handle = await open(file, ...args);
+        if (faulted || file !== s.home || !await named()) return handle;
+        return {
+          sync() {
+            faulted = true;
+            throw new Error("Synthetic client-list directory sync failure");
+          },
+          close: () => handle.close()
+        };
+      })
+      : t.mock.method(fs, "rm", async (file, ...args) => {
+        if (!faulted && file === path.join(s.home, TRIAL_FOLDER_LOCK_FILE) && await named()) {
+          faulted = true;
+          throw new Error("Synthetic lock-release failure");
+        }
+        return rm(file, ...args);
+      });
+    let response;
+    try { response = await upload(s.base, caseId, "sealed", bytes); }
+    finally { intercepted.mock.restore(); }
+    assert.equal(faulted, true);
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    assert.deepEqual([body.kind, body.passages, body.warning], ["sealed", 1, warning]);
+    assert.ok(body.records > 0);
+    assert.ok(await named());
+    assert.ok((await fs.readdir(directory)).length > 0);
+
+    const p = await peoplePage(t, { view: viewOf([ownEntry(), clientEntry({ consent: "confirmed", words: 2 })]),
+      answers: { [previewRoute]: [{ status: response.status, body }] } });
+    p.button(1, "Add journal").click();
+    await vm.runInContext('uploadRunnerJournal({name: "invented.sealed.json", size: 15})', p.context);
+    const status = p.document.querySelector("#runner-journal-status").textContent;
+    assert.match(status, /server copy was already kept/u);
+    if (warning === "list_not_synced") assert.match(status, /couldn't confirm the disk saved its list\. Restart the runner before relying on this copy\./u);
+    else assert.match(status, /couldn't clear its folder lock\. Stop the runner/u);
+    assert.doesNotMatch(status, /try (?:the same copy|again)|Synthetic/u);
+    assert.equal(p.changes(), 1);
+  });
+}
 
 test("failure to rename the client list discards the unnamed sealed publication and its reservation", { timeout: 15_000 }, async (t) => {
   const { s, caseId, bytes, corpusId, assertUnmadeCopy } = await pendingSealedCopy(t);

@@ -869,6 +869,7 @@ test("no receipt survives an import that starts: it goes with its test's marker,
   // Killed there.
   await leftBehind();
   const { signal, stdout, stderr } = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+    import { writeSync } from "node:fs";
     import fs from "node:fs/promises";
     import { importClientJournal } from ${JSON.stringify(new URL("../scripts/runner-trial-journal.mjs", import.meta.url).href)};
     const [home, sealedPath, caseFile] = process.argv.slice(1);
@@ -877,7 +878,8 @@ test("no receipt survives an import that starts: it goes with its test's marker,
     fs.rename = async (from, to) => {
       await rename.call(fs, from, to);
       if (to !== caseFile || (writes += 1) !== 3) return;
-      process.stdout.write("published");
+      // The marker must reach the parent before SIGKILL can discard buffered output.
+      writeSync(1, "published");
       process.kill(process.pid, "SIGKILL");
       await new Promise(() => {});
     };

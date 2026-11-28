@@ -6,6 +6,7 @@ import { ValidationError } from "../core/errors.mjs";
 import { validateJournalGraph } from "./contracts.mjs";
 import { buildGraphIndexes, persistGraphGeneration, readGenerationDirectory } from "./graph.mjs";
 import { openPrivateJournalGraph } from "./retrieval.mjs";
+import { SEALED_JOURNAL_COPY_KIND } from "./sealed-copy-format.mjs";
 
 // The copy step for a client's journal (docs/superpowers/specs/2026-11-23-runner-client-cases-design.md, point 4; the owner's answer
 // 1a to question i73): the client's published session-use generation is exported where it lives (the server's vault, a server step
@@ -70,7 +71,7 @@ export function sealJournalCopy(bundle, recipientPublicKey) {
   const plaintext = Buffer.from(JSON.stringify(bundle), "utf8");
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const sealed = {
-    schema_version: 1, kind: "runner_journal_copy_sealed", recipient_sha256: journalCopyRecipientDigest(recipientPublicKey),
+    schema_version: 1, kind: SEALED_JOURNAL_COPY_KIND, recipient_sha256: journalCopyRecipientDigest(recipientPublicKey),
     ephemeral_public_key: ephemeral.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
     salt: salt.toString("base64"), iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), ciphertext: ciphertext.toString("base64")
   };
@@ -79,7 +80,7 @@ export function sealJournalCopy(bundle, recipientPublicKey) {
 }
 
 export function openJournalCopy(sealed, keyPair) {
-  if (sealed?.schema_version !== 1 || sealed.kind !== "runner_journal_copy_sealed") invalid("JOURNAL_COPY_INVALID");
+  if (sealed?.schema_version !== 1 || sealed.kind !== SEALED_JOURNAL_COPY_KIND) invalid("JOURNAL_COPY_INVALID");
   if (sealed.recipient_sha256 !== journalCopyRecipientDigest(keyPair.publicKey)) invalid("JOURNAL_COPY_OTHER_RECIPIENT", "The journal copy was sealed for another key.");
   const iv = Buffer.from(String(sealed.iv), "base64");
   const tag = Buffer.from(String(sealed.tag), "base64");
@@ -164,7 +165,7 @@ export async function readSealedJournalCopy(file) {
 export function parseSealedJournalCopy(text) {
   let value;
   try { value = JSON.parse(text); } catch { return invalid("JOURNAL_COPY_UNREADABLE", "The sealed journal copy can't be read."); }
-  if (value?.schema_version !== 1 || value.kind !== "runner_journal_copy_sealed") invalid("JOURNAL_COPY_INVALID");
+  if (value?.schema_version !== 1 || value.kind !== SEALED_JOURNAL_COPY_KIND) invalid("JOURNAL_COPY_INVALID");
   return value;
 }
 

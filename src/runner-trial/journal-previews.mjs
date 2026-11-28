@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
+import { hasSealedJournalCopyPrefix } from "../journal-import/sealed-copy-format.mjs";
 import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, clientJournalFolder, journalConsentCurrent,
   readReadingHeldBack, readRunnerClients, runnerListEntry, syncFolder, writeRunnerClients } from "./clients.mjs";
 import { ensureJournalCopyKeyLocked, readJournalCopyKey } from "./journal-server-copy.mjs";
@@ -65,13 +66,8 @@ function sniff(bytes, kind) {
   const pdf = bytes.subarray(0, 5).equals(Buffer.from("%PDF-"));
   const zip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4B &&
     [0x0403, 0x0605, 0x0807].includes(bytes.readUInt16LE(2));
-  let sealed = false;
-  if (kind === "text") {
-    try { sealed = JSON.parse(new TextDecoder().decode(bytes))?.kind === "runner_journal_copy_sealed"; }
-    catch { /* plain text */ }
-  }
   if ((kind === "pdf" && !pdf) || (kind === "docx" && !zip)
-    || (kind === "text" && (pdf || zip || sealed || bytes.includes(0)))) {
+    || (kind === "text" && (pdf || zip || hasSealedJournalCopyPrefix(bytes) || bytes.includes(0)))) {
     throw error("RUNNER_JOURNAL_MISMATCH", "The file's bytes don't match the kind you selected. Check the file's extension.");
   }
 }
@@ -118,11 +114,11 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     return { list, found };
   }
 
-  function updateJournal(list, found, journal, guard = () => {}) {
+  function updateJournal(list, found, journal, guard = () => {}, onRenamed) {
     if (found.kind === "own") list.own_journal = { case_id: found.entry.case_id, ...journal };
     else found.entry.journal = journal;
     guard();
-    return writeRunnerClients(trialDir, list, { check: guard });
+    return writeRunnerClients(trialDir, list, { check: guard, onRenamed });
   }
 
   function access(ticket, step, guard) {
@@ -177,6 +173,8 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     let reserved;
     let creating = false;
     let publication;
+    let kept;
+    let listSynced = false;
     const protectedStore = {
       inspectJournalCorpus(...args) {
         guard();
@@ -223,16 +221,20 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
         await clearColdTest();
       });
       const imported = await importJournalCopy({ caseAccessService: protectedStore, caseId: ticket.caseId, corpusId, authContext, bundle, check: guard, stagingManifest });
+      const result = { kind: "sealed", records: imported.records_verified, passages: imported.passages_verified };
       await locked(async (state) => {
         checkSource(state);
         const { list, found } = state;
         // The CLI cold test takes this same lock to start and finish. Invalidate its files in the
         // naming hold, including when this import has the same corpus ID as the previous one.
         await clearColdTest();
-        await updateJournal(list, found, { ...found.entry.journal, source_sha256: source, corpus_id: imported.corpus_id }, guard);
+        await updateJournal(list, found, { ...found.entry.journal, source_sha256: source, corpus_id: imported.corpus_id }, guard, () => { kept = result; });
+        listSynced = true;
       });
-      return { kind: "sealed", records: imported.records_verified, passages: imported.passages_verified };
+      return result;
     } catch (failure) {
+      // The list already names the copy. A sync or lock-release failure cannot turn that into a retryable import.
+      if (kept) return { ...kept, warning: listSynced ? "lock_left" : "list_not_synced" };
       if (reserved || creating) {
         try {
           await inRollback(ticket.caseId, async () => {
