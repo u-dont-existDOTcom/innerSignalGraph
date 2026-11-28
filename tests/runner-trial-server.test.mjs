@@ -1362,6 +1362,7 @@ async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingR
   const runnerState = between("// `keptPlanOn`: the plan kept for next time is on", "let healthChecked").replace("const runnerTrial", "var runnerTrial");
   vm.runInContext([
     between("// runner-trial-page:start", "// runner-trial-page:end"),
+    between("// runner-people:start", "// runner-people:end"),
     runnerState,
     between("function emptyPageState()", "function loadState()"),
     between("// One trial turn on the page", "async function postRunnerTurn"),
@@ -1636,7 +1637,8 @@ test("after Delete this case the page holds nothing of the case: not in its stat
     renderCaseState: spy("renderCaseState"),
     renderHandoffStatus: spy("renderHandoffStatus")
   });
-  vm.runInContext(`${block}\n${app.slice(emptyStart, emptyEnd)}\n${app.slice(start, end)}`, context);
+  const people = app.slice(app.indexOf("// runner-people:start"), app.indexOf("// runner-people:end"));
+  vm.runInContext(`${block}\n${people}\n${app.slice(emptyStart, emptyEnd)}\n${app.slice(start, end)}`, context);
   assert.equal(typeof handler, "function");
   await handler();
 

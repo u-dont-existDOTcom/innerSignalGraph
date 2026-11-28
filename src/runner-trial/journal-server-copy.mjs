@@ -2,7 +2,6 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { RuntimeError } from "../core/errors.mjs";
 import { withOpenedRegularFile } from "../core/opened-regular-file.mjs";
-import { createJournalCopyKeyPair, validateJournalCopyRecipient } from "../journal-import/journal-copy.mjs";
 import { clientJournalFolder } from "./clients.mjs";
 import { writePrivateTrialFile } from "./people.mjs";
 
@@ -25,6 +24,7 @@ export async function readJournalCopyKey(trialDir, caseId) {
       const value = JSON.parse(await handle.readFile("utf8"));
       if (value?.schema_version !== 1 || value.kind !== "runner_journal_copy_key" || value.case_id !== caseId
         || typeof value.private_key !== "string") throw keyError();
+      const { validateJournalCopyRecipient } = await import("../journal-import/journal-copy.mjs");
       return { publicKey: validateJournalCopyRecipient(value.public_key), privateKey: value.private_key };
     });
   } catch (error) {
@@ -44,6 +44,7 @@ export async function ensureJournalCopyKeyLocked(trialDir, caseId, check) {
     try { await fs.mkdir(directory, { mode: 0o700 }); } catch (error) { if (error?.code !== "EEXIST") throw error; }
     await assertPrivateDirectory(directory);
   }
+  const { createJournalCopyKeyPair } = await import("../journal-import/journal-copy.mjs");
   const pair = createJournalCopyKeyPair();
   check();
   await writePrivateTrialFile(path.join(folder, CLIENT_COPY_KEY_FILE), `${JSON.stringify({

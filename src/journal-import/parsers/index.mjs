@@ -9,6 +9,7 @@ import { JOURNAL_GRAPH_CONTRACT } from "../contracts.mjs";
 const parserDirectory = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(parserDirectory, "../../..");
 const childModule = path.join(parserDirectory, "parser-child.mjs");
+const networkGuard = path.join(parserDirectory, "network-guard.mjs");
 const defaults = JOURNAL_GRAPH_CONTRACT.source_defaults;
 const pdfjsPackage = JSON.parse(readFileSync(path.join(projectRoot, "node_modules/pdfjs-dist/package.json"), "utf8"));
 const SUPPORTED = Object.freeze({
@@ -69,15 +70,17 @@ export async function parseSourceFile({
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     let settled = false;
+    const adapter = { pdf: "pdfjs-adapter.mjs", docx: "docx-adapter.mjs", text: "text-adapter.mjs" }[format];
+    const readPaths = [childModule, networkGuard, path.join(parserDirectory, adapter)];
+    if (format === "docx") readPaths.push(path.join(projectRoot, "src/core/zip.mjs"));
+    if (format === "pdf") readPaths.push(path.join(projectRoot, "node_modules"));
+    if (inputPath !== null) readPaths.push(inputPath);
     const child = fork(childModule, [], {
       execPath: process.execPath,
       execArgv: [
         `--max-old-space-size=${memoryLimitMb}`,
         "--permission",
-        ...(inputBytes === null ? [`--allow-fs-read=${inputPath}`] : []),
-        `--allow-fs-read=${parserDirectory}`,
-        ...(format === "docx" ? [`--allow-fs-read=${path.join(projectRoot, "src/core/zip.mjs")}`] : []),
-        `--allow-fs-read=${path.join(projectRoot, "node_modules")}`
+        ...readPaths.map((file) => `--allow-fs-read=${file}`)
       ],
       cwd: projectRoot,
       env: { NODE_NO_WARNINGS: "1" },

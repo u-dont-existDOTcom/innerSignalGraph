@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import fsPromises from "node:fs/promises";
 import { Readable } from "node:stream";
+import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import * as fsSync from "node:fs";
 import os from "node:os";
@@ -14,7 +15,7 @@ import { loadConfig } from "../src/core/config.mjs";
 import { createProviders } from "../src/providers/factory.mjs";
 import { loadTherapyProtocol } from "../src/protocol/therapy-protocol.mjs";
 import { createInnerSignalServer } from "../src/server/create-server.mjs";
-import { createPrivateJournalCorpusStore, JOURNAL_BINARY_CHUNK_BYTES } from "../src/storage/private-journal-corpus.mjs";
+import { JOURNAL_BINARY_CHUNK_BYTES, privateJournalCorpusDirectory } from "../src/storage/private-journal-corpus.mjs";
 import { createPrivateCaseAccessService, loadDevelopmentPrivateCaseProviders } from "../src/storage/private-case-access.mjs";
 import { cutRuleParts } from "../src/runner-trial/rule-parts.mjs";
 import { validateRunnerTrialSettings } from "../src/runner-trial/settings.mjs";
@@ -26,12 +27,14 @@ import {
 } from "../src/runner-trial/clients.mjs";
 import { JOURNAL_PREVIEW_TTL_MS, JOURNAL_UPLOAD_LIMIT } from "../src/runner-trial/journal-previews.mjs";
 import { createStoredZip } from "../src/core/zip.mjs";
-import { exportJournalCopy } from "../src/journal-import/journal-copy.mjs";
+import { exportJournalCopy, journalCopyCorpusId, openJournalCopy } from "../src/journal-import/journal-copy.mjs";
+import { JOURNAL_GRAPH_CONTRACT } from "../src/journal-import/contracts.mjs";
 import { persistInventedJournal, inventedPages, inventedParagraphs } from "./helpers/invented-journal.mjs";
 import { clientJournalFolder, COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE } from "../src/runner-trial/clients.mjs";
 import { JOURNAL_STEP_WORDS, createRunnerJournalSteps, journalStepGrant } from "../src/runner-trial/journal-steps.mjs";
 import { recordRunnerConsentLocked } from "../src/runner-trial/people.mjs";
 import { addClient, prepareTrialFolder, runListCommand, setJournalConsent } from "../scripts/runner-trial-start.mjs";
+import { runClientColdTest } from "../scripts/runner-trial-journal.mjs";
 
 // The journal steps' stage 1 (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, 4.1, 4.2, 4.3 and 4.10;
 // docs/superpowers/plans/2026-11-28-runner-journal-steps.md): the service's lock order and Delete wins, its one-time grants, adding a
@@ -108,14 +111,17 @@ function localServer(t, server) {
   t.after(() => listeners.delete(base));
   return base;
 }
-function request(address, { method = "GET", headers = {}, body = null } = {}) {
+function request(address, { method = "GET", headers = {}, body = null, onBodyRead, signal } = {}) {
   const url = new URL(address);
-  const req = Readable.from(body === null ? [] : (Array.isArray(body) ? body : [body]).map((chunk) => Buffer.from(chunk)));
+  const req = Readable.from((function* () {
+    onBodyRead?.();
+    for (const chunk of body === null ? [] : Array.isArray(body) ? body : [body]) yield Buffer.from(chunk);
+  })());
   Object.assign(req, { method, url: url.pathname + url.search, headers: { host: url.host, ...headers } });
   return new Promise((resolve, reject) => {
     let status;
     const fields = new Headers();
-    const res = {
+    const res = Object.assign(new EventEmitter(), {
       headersSent: false, writableEnded: false,
       setHeader(key, value) { fields.set(key, value); },
       writeHead(code, values) {
@@ -125,10 +131,15 @@ function request(address, { method = "GET", headers = {}, body = null } = {}) {
       },
       end(text = "") {
         this.writableEnded = true;
+        this.writableFinished = true;
         resolve(new Response(text, { status, headers: fields }));
       }
-    };
-    Promise.resolve(listeners.get(url.origin)(req, res)).catch(reject);
+    });
+    const disconnect = () => { res.destroyed = true; res.emit("close"); };
+    signal?.addEventListener("abort", disconnect, { once: true });
+    Promise.resolve(listeners.get(url.origin)(req, res)).then(() => {
+      if (signal?.aborted) reject(signal.reason);
+    }, reject).finally(() => signal?.removeEventListener("abort", disconnect));
   });
 }
 
@@ -461,6 +472,7 @@ async function peoplePage(t, { view, launcher = "on", answers = {} }) {
   const queues = Object.fromEntries(Object.entries(answers).map(([url, list]) => [url, [...list]]));
   const context = vm.createContext({
     document,
+    AbortController,
     $: (selector) => document.querySelector(selector),
     runnerTrial: { launcher },
     fetch: async (url, init = {}) => {
@@ -468,6 +480,7 @@ async function peoplePage(t, { view, launcher = "on", answers = {} }) {
       if (url === "/v1/runner/people") return page.view ? { ok: true, status: 200, json: async () => structuredClone(page.view) } : { ok: false, status: 503, json: async () => ({}) };
       const queue = queues[url] ?? [];
       const next = queue.length > 1 ? queue.shift() : queue[0] ?? { status: 200, body: {} };
+      if (typeof next === "function") return next(init);
       return { ok: next.status < 400, status: next.status, json: async () => structuredClone(next.body) };
     },
     confirm: (words) => { asked.push(words); return page.confirm; }
@@ -621,14 +634,41 @@ const cancelRoute = "/v1/runner/journal/cancel";
 const keyRoute = "/v1/runner/journal/copy-key";
 const stampConsent = (words) => ({ confirmed_at: T0, withdrawn_at: null, words });
 const inventedText = Buffer.from("﻿Quillabrandt prologue.\n\nDate: March 20, 2020\n\nFirst invented line.\n\n## 3/4/2020\n\nSecond invented line.\n\nMonday\n\nThird invented line.");
-const upload = (base, caseId, kind, bytes, extra = {}) => request(`${base}${previewRoute}`, {
+const upload = (base, caseId, kind, bytes, extra = {}, requestOptions = {}) => request(`${base}${previewRoute}`, {
   method: "POST", headers: { "content-type": "application/octet-stream", "x-runner-case": caseId,
-    "x-runner-journal-kind": kind, origin: base, ...extra }, body: bytes
+    "x-runner-journal-kind": kind, origin: base, ...extra }, body: bytes, ...requestOptions
 });
 async function setWords(home, ...words) {
   const list = await readRunnerClients(home);
   list.clients.forEach((person, index) => { person.journal.consent = words[index] ?? null; });
   await writeRunnerClients(home, list);
+}
+
+async function sealedExporter(t, trial, caseId, pages, change) {
+  const grant = journalStepGrant(caseId, "copy");
+  const providers = await loadDevelopmentPrivateCaseProviders(trial.prepared.credentialsPath);
+  t.after(() => providers.close());
+  const service = createPrivateCaseAccessService({ rootDir: providers.rootDir, authorizationProvider: {
+    async authorize(input) {
+      const authorization = await grant.authorizationProvider.authorize(input);
+      return { ...authorization, purposes: [...authorization.purposes, "export"] };
+    }
+  }, keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true });
+  const corpusId = "synthetic-original";
+  await service.createJournalCorpus(caseId, { corpusId, manifestObjectId: "staging" }, grant.authContext);
+  const built = await service.withJournalCorpus(caseId, corpusId, { requiredScope: "case:write", requiredPurpose: "archive" },
+    ({ corpusStore }) => persistInventedJournal({ corpusStore, caseId, corpusId, pages, change }), grant.authContext);
+  await service.publishJournalGeneration(caseId, { corpusId, generation: built.generation, manifestObjectId: built.persisted.manifest_object_id }, grant.authContext);
+  return async (publicKey) => Buffer.from(JSON.stringify(await exportJournalCopy({
+    caseAccessService: service, caseId, corpusId, authContext: grant.authContext, recipientPublicKey: publicKey
+  })));
+}
+
+async function sealedFor(t, trial, caseId, paragraphs) {
+  const { json, status } = await post(trial.base, keyRoute, { caseId });
+  assert.equal(status, 200);
+  const exported = await sealedExporter(t, trial, trial.ownCase, inventedPages(paragraphs));
+  return exported(json.publicKey);
 }
 
 test("the preview byte route is owner-only, octet-stream only, case- and consent-gated before reading, and caps both declared and streamed bodies", async (t) => {
@@ -650,9 +690,12 @@ test("the preview byte route is owner-only, octet-stream only, case- and consent
   const added = (await readRunnerClients(s.home)).clients.at(-1);
   await setWords(s.home, stampConsent(2), stampConsent(1), stampConsent(2));
   assert.equal((await (await upload(s.base, added.case_id, "text", inventedText)).json()).code, "RUNNER_JOURNAL_NOT_READY");
-  assert.equal((await (await upload(s.base, b, "text", inventedText)).json()).code, "RUNNER_JOURNAL_CONSENT_WORDS");
+  let reads = 0;
+  const observeBody = { onBodyRead: () => { reads += 1; } };
+  assert.equal((await (await upload(s.base, b, "text", inventedText, {}, observeBody)).json()).code, "RUNNER_JOURNAL_CONSENT_WORDS");
   await setWords(s.home, stampConsent(2), { ...stampConsent(2), withdrawn_at: T0 });
-  assert.equal((await (await upload(s.base, b, "sealed", inventedText)).json()).code, "RUNNER_JOURNAL_CONSENT");
+  assert.equal((await (await upload(s.base, b, "sealed", inventedText, {}, observeBody)).json()).code, "RUNNER_JOURNAL_CONSENT");
+  assert.equal(reads, 0, "refusals leave both upload bodies unread");
   const offConfig = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: false });
   const off = localServer(t, createInnerSignalServer({ config: offConfig, providers: createProviders(offConfig) }));
   assert.equal((await upload(off, a, "text", inventedText)).status, 404);
@@ -682,6 +725,43 @@ test("mismatched kinds and unsupported uploads are refused without a preview or 
     assert.match(problem.error, words);
     assert.doesNotMatch(JSON.stringify(problem), new RegExp(PLANTED, "u"));
     assert.equal(problem.previewId, undefined);
+  }
+});
+
+test("sealed JSON with an escaped kind is sealed-only with or without a UTF-8 BOM", async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const bytes = await sealedFor(t, s, caseId, ["Invented journal for the format check."]);
+  const escaped = bytes.toString().replace('"kind":"runner_journal_copy_sealed"', '"kind":"runner_journal_copy_seale\\u0064"');
+  assert.notEqual(escaped, bytes.toString());
+  for (const bom of ["", "\uFEFF"]) {
+    const refused = await upload(s.base, caseId, "text", Buffer.from(bom + escaped));
+    assert.equal(refused.status, 400);
+    assert.equal((await refused.json()).code, "RUNNER_JOURNAL_MISMATCH");
+  }
+  for (const bom of ["", "\uFEFF"]) {
+    const imported = await upload(s.base, caseId, "sealed", Buffer.from(bom + escaped));
+    assert.equal(imported.status, 200, await imported.clone().text());
+    assert.equal((await imported.json()).kind, "sealed");
+  }
+});
+
+test("a date-heavy preview at the import limit finishes promptly, and the route refuses excess dates or weekday entries", async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const limit = JOURNAL_GRAPH_CONTRACT.source_defaults.file_max_pages;
+  const dates = "2020-01-02\n".repeat(limit);
+  const started = performance.now();
+  const preview = await upload(s.base, caseId, "text", Buffer.from(dates));
+  assert.equal(preview.status, 200);
+  assert.equal((await preview.json()).dateOrders.month_first.entries, limit);
+  assert.ok(performance.now() - started < 5_000, "date-heavy preview completed within five seconds");
+  for (const text of [dates + "2020-01-03\n", "Monday\n".repeat(limit + 1)]) {
+    const refused = await upload(s.base, caseId, "text", Buffer.from(text));
+    assert.equal(refused.status, 400);
+    assert.deepEqual(await refused.json(), { code: "RUNNER_JOURNAL_FILE_INVALID", error: "This file has too many entries or date lines to preview." });
   }
 });
 
@@ -748,9 +828,24 @@ test("previews are case-bound, replaceable, limited to three, expire at fifteen 
   const cases = s.clientCases;
   await setWords(s.home, ...cases.map(() => stampConsent(2)));
   let clock = Date.parse(T0);
-  const freshService = () => createRunnerJournalSteps({ trialDir: s.home, grantedCaseIds: cases, inCaseQueue: (_id, fn) => fn(), now: () => new Date(clock) });
+  const { parseSourceFile } = await import("../src/journal-import/parsers/index.mjs");
+  const signals = new Map();
+  let latestSignal;
+  const timers = [];
+  const realSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    const timer = realSetTimeout(callback, delay, ...args);
+    if (delay === JOURNAL_PREVIEW_TTL_MS) timers.push({ callback, timer });
+    return timer;
+  });
+  const freshService = () => createRunnerJournalSteps({ trialDir: s.home, grantedCaseIds: cases, inCaseQueue: (_id, fn) => fn(),
+    now: () => new Date(clock), parseFile: (input) => { latestSignal = input.signal; return parseSourceFile(input); } });
   const steps = freshService();
-  const add = (caseId) => steps.preview({ caseId, kind: "text", readBytes: async () => inventedText });
+  const add = async (caseId) => {
+    const result = await steps.preview({ caseId, kind: "text", readBytes: async () => inventedText });
+    signals.set(caseId, latestSignal);
+    return result;
+  };
   const gone = { code: "RUNNER_JOURNAL_PREVIEW_GONE" };
   const [a, b, c, d] = cases;
   const first = await add(a);
@@ -772,8 +867,11 @@ test("previews are case-bound, replaceable, limited to three, expire at fifteen 
   clock += JOURNAL_PREVIEW_TTL_MS - 1;
   assert.equal(steps.getPreview(steps.admit(a), replaced.previewId).previewId, replaced.previewId);
   clock += 1;
+  for (const { callback, timer } of timers) { clearTimeout(timer); callback(); }
+  assert.equal(signals.get(a).aborted, true, "the timer drops the idle preview before any lookup");
   assert.throws(() => steps.getPreview(steps.admit(a), replaced.previewId), gone);
   assert.ok((await add(d)).previewId);
+  steps.dropPreview(d);
 });
 
 test("Delete aborts live parsing before it takes the queue, and a committed file digest excludes other people until Delete clears it", async (t) => {
@@ -843,32 +941,12 @@ test("a server copy imports under version 1 or 2, shows only the public key and 
   assert.equal((await fs.stat(keyPath)).mode & 0o777, 0o600);
   assert.equal(pair.public_key, aKey);
   assert.notEqual(pair.private_key, aKey);
-  const original = async (caseId, exportOptions) => {
-    const grant = journalStepGrant(caseId, "copy");
-    const providers = await loadDevelopmentPrivateCaseProviders(s.prepared.credentialsPath);
-    t.after(() => providers.close());
-    const service = createPrivateCaseAccessService({ rootDir: providers.rootDir, authorizationProvider: {
-      async authorize(input) {
-        const authorization = await grant.authorizationProvider.authorize(input);
-        return { ...authorization, purposes: [...authorization.purposes, "export"] };
-      }
-    }, keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true });
-    const corpusId = "synthetic-original";
-    await service.createJournalCorpus(caseId, { corpusId, manifestObjectId: "staging" }, grant.authContext);
-    const pages = inventedPages([PLANTED + " " + inventedParagraphs({ size: 1 })[0], "Synthetic restricted passage."]);
-    const built = await service.withJournalCorpus(caseId, corpusId, { requiredScope: "case:write", requiredPurpose: "archive" }, ({ corpusStore }) =>
-      persistInventedJournal({ corpusStore, caseId, corpusId, pages, change: (node) => {
-        if (exportOptions && node.data.quote === "Synthetic restricted passage.") node.lifecycle = "revoked";
-        return node;
-      } }), grant.authContext);
-    await service.publishJournalGeneration(caseId, { corpusId, generation: built.generation, manifestObjectId: built.persisted.manifest_object_id }, grant.authContext);
-    return async (publicKey) => {
-      const sealed = await exportJournalCopy({ caseAccessService: service, caseId, corpusId, authContext: grant.authContext, recipientPublicKey: publicKey });
-      return Buffer.from(JSON.stringify(sealed));
-    };
-  };
-  const first = await original(s.ownCase, true);
-  const second = await original(c, false);
+  const pages = inventedPages([PLANTED + " " + inventedParagraphs({ size: 1 })[0], "Synthetic restricted passage."]);
+  const first = await sealedExporter(t, s, s.ownCase, pages, (node) => {
+    if (node.data.quote === "Synthetic restricted passage.") node.lifecycle = "revoked";
+    return node;
+  });
+  const second = await sealedExporter(t, s, c, pages);
   const aBytes = await first(aKey);
   assert.equal((await (await upload(s.base, b, "sealed", aBytes)).json()).code, "RUNNER_COPY_OTHER_RECIPIENT");
   assert.equal((await (await upload(s.base, a, "sealed", Buffer.from("invalid"))).json()).code, "RUNNER_COPY_INVALID");
@@ -949,18 +1027,165 @@ test("People uploads bytes without a filename, shows both date orders and the di
   assert.equal(p.document.querySelector("#runner-people output:not([hidden])").textContent, "SyntheticPublicKey");
 });
 
+test("People Cancel aborts a sealed upload in flight and says when cancellation takes effect", async (t) => {
+  let started;
+  const sending = new Promise((resolve) => { started = resolve; });
+  const p = await peoplePage(t, { view: viewOf([clientEntry({ consent: "confirmed", words: 2 })]), answers: {
+    [previewRoute]: [({ signal }) => new Promise((resolve, reject) => {
+      started(signal);
+      if (signal) signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      else setImmediate(() => resolve({ ok: true, json: async () => ({ kind: "sealed" }) }));
+    })]
+  } });
+  p.button(0, "Add journal").click();
+  const upload = vm.runInContext('uploadRunnerJournal({name: "invented.sealed.json", size: 15})', p.context);
+  const signal = await sending;
+  assert.match(p.document.querySelector("#runner-journal-status").textContent, /Importing.*Cancel stops it before the copy is named/u);
+  p.document.querySelector("#runner-journal-cancel").click();
+  assert.equal(signal?.aborted, true, "Cancel aborted the fetch");
+  await upload;
+  assert.equal(p.changes(), 0);
+});
 
-test("a sealed copy's chunked write checks cancellation before each encrypted chunk", async (t) => {
-  const home = await tempDir(t, "journal-stoppable-chunks");
-  const store = createPrivateJournalCorpusStore({ rootDir: home, caseId: CASE_A, corpusId: "synthetic-chunks", corpusKey: Buffer.alloc(32, 1) });
-  t.after(() => store.close());
-  const stopped = new Error("Synthetic Delete");
-  let checks = 0;
-  const bytes = Buffer.alloc(JOURNAL_BINARY_CHUNK_BYTES + 10, 0x61);
-  await assert.rejects(store.writeChunkedOriginal({ objectId: "synthetic-source", bytes,
-    check() { if (++checks === 2) throw stopped; }
-  }), (error) => error === stopped);
-  assert.equal(checks, 2);
-  const files = await fs.readdir(home, { recursive: true, withFileTypes: true });
-  assert.equal(files.filter((item) => item.isFile()).length, 1);
+async function pendingSealedCopy(t) {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const bytes = await sealedFor(t, s, caseId, ["Invented passage for cancellation."]);
+  const key = JSON.parse(await fs.readFile(path.join(clientJournalFolder(s.home, caseId), "copy-key.json"), "utf8"));
+  const corpusId = journalCopyCorpusId(openJournalCopy(JSON.parse(bytes), { publicKey: key.public_key, privateKey: key.private_key }));
+  const providers = await loadDevelopmentPrivateCaseProviders(s.prepared.credentialsPath);
+  t.after(() => providers.close());
+  const directory = privateJournalCorpusDirectory({ rootDir: providers.rootDir, caseId, corpusId });
+  async function assertUnmadeCopy() {
+    assert.equal((await readRunnerClients(s.home)).clients[0].journal.corpus_id, null);
+    assert.equal((await readRunnerClients(s.home)).clients[0].journal.source_sha256, undefined);
+    await assert.rejects(fs.stat(directory), { code: "ENOENT" });
+    const grant = journalStepGrant(caseId, "copy");
+    const access = createPrivateCaseAccessService({ rootDir: providers.rootDir, authorizationProvider: grant.authorizationProvider,
+      keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true });
+    const current = await access.inspectJournalCorpus(caseId, corpusId, { requiredScope: "case:read", requiredPurpose: "session_use" }, grant.authContext);
+    assert.equal(current.reference, null);
+  }
+  return { s, caseId, bytes, corpusId, directory, assertUnmadeCopy };
+}
+
+test("disconnect during sealed corpus writes removes the unpublished staging copy", { timeout: 15_000 }, async (t) => {
+  const { s, caseId, bytes, directory, assertUnmadeCopy } = await pendingSealedCopy(t);
+  const controller = new AbortController();
+  const rename = fs.rename.bind(fs);
+  let wrote = false;
+  const intercepted = t.mock.method(fs, "rename", async (from, to) => {
+    await rename(from, to);
+    if (path.dirname(to) === directory && to.endsWith(".journal-object.json")) {
+      wrote = true;
+      controller.abort();
+    }
+  });
+  try {
+    await assert.rejects(upload(s.base, caseId, "sealed", bytes, {}, { signal: controller.signal }), { name: "AbortError" });
+  } finally { intercepted.mock.restore(); }
+  assert.equal(wrote, true);
+  await assertUnmadeCopy();
+});
+
+test("disconnect just before the list rename discards the sealed import and the same file can be retried", { timeout: 15_000 }, async (t) => {
+  const { s, caseId, bytes, corpusId, directory, assertUnmadeCopy } = await pendingSealedCopy(t);
+  const controller = new AbortController();
+  const open = fs.open.bind(fs);
+  let sawStagedObjects = false;
+  const intercepted = t.mock.method(fs, "open", async (file, ...args) => {
+    const handle = await open(file, ...args);
+    if (!file.startsWith(path.join(s.home, "clients.json.")) || !file.endsWith(".tmp")) return handle;
+    let namesCopy = false;
+    return {
+      writeFile(text, ...args) {
+        namesCopy = JSON.parse(text).clients[0].journal.corpus_id === corpusId;
+        return handle.writeFile(text, ...args);
+      },
+      sync: () => handle.sync(),
+      async close() {
+        await handle.close();
+        if (!namesCopy) return;
+        sawStagedObjects = (await fs.readdir(directory)).length > 0;
+        controller.abort();
+      }
+    };
+  });
+  try {
+    await assert.rejects(upload(s.base, caseId, "sealed", bytes, {}, { signal: controller.signal }), { name: "AbortError" });
+  } finally { intercepted.mock.restore(); }
+  assert.equal(sawStagedObjects, true);
+  await assertUnmadeCopy();
+  assert.equal((await upload(s.base, caseId, "sealed", bytes)).status, 200);
+});
+
+test("reimporting the identical sealed copy clears a CLI cold test's marker created during verification", { timeout: 15_000 }, async (t) => {
+  let pause = false;
+  let entered, resume;
+  const checking = new Promise((resolve) => { entered = resolve; });
+  const gate = new Promise((resolve) => { resume = resolve; });
+  const s = await trialServer(t, { wrapStepAccess: (service) => ({ ...service, async withJournalCorpus(...args) {
+    if (pause && args[2].requiredPurpose === "session_use") {
+      pause = false;
+      entered();
+      await gate;
+    }
+    return service.withJournalCorpus(...args);
+  } }) });
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const quote = "The invented lantern is green.";
+  const bytes = await sealedFor(t, s, caseId, [quote]);
+  assert.equal((await upload(s.base, caseId, "sealed", bytes)).status, 200);
+  const { corpus_id } = (await readRunnerClients(s.home)).clients[0].journal;
+  const questionsPath = path.join(s.home, "invented-questions.json");
+  await fs.writeFile(questionsPath, JSON.stringify({ schema_version: 1, kind: "journal_cold_questions", author: "person", questions: [
+    { id: "known", question: "What color is the invented lantern?", answerable: true, evidence_quotes: [quote] },
+    { id: "unknown", question: "Who painted the invented lantern?", answerable: false, evidence_quotes: [] }
+  ] }), { mode: 0o600 });
+  const marker = path.join(clientJournalFolder(s.home, caseId), COLD_TEST_ATTEMPT_FILE);
+  pause = true;
+  const importing = upload(s.base, caseId, "sealed", bytes);
+  await checking;
+  try {
+    await assert.rejects(runClientColdTest({ home: s.home, number: 1, questionsPath, provider: "mixed",
+      workerFor: () => ({ async call({ beforeSend }) { await beforeSend(); throw new Error("Invented cold test stops here."); } }) }),
+    /Invented cold test stops here/u);
+    assert.equal(JSON.parse(await fs.readFile(marker, "utf8")).corpus_id, corpus_id, "the command wrote a marker for the same copy");
+  } finally { resume(); }
+  assert.equal((await importing).status, 200);
+  assert.equal((await readRunnerClients(s.home)).clients[0].journal.corpus_id, corpus_id);
+  await assert.rejects(fs.stat(marker), { code: "ENOENT" });
+});
+
+test("Delete stops a sealed import between its first and second encrypted chunks", { timeout: 20_000 }, async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const bytes = await sealedFor(t, s, caseId, [`Invented passage. ${" ".repeat(JOURNAL_BINARY_CHUNK_BYTES)}`]);
+  const rename = fs.rename.bind(fs);
+  const chunks = [];
+  let deletion;
+  const intercepted = t.mock.method(fs, "rename", async (from, to) => {
+    await rename(from, to);
+    if (!to.endsWith(".journal-object.json")) return;
+    const object = JSON.parse(await fs.readFile(to, "utf8"));
+    if (object.case_id !== caseId || !object.object_id.includes(":representation:")) return;
+    chunks.push(object.chunk_index);
+    if (chunks.length === 1) {
+      deletion = post(s.base, "/v1/case/delete", { caseId, confirmation: "DELETE" });
+      // The Delete route raises its guard before it waits for the current import.
+      while (!s.trial.journalSteps.deleting(caseId)) await new Promise((resolve) => setImmediate(resolve));
+    }
+  });
+  try {
+    const response = await upload(s.base, caseId, "sealed", bytes);
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).code, "RUNNER_JOURNAL_CASE_DELETED");
+    assert.deepEqual(chunks, [0]);
+  } finally {
+    intercepted.mock.restore();
+    if (deletion) assert.equal((await deletion).status, 200);
+  }
 });

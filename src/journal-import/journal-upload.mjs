@@ -1,11 +1,52 @@
 import { createHash } from "node:crypto";
-import { QUOTE_DATE_DEFAULTS, QUOTE_NUMERIC_DATE_ORDERS, firstDayOf, resolveEntryDate, splitQuoteUnits, timeOrderRun } from "./quote-index.mjs";
+import { setImmediate } from "node:timers/promises";
+import { RuntimeError } from "../core/errors.mjs";
+import { JOURNAL_GRAPH_CONTRACT } from "./contracts.mjs";
+import { QUOTE_DATE_DEFAULTS, QUOTE_NUMERIC_DATE_ORDERS, entryDateLine, firstDayOf, resolveEntryDate, splitQuoteUnits, timeOrderRun } from "./quote-index.mjs";
 
 const PAGE_BYTES = 4096;
 const PAGE_PASSAGES = 40;
 const READER_CHARACTERS = 60_000;
 const SUMMARY_BUNDLE = 12;
 const digest = (text) => createHash("sha256").update(text).digest("hex");
+// Use the source import's work-unit ceiling (its page limit) for entries and date lines.
+const SOURCE_UNIT_LIMIT = JOURNAL_GRAPH_CONTRACT.source_defaults.file_max_pages;
+// The date grammar treats horizontal spacing as a separator. Collapse runs before matching so
+// adjacent optional spaces in the date patterns cannot repeatedly backtrack over the same run.
+const uploadEntryLine = (line, options) => entryDateLine(line.replace(/[\s\p{Z}]+/gu, " "), options);
+
+async function checkInventoryBounds(sources, check) {
+  const counts = QUOTE_NUMERIC_DATE_ORDERS.map((numericOrder) => ({ numericOrder, entries: 0, dates: 0, open: false }));
+  let scanned = 0;
+  for (const source of sources) {
+    const separate = source.uncertain || source.noText || source.picture;
+    if (separate) for (const count of counts) count.open = false;
+    const { text } = source;
+    for (let start = 0; start < text.length;) {
+      const newline = text.indexOf("\n", start);
+      const end = newline < 0 ? text.length : newline;
+      const line = text.slice(start, end);
+      scanned += end - start + 1;
+      start = end + 1;
+      if (scanned >= 256 * 1024) {
+        await setImmediate();
+        check();
+        scanned = 0;
+      }
+      if (!line.trim()) continue;
+      for (const count of counts) {
+        const heading = uploadEntryLine(line, { numericOrder: count.numericOrder });
+        if (heading || !count.open) count.entries += 1;
+        if (heading && heading.kind !== "weekday") count.dates += 1;
+        count.open = true;
+        if (count.entries > SOURCE_UNIT_LIMIT || count.dates > SOURCE_UNIT_LIMIT) {
+          throw new RuntimeError("This file has too many entries or date lines to preview.", { code: "RUNNER_JOURNAL_FILE_INVALID" });
+        }
+      }
+    }
+    if (separate) for (const count of counts) count.open = false;
+  }
+}
 
 export function readingPageHoldDigests(text, passages) {
   const normalized = (value) => value.normalize("NFC").replace(/\s+/gu, " ").trim();
@@ -89,16 +130,25 @@ function entriesOf(sources, numericOrder) {
       else if (line.written) outOfOrder += 1;
     }
   }
-  const dates = entries.flatMap((item) => item.date ? [item.date] : []).sort();
+  const days = new Set();
+  let firstDate = null;
+  let lastDate = null;
+  let undatedEntries = 0;
+  for (const { date } of entries) {
+    if (!date) { undatedEntries += 1; continue; }
+    if (firstDate === null || date < firstDate) firstDate = date;
+    if (lastDate === null || date > lastDate) lastDate = date;
+    if (date.length === 10) days.add(date);
+  }
   const stats = { entries: entries.length, passages: sources.reduce((count, source) => count + source.units.length, 0),
-    undatedEntries: entries.length - dates.length, firstDate: dates[0] ?? null, lastDate: dates.at(-1) ?? null,
-    writingDays: new Set(dates.filter((date) => date.length === 10)).size,
+    undatedEntries, firstDate, lastDate, writingDays: days.size,
     ambiguousDates: entries.filter((item) => item.line?.ambiguous).length, outOfOrder };
   return { entries, stats, numericOrder };
 }
 
 function segment(sources, numericOrder) {
-  return sources.map((source) => ({ ...source, units: splitQuoteUnits({ representationId: source.representation_id, text: source.text, numericOrder }) }));
+  return sources.map((source) => ({ ...source, units: splitQuoteUnits({ representationId: source.representation_id,
+    text: source.text, numericOrder, keepFinalWhitespace: true, readEntryLine: uploadEntryLine }) }));
 }
 
 function exactEntry(entry) {
@@ -111,7 +161,7 @@ function addMore(base, current) {
   const entryDigest = (item) => digest(exactEntry(item).normalize("NFC").replace(/\s+/gu, " ").trim());
   const known = new Set(earlier.entries.map(entryDigest));
   const added = current.entries.filter((item) => !known.has(entryDigest(item)));
-  return { added, previousPassages: earlier.stats.passages, counts: { existingEntries: earlier.entries.length, newEntries: added.length,
+  return { added, previousPassages: earlier.stats.passages, counts: { existingEntries: current.entries.length - added.length, newEntries: added.length,
     earlyEntries: added.filter((item) => item.date && earlier.stats.lastDate && item.date < earlier.stats.lastDate).length } };
 }
 
@@ -124,12 +174,20 @@ function summarizeReading(pages) {
 }
 
 // Content stays private to the preview and its eventual reading. Only summary and date alternatives cross the HTTP boundary.
-export function inventoryJournalUpload(parsed, { base = null, heldBack = new Map(), questionFloor = 24 } = {}) {
+export async function inventoryJournalUpload(parsed, { base = null, heldBack = new Map(), questionFloor = 24, check = () => {} } = {}) {
   const pdf = parsed.source.format === "pdf";
-  const sources = sourcesOf(parsed).map((source) => ({ ...source, bytes: Buffer.from(source.text, "utf8") }));
+  const sourceText = sourcesOf(parsed);
   const readings = {};
   const dateOrders = {};
+  await checkInventoryBounds(sourceText, check);
+  if (base) await checkInventoryBounds(base.sources, check);
+  check();
+  const sources = sourceText.map((source) => ({ ...source, bytes: Buffer.from(source.text, "utf8") }));
   for (const numericOrder of QUOTE_NUMERIC_DATE_ORDERS) {
+    if (numericOrder !== QUOTE_NUMERIC_DATE_ORDERS[0]) {
+      await setImmediate();
+      check();
+    }
     const segmented = segment(sources, numericOrder);
     const current = entriesOf(segmented, numericOrder);
     const comparison = base ? addMore(base, current) : null;

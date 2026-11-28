@@ -435,6 +435,7 @@ async function readRunnerBytes(req, res, limit, signal) {
       req.off("data", onData);
       req.off("end", onEnd);
       req.off("close", onClose);
+      req.off("error", onClose);
       signal?.removeEventListener("abort", onAbort);
       finish(value);
     };
@@ -451,7 +452,7 @@ async function readRunnerBytes(req, res, limit, signal) {
       res.setHeader("connection", "close");
       settle(reject, signal.reason);
     };
-    req.once("error", () => onClose());
+    req.once("error", onClose);
     req.once("close", onClose);
     req.once("end", onEnd);
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -759,8 +760,24 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           }
           const caseId = readCaseId(req.headers["x-runner-case"]);
           const kind = req.headers["x-runner-journal-kind"];
-          const result = await steps.preview({ caseId, kind, readBytes: (signal) => readRunnerBytes(req, res, JOURNAL_UPLOAD_LIMIT, signal) });
-          return send(res, 200, result);
+          const request = new AbortController();
+          // The response's close also catches a disconnect after Node has received the entire upload.
+          const disconnect = () => {
+            if (!res.writableFinished) request.abort(supervisorError("RUNNER_JOURNAL_UPLOAD_CANCELLED", "The journal upload was cancelled."));
+          };
+          res.once("close", disconnect);
+          if (res.destroyed) disconnect();
+          try {
+            const result = await steps.preview({ caseId, kind, signal: request.signal,
+              readBytes: (signal) => readRunnerBytes(req, res, JOURNAL_UPLOAD_LIMIT, signal) });
+            if (!res.destroyed) return send(res, 200, result);
+            return;
+          } catch (error) {
+            if (!request.signal.aborted) throw error;
+            return;
+          } finally {
+            res.off("close", disconnect);
+          }
         }
         const input = await readRunnerControlBody(req, res);
         if (url.pathname === "/v1/runner/people/add") {

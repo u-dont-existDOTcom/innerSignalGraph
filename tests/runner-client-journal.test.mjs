@@ -639,7 +639,8 @@ async function deletingPage(t, base, choice, { lost = false } = {}) {
     ...Object.fromEntries(["setBusy", "keepRunnerBucket", "syncRunnerNewConversation", "showRunnerResume", "setRunnerKeptPlanStatus", "syncSpeechPlaybackControls", "saveState", "renderTherapy",
       "renderCaseState", "renderHandoffStatus"].map((name) => [name, nothing]))
   });
-  vm.runInContext([between("// runner-trial-page:start", "// runner-trial-page:end"), between("function emptyPageState()", "function loadState()"), between("function clearDeletedCase()", '$("#clear-therapy").addEventListener')].join("\n"), context);
+  vm.runInContext([between("// runner-trial-page:start", "// runner-trial-page:end"), between("// runner-people:start", "// runner-people:end"),
+    between("function emptyPageState()", "function loadState()"), between("function clearDeletedCase()", '$("#clear-therapy").addEventListener')].join("\n"), context);
   return { state, said, answers, press: () => pressed(), shown: () => JSON.parse(JSON.stringify(state.therapy)).map((entry) => entry.content) };
 }
 

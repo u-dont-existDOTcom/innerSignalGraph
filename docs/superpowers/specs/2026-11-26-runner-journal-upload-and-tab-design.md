@@ -389,7 +389,7 @@ export ("Key for a copy from the server"). So neither `--copy-key` nor `--import
 again: 1b is about an uploaded file, and a server copy is the server's published generation as it was built there, which the order
 leaves as it is; so it needs no reading, and a consent in version 1's words is enough for it, as today.
 
-As built (pull request 3, stage 2): a sealed server copy goes straight through the checked import on the upload route and returns counts; the file preview stays separate. Restart and Stop wait during the sealed import.
+As built (pull request 3, stage 2): a sealed server copy goes through the checked import on the upload route and returns counts. Restart and Stop wait during the import. Cancel disconnects the upload. Before the client list is renamed, the server checks for that disconnect and removes a fresh unnamed corpus it wrote for the cancelled import. Naming takes the trial lock in the same hold as clearing the old cold-test receipt and marker.
 
 **4.5 What is shown before anything is kept.** The file is parsed in the child process (no network, no file read beyond its code, and
 no write at all). In the server's memory its text is then cut by the quote index's own segmentation (`splitQuoteUnits`), its date
@@ -414,7 +414,9 @@ Its answer holds numbers and dates only:
   a half a page (a guess, not a measure; the reading's progress shows its own pace);
 - "Nothing is kept until you press Read it and copy it in. This step sends nothing anywhere."
 
-As built (pull request 3, stage 2): a ready preview is held for 15 minutes from its creation and the three slots include uploads still being processed. A replacement takes the previous ready preview's slot. The page shows the date order and keeps “Read it and copy it in” disabled with “Comes with the next build”.
+As built (pull request 3, stage 2): the preview gives the child bytes over IPC. All three child formats can read `parser-child.mjs`, `network-guard.mjs`, and their own adapter in `src/journal-import/parsers/`. The Word child can also read `src/core/zip.mjs`. The PDF child can also read `node_modules/` for PDF.js and its dependencies. The text and Markdown child reads only the two shared files and `text-adapter.mjs`. The parser's file-path caller also grants its one input file. Node permissions give all three children no file write grant. The network guard blocks the Node network module imports, `fetch` and `WebSocket`.
+
+The preview caps entries and date lines at the source import's 20,000-page ceiling and yields between the two date readings. A ready preview is held for 15 minutes from its creation. The three slots include uploads in progress, and a replacement takes the previous ready preview's slot. The page shows the date order and keeps “Read it and copy it in” disabled with “Comes with the next build”.
 
 **4.6 The reading (i81 1b).** "Read it and copy it in" starts it, once the page has said again what goes where, while the preview is
 live and under a journal consent in version 2's words, read again under the trial folder's lock.

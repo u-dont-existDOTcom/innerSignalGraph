@@ -39,6 +39,10 @@ function documentText(xml) {
   };
   const close = () => {
     const frame = stack.pop();
+    if (frame.removedRow) {
+      parts.length = frame.rowStart;
+      paragraph = frame.rowParagraph;
+    }
     if (!frame.skip && frame.word && (frame.local === "p" || frame.local === "tc")) paragraph = true;
   };
   while (cursor < xml.length) {
@@ -91,9 +95,18 @@ function documentText(xml) {
     if (isBody && body) return invalid();
     body ||= isBody;
     const inBody = isBody || parent?.inBody;
+    const row = stack.at(-2);
+    if (word && (local === "del" || local === "moveFrom") && parent?.word && parent.local === "trPr" && row?.word && row.local === "tr") {
+      row.removedRow = true;
+      row.skip = true;
+    }
     const skip = parent?.skip || (word && OMITTED.has(local)) || (uri === COMPATIBILITY && local === "Fallback");
     const frame = { name, local, word, inBody, inText: inBody && word && local === "t", skip: !inBody && stack.length > 0 || skip,
       namespace: (key) => namespaces.get(key) ?? parent?.namespace(key) };
+    if (word && local === "tr") {
+      frame.rowStart = parts.length;
+      frame.rowParagraph = paragraph;
+    }
     if (!frame.skip && inBody && word) {
       if (local === "tab") write("\t");
       if (local === "br" || local === "cr") write("\n");

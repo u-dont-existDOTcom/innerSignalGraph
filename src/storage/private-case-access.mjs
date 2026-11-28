@@ -533,6 +533,9 @@ export function createPrivateCaseAccessService({
     async tombstoneJournalCorpus(caseId, input, authContext) {
       return withStore(caseId, authContext, PRIVATE_CASE_SCOPES.WRITE, (store) => store.tombstoneJournalCorpus(caseId, input), PRIVATE_JOURNAL_PURPOSES.DELETE);
     },
+    async discardUnnamedJournalCopy(caseId, input, authContext) {
+      return withStore(caseId, authContext, PRIVATE_CASE_SCOPES.WRITE, (store) => store.discardUnnamedJournalCopy(caseId, input), PRIVATE_JOURNAL_PURPOSES.DELETE);
+    },
     async withJournalCorpus(caseId, corpusId, { requiredScope = PRIVATE_CASE_SCOPES.READ, requiredPurpose = PRIVATE_JOURNAL_PURPOSES.ORGANIZE_SEARCH } = {}, operation, authContext) {
       if (typeof operation !== "function") throw new ValidationError("Journal corpus operation must be a function.");
       return withStore(caseId, authContext, requiredScope, async (caseStore, authorization) => {

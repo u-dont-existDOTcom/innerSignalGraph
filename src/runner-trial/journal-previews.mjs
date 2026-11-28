@@ -2,11 +2,6 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
-import { importJournalCopy, journalCopyCorpusId, journalCopySourceDigest, openJournalCopy, parseSealedJournalCopy,
-  readJournalUploadBase } from "../journal-import/journal-copy.mjs";
-import { inventoryJournalUpload } from "../journal-import/journal-upload.mjs";
-import { parseSourceFile } from "../journal-import/parsers/index.mjs";
-import { COLD_QUESTIONS_TOOL } from "./cold-questions.mjs";
 import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, clientJournalFolder, journalConsentCurrent,
   readReadingHeldBack, readRunnerClients, runnerListEntry, syncFolder, writeRunnerClients } from "./clients.mjs";
 import { ensureJournalCopyKeyLocked, readJournalCopyKey } from "./journal-server-copy.mjs";
@@ -42,6 +37,7 @@ export const JOURNAL_UPLOAD_STATUS = Object.freeze({
   RUNNER_JOURNAL_CONSENT_WORDS: 409,
   RUNNER_JOURNAL_PREVIEWS_FULL: 409,
   RUNNER_JOURNAL_UPLOAD_BUSY: 409,
+  RUNNER_JOURNAL_UPLOAD_CANCELLED: 409,
   RUNNER_JOURNAL_FILE_OTHER_CASE: 409,
   RUNNER_JOURNAL_BASE_CHANGED: 409,
   RUNNER_JOURNAL_BASE_SERVER: 409,
@@ -66,10 +62,10 @@ function sniff(bytes, kind) {
   const pdf = bytes.subarray(0, 5).equals(Buffer.from("%PDF-"));
   const zip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4B &&
     [0x0403, 0x0605, 0x0807].includes(bytes.readUInt16LE(2));
-  const sealedMarker = Buffer.from('"runner_journal_copy_sealed"');
   let sealed = false;
-  if (kind === "text" && bytes.includes(sealedMarker)) {
-    try { parseSealedJournalCopy(bytes.toString("utf8")); sealed = true; } catch { /* plain text or ordinary JSON */ }
+  if (kind === "text") {
+    try { sealed = JSON.parse(new TextDecoder().decode(bytes))?.kind === "runner_journal_copy_sealed"; }
+    catch { /* plain text */ }
   }
   if ((kind === "pdf" && !pdf) || (kind === "docx" && !zip)
     || (kind === "text" && (pdf || zip || sealed || bytes.includes(0)))) {
@@ -81,7 +77,8 @@ const entries = (list) => [...list.clients, ...(list.own_journal ? [{ case_id: l
 const newest = (entry) => entry.journal.pending_corpus_id ?? entry.journal.corpus_id;
 
 export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, track, inQueue, check, grantFor,
-  createStepAccess, parseFile = parseSourceFile, runCopy = (operation) => operation(), now = Date.now }) {
+  createStepAccess, parseFile = async (input) => (await import("../journal-import/parsers/index.mjs")).parseSourceFile(input),
+  runCopy = (operation) => operation(), now = Date.now }) {
   const slots = new Map();
   const active = new Set();
 
@@ -121,7 +118,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     if (found.kind === "own") list.own_journal = { case_id: found.entry.case_id, ...journal };
     else found.entry.journal = journal;
     guard();
-    return writeRunnerClients(trialDir, list);
+    return writeRunnerClients(trialDir, list, { check: guard });
   }
 
   function access(ticket, step, guard) {
@@ -131,7 +128,9 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     return { caseAccessService: createStepAccess(grant.authorizationProvider), authContext: grant.authContext };
   }
 
-  async function importSealed(ticket, bytes, guard) {
+  async function importSealed(ticket, bytes, guard, requestSignal) {
+    const { importJournalCopy, journalCopyCorpusId, journalCopySourceDigest, openJournalCopy, parseSealedJournalCopy } =
+      await import("../journal-import/journal-copy.mjs");
     let sealed;
     try { sealed = parseSealedJournalCopy(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
     catch { throw error("RUNNER_COPY_INVALID", "These bytes aren't a .sealed.json copy from the server."); }
@@ -152,7 +151,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
       const state = await permitted(ticket, "sealed", guard);
       return operation(state);
     }, { lock: true });
-    const alreadyNamed = await locked(async ({ list, found }) => {
+    function checkSource({ list, found }) {
       if (entries(list).some((person) => person.case_id !== ticket.caseId && person.journal.source_sha256 === source)) {
         throw error("RUNNER_COPY_SOURCE_IN_USE", "This server journal was already copied for another person, or a copy of it was begun.");
       }
@@ -160,17 +159,19 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
       if (journal.source_sha256 && journal.source_sha256 !== source) {
         throw error("RUNNER_COPY_SOURCE_CHANGED", "This person's copies come from another server case. Delete their case first to import from a different one.");
       }
-      if (!journal.source_sha256) await updateJournal(list, found, { ...journal, source_sha256: source }, guard);
-      const folder = clientJournalFolder(trialDir, ticket.caseId);
+    }
+    const folder = clientJournalFolder(trialDir, ticket.caseId);
+    async function clearColdTest() {
       for (const name of [COLD_TEST_RECEIPT_FILE, COLD_TEST_ATTEMPT_FILE]) {
         guard();
         await fs.unlink(path.join(folder, name)).catch((failure) => { if (failure?.code !== "ENOENT") throw failure; });
       }
-      guard();
       await syncFolder(folder);
-      return journal.corpus_id === corpusId;
-    });
+    }
 
+    const stagingManifest = `sealed-import-${randomBytes(16).toString("hex")}`;
+    let reserved;
+    let created;
     let publication;
     const protectedStore = {
       inspectJournalCorpus(...args) {
@@ -178,13 +179,20 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
         return caseAccessService.inspectJournalCorpus(...args);
       },
       createJournalCorpus(...args) {
-        return locked(() => { guard(); return caseAccessService.createJournalCorpus(...args); });
+        return locked(async (state) => {
+          checkSource(state);
+          guard();
+          created = await caseAccessService.createJournalCorpus(...args);
+          return created;
+        });
       },
       publishJournalGeneration(...args) {
-        return locked(async () => {
+        return locked(async (state) => {
+          checkSource(state);
           guard();
-          publication = await caseAccessService.publishJournalGeneration(...args);
-          return publication;
+          const published = await caseAccessService.publishJournalGeneration(...args);
+          publication = { ...published, manifestObjectId: args[1].manifestObjectId };
+          return published;
         });
       },
       withJournalCorpus(caseId, id, options, operation, context) {
@@ -201,25 +209,59 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     };
 
     try {
-      const imported = await importJournalCopy({ caseAccessService: protectedStore, caseId: ticket.caseId, corpusId, authContext, bundle, check: guard });
-      await locked(async ({ list, found }) => {
-        await updateJournal(list, found, { ...found.entry.journal, corpus_id: imported.corpus_id }, guard);
+      await locked(async (state) => {
+        checkSource(state);
+        const { list, found } = state;
+        const journal = found.entry.journal;
+        if (!journal.source_sha256) {
+          reserved = { corpusId: journal.corpus_id, pendingId: journal.pending_corpus_id };
+          await updateJournal(list, found, { ...journal, source_sha256: source }, guard);
+        }
+        await clearColdTest();
+      });
+      const imported = await importJournalCopy({ caseAccessService: protectedStore, caseId: ticket.caseId, corpusId, authContext, bundle, check: guard, stagingManifest });
+      await locked(async (state) => {
+        checkSource(state);
+        const { list, found } = state;
+        // The CLI cold test takes this same lock to start and finish. Invalidate its files in the
+        // naming hold, including when this import has the same corpus ID as the previous one.
+        await clearColdTest();
+        await updateJournal(list, found, { ...found.entry.journal, source_sha256: source, corpus_id: imported.corpus_id }, guard);
       });
       return { kind: "sealed", records: imported.records_verified, passages: imported.passages_verified };
     } catch (failure) {
-      // Delete will remove the publication itself. On another failure, retire a publication the list did not name.
-      if (publication && !alreadyNamed) {
+      // Delete owns its cleanup. A disconnected request rolls back its new corpus; other failures
+      // retire any publication that the list did not name.
+      const cancelled = requestSignal?.aborted;
+      if (cancelled ? reserved || created : publication) {
         try {
           check(ticket);
           await inQueue(ticket, async () => {
-            const found = runnerListEntry(await readRunnerClients(trialDir), ticket.caseId, { ownCaseId });
-            if (found?.entry.journal.corpus_id === corpusId) return;
-            const tombstone = access(ticket, "tombstone", () => check(ticket));
-            check(ticket);
-            await tombstone.caseAccessService.tombstoneJournalCorpus(ticket.caseId, {
-              corpusId, expectedGeneration: publication.active_generation, expectedEpoch: publication.visibility_epoch,
-              tombstoneId: `sealed-import-${randomBytes(16).toString("hex")}`
-            }, tombstone.authContext);
+            const list = await readRunnerClients(trialDir);
+            const found = runnerListEntry(list, ticket.caseId, { ownCaseId });
+            const journal = found?.entry.journal;
+            if ([journal?.corpus_id, journal?.pending_corpus_id].includes(corpusId)) return;
+            const stillPresent = () => check(ticket);
+            if (created) {
+              const tombstone = access(ticket, "tombstone", stillPresent);
+              if (cancelled) {
+                const reference = publication ?? created.reference;
+                await tombstone.caseAccessService.discardUnnamedJournalCopy(ticket.caseId, {
+                  corpusId, expectedGeneration: reference.active_generation, expectedEpoch: reference.visibility_epoch,
+                  expectedManifest: publication?.manifestObjectId ?? stagingManifest
+                }, tombstone.authContext);
+              } else {
+                await tombstone.caseAccessService.tombstoneJournalCorpus(ticket.caseId, {
+                  corpusId, expectedGeneration: publication.active_generation, expectedEpoch: publication.visibility_epoch, tombstoneId: stagingManifest
+                }, tombstone.authContext);
+              }
+            }
+            if (cancelled && reserved && journal?.source_sha256 === source
+              && journal.corpus_id === reserved.corpusId && journal.pending_corpus_id === reserved.pendingId) {
+              const restored = { ...journal };
+              delete restored.source_sha256;
+              await updateJournal(list, found, restored, stillPresent);
+            }
           }, { lock: true });
         } catch { /* kept inaccessible by the list, or removed by Delete */ }
       }
@@ -227,13 +269,14 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     }
   }
 
-  async function preview({ caseId, kind, readBytes }) {
+  async function preview({ caseId, kind, readBytes, signal }) {
     checkKind(kind);
     const ticket = admit(caseId);
     const controller = new AbortController();
+    const uploadSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
     const slot = { controller, preview: null, expires: 0, timer: null };
     let admitted = false;
-    const guard = () => { check(ticket); controller.signal.throwIfAborted(); };
+    const guard = () => { check(ticket); uploadSignal.throwIfAborted(); };
     try {
       return await track(ticket, async () => {
         const expected = kind === "sealed" ? "sealed" : "file";
@@ -251,11 +294,11 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
           throw error("RUNNER_JOURNAL_BASE_SERVER", "Bring this server journal up to date with a newer sealed copy from the server.");
         }
         guard();
-        const bytes = await readBytes(controller.signal);
+        const bytes = await readBytes(uploadSignal);
         guard();
         if (bytes.length > JOURNAL_UPLOAD_LIMIT) throw error("RUNNER_JOURNAL_FILE_INVALID", FILE_ERRORS.SOURCE_BYTE_LIMIT_EXCEEDED);
         if (kind === "sealed") {
-          try { return await runCopy(() => importSealed(ticket, bytes, guard)); }
+          try { return await runCopy(() => importSealed(ticket, bytes, guard, signal)); }
           catch (failure) {
             if (failure?.code === "RUNNER_CLOSING" || Object.hasOwn(JOURNAL_UPLOAD_STATUS, failure?.code) || /^RUNNER_(FOLDER|JOURNAL_CASE)_/u.test(failure?.code ?? "")) throw failure;
             throw error("RUNNER_COPY_IMPORT_FAILED", "The server copy couldn't be imported. Try the same copy again or export a new one.");
@@ -277,7 +320,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
         guard();
         let parsed;
         try {
-          parsed = await parseFile({ inputBytes: bytes, format: kind, byteLimit: JOURNAL_UPLOAD_LIMIT, signal: controller.signal });
+          parsed = await parseFile({ inputBytes: bytes, format: kind, byteLimit: JOURNAL_UPLOAD_LIMIT, signal: uploadSignal });
         } catch (failure) {
           guard();
           throw error("RUNNER_JOURNAL_FILE_INVALID", Object.hasOwn(FILE_ERRORS, failure?.code) ? FILE_ERRORS[failure.code] : "This file couldn't be read.");
@@ -292,9 +335,14 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
         }
         guard();
         const heldBack = await readReadingHeldBack(trialDir, caseId);
-        const base = basis && await readJournalUploadBase({ ...access(ticket, "preview", guard), caseId, corpusId: basis, check: guard });
+        const base = basis && await (await import("../journal-import/journal-copy.mjs")).readJournalUploadBase({
+          ...access(ticket, "preview", guard), caseId, corpusId: basis, check: guard });
         guard();
-        const inventory = inventoryJournalUpload(parsed, { base, heldBack, questionFloor: COLD_QUESTIONS_TOOL.floor });
+        const [{ inventoryJournalUpload }, { COLD_QUESTIONS_TOOL }] = await Promise.all([
+          import("../journal-import/journal-upload.mjs"), import("./cold-questions.mjs")
+        ]);
+        guard();
+        const inventory = await inventoryJournalUpload(parsed, { base, heldBack, questionFloor: COLD_QUESTIONS_TOOL.floor, check: guard });
         if (!PARTITION_ORDER.some((order) => inventory.summary.dateOrders[order].passages)) {
           throw error("RUNNER_JOURNAL_FILE_INVALID", "This file has no passages to preview.");
         }

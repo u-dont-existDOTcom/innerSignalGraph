@@ -2,10 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import childProcess from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import { deflateRawSync } from "node:zlib";
 import { createStoredZip, readZipEntries } from "../src/core/zip.mjs";
 import { inventoryJournalUpload, readingPageHoldDigests } from "../src/journal-import/journal-upload.mjs";
+import { timeOrderRun } from "../src/journal-import/quote-index.mjs";
 import { parseSourceFile, sourceFormatForPath } from "../src/journal-import/parsers/index.mjs";
 import { inventedParagraphs } from "./helpers/invented-journal.mjs";
 
@@ -41,12 +45,88 @@ test("the permission-restricted Word child reads the main document paragraphs, v
   assert.equal(parsed.representations[0].text, text);
   assert.equal(parsed.representations[0].sha256, sha256(text));
   assert.equal(parsed.parser.isolation.node_permission_model, true);
-  assert.equal(parsed.parser.isolation.network_modules_blocked, true);
   assert.doesNotMatch(JSON.stringify(parsed), /Planted/u);
 
   // Namespace resolution also accepts a Word document whose generator uses another prefix.
   const renamed = await parse(wordZip(wordXml("<w:p><w:t>Invented</w:t></w:p>").replaceAll("w:", "different:").replace("xmlns:w=", "xmlns:different=")), "docx");
   assert.equal(renamed.representations[0].text, "Invented");
+});
+
+const wordCell = (content) => `<w:tc><w:p>${content}</w:p></w:tc>`;
+const wordRun = (content) => `<w:r><w:t>${content}</w:t></w:r>`;
+for (const [name, rows, visible] of [
+  ["a deleted row", `<w:tr><w:trPr><w:del/></w:trPr>${wordCell(wordRun("hidden"))}</w:tr>`, ""],
+  ["a moved-from row", `<w:tr>${wordCell(wordRun("hidden"))}<w:trPr><w:moveFrom/></w:trPr></w:tr>`, ""],
+  ["a wrapped moved-from row", `<w:moveFrom><w:tr>${wordCell(wordRun("hidden"))}</w:tr></w:moveFrom>`, ""],
+  ["deleted cell content", `<w:tr>${wordCell(`<w:del>${wordRun("hidden")}</w:del>${wordRun("visible")}`)}</w:tr>`, "\n\nvisible"],
+  ["moved-from cell content", `<w:tr>${wordCell(`<w:moveFrom>${wordRun("hidden")}</w:moveFrom>${wordRun("visible")}`)}</w:tr>`, "\n\nvisible"],
+  ["inserted and moved-in rows", `<w:tr><w:trPr><w:ins/></w:trPr>${wordCell(wordRun("inserted"))}</w:tr>
+    <w:moveTo><w:tr><w:trPr><w:moveTo/></w:trPr>${wordCell(wordRun("moved in"))}</w:tr></w:moveTo>`, "\n\ninserted\n\nmoved in"]
+]) {
+  test(`Word's table shows the correct text for ${name}`, async () => {
+    const parsed = await parse(wordZip(wordXml(`<w:p>${wordRun("Before")}</w:p><w:tbl>${rows}</w:tbl><w:p>${wordRun("After")}</w:p>`)), "docx");
+    assert.equal(parsed.representations[0].text, `Before${visible}\n\nAfter`);
+  });
+}
+
+test("ZIP checks local names and methods even for entries skipped during selective extraction", async () => {
+  const xml = wordXml("<w:p><w:t>Invented words.</w:t></w:p>");
+  const makeZip = () => wordZip(xml, entry("word/comments.xml", "Ancillary"));
+  const unrelated = 30 + DOC.length + Buffer.byteLength(xml);
+  for (const [offset, value, error] of [
+    [30, 0x78, /local file name/u],
+    [8, 8, /local compression method/u],
+    [unrelated + 30, 0x78, /local file name/u],
+    [unrelated + 8, 8, /local compression method/u]
+  ]) {
+    const bytes = makeZip();
+    bytes[offset] = value;
+    assert.throws(() => readZipEntries(bytes, { includeEntry: (name) => name === DOC }), error);
+    await assert.rejects(parse(bytes, "docx"), { code: "DOCX_INVALID" });
+  }
+});
+
+test("the running Word and text children can read their own modules only, and reject network modules and fetch", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "journal-parser-probe-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const fork = childProcess.fork;
+  let format;
+  childProcess.fork = (module, args, options) => {
+    const probe = path.join(directory, `${format}.mjs`);
+    return fork(probe, args, { ...options, execArgv: [...options.execArgv, `--allow-fs-read=${probe}`] });
+  };
+  syncBuiltinESMExports();
+  try {
+    for (format of ["docx", "text"]) {
+      const parsers = new URL("../src/journal-import/parsers/", import.meta.url);
+      const file = (name) => JSON.stringify(new URL(name, parsers).href);
+      await fs.writeFile(path.join(directory, `${format}.mjs`), `
+        import ${file("parser-child.mjs")};
+        import { readFileSync } from "node:fs";
+        import assert from "node:assert/strict";
+        try {
+          const read = (url) => readFileSync(new URL(url));
+          assert.ok(read(${file(`${format}-adapter.mjs`)}).length);
+          assert.ok(read(${file("network-guard.mjs")}).length);
+          for (const denied of [${file("pdfjs-adapter.mjs")}, ${file("../../../node_modules/pdfjs-dist/package.json")},
+              ${file("../../../package.json")}${format === "text" ? `, ${file("../../core/zip.mjs")}` : ""}]) {
+            assert.throws(() => read(denied), { code: "ERR_ACCESS_DENIED" });
+          }
+          ${format === "docx" ? `assert.ok(read(${file("../../core/zip.mjs")}).length);` : ""}
+          await assert.rejects(import("node:https"), /PARSER_NETWORK_MODULE_BLOCKED/);
+          assert.throws(() => fetch(), /PARSER_NETWORK_ACCESS_BLOCKED/);
+        } catch (error) {
+          await process.send({ ok: false, error: { code: "SANDBOX_PROBE_FAILED" } });
+          process.exit(1);
+        }
+      `);
+      const input = format === "docx" ? wordZip(wordXml(`<w:p>${wordRun("Invented")}</w:p>`)) : Buffer.from("Invented");
+      assert.equal((await parse(input, format)).representations[0].text, "Invented");
+    }
+  } finally {
+    childProcess.fork = fork;
+    syncBuiltinESMExports();
+  }
 });
 
 function deflatedDocument(text, declaredSize = Buffer.byteLength(text)) {
@@ -122,7 +202,7 @@ function syntheticPdf() {
 
 test("PDF keeps each native page once and counts empty, pictured and uncertain pages without carrying dates across them", async () => {
   const parsed = await parse(syntheticPdf(), "pdf");
-  const { summary, readings } = inventoryJournalUpload(parsed);
+  const { summary, readings } = await inventoryJournalUpload(parsed);
   assert.deepEqual(summary.pdf, { pages: 4, pagesWithoutText: 1, pagesWithPictures: 1, uncertainOrderPages: 1 });
   assert.deepEqual(readings.month_first.map((page) => [page.pageNumber, page.unavailable, page.uncertain]), [
     [1, null, false], [2, "source_unavailable", false], [3, "visual_pending", false], [4, null, true]
@@ -137,7 +217,7 @@ test("text reading cuts only between passages, respects bytes, passage and last-
   const text = "\uFEFF" + paragraphs.join("\n\n");
   const parsed = await parse(Buffer.from(text), "text");
   const refusal = readingPageHoldDigests(paragraphs[0], [paragraphs[0]])[0];
-  const { summary, readings } = inventoryJournalUpload(parsed, { heldBack: new Map([[refusal, "tool_refused"]]) });
+  const { summary, readings } = await inventoryJournalUpload(parsed, { heldBack: new Map([[refusal, "tool_refused"]]) });
   const pages = readings.month_first;
   assert.equal(pages[0].text.startsWith("\uFEFF"), true);
   assert.ok(pages.length > 1);
@@ -146,11 +226,11 @@ test("text reading cuts only between passages, respects bytes, passage and last-
   assert.equal(pages[0].heldBack, "tool_refused");
   assert.equal(summary.dateOrders.month_first.questionFloorMet, true);
   assert.equal(summary.dateOrders.month_first.reading.heldBackPages, 1);
-  const short = inventoryJournalUpload(await parse(Buffer.from("A tiny invented journal."), "text"));
+  const short = await inventoryJournalUpload(await parse(Buffer.from("A tiny invented journal."), "text"));
   assert.equal(short.summary.dateOrders.month_first.questionFloorMet, false);
 
   const headings = Array.from({ length: 65 }, (_, index) => `## 2020-01-${String(index % 28 + 1).padStart(2, "0")}`);
-  const headingPages = inventoryJournalUpload(await parse(Buffer.from(headings.join("\n\n")), "text")).readings.month_first;
+  const headingPages = (await inventoryJournalUpload(await parse(Buffer.from(headings.join("\n\n")), "text"))).readings.month_first;
   assert.ok(headingPages.length >= 2);
   assert.ok(headingPages.every((page) => page.text.split("\n\n").length <= 40));
   assert.ok(headingPages[0].text.split("\n\n").length < 40, "a date in the last quarter causes an earlier cut");
@@ -164,10 +244,48 @@ test("Add more counts whole entries across pages, compares normalized copies, an
   ] };
   const text = "Date: January 1, 2020\n\nInvented cafe\u0301   continued.\n\nDate: February 5, 2020\n\nNew early text.\n\nDate: June 1, 2020\n\nNew late text.";
   const parsed = await parse(Buffer.from(text), "text");
-  const { summary, readings } = inventoryJournalUpload(parsed, { base });
-  assert.deepEqual(summary.dateOrders.month_first.addMore, { existingEntries: 2, newEntries: 2, earlyEntries: 1 });
+  const { summary, readings } = await inventoryJournalUpload(parsed, { base });
+  assert.deepEqual(summary.dateOrders.month_first.addMore, { existingEntries: 1, newEntries: 2, earlyEntries: 1 });
   assert.doesNotMatch(readings.month_first[0].text, /cafe|continued/u);
   assert.match(readings.month_first[0].text, /New early text[\s\S]+New late text/u);
+});
+
+test("the second date reading yields to scheduled server work even for a small preview", async () => {
+  const parsed = await parse(Buffer.from("3/4/2020\n\nAn invented passage."), "text");
+  let otherWork = false;
+  const scheduled = new Promise((resolve) => setImmediate(() => { otherWork = true; resolve(); }));
+  try {
+    const inventory = await inventoryJournalUpload(parsed);
+    assert.equal(otherWork, true);
+    assert.equal(inventory.summary.dateOrders.month_first.firstDate, "2020-03-04");
+    assert.equal(inventory.summary.dateOrders.day_first.firstDate, "2020-04-03");
+  } finally { await scheduled; }
+});
+
+test("long spacing in a source line cannot stall the preview's date reader", () => {
+  const result = childProcess.spawnSync(process.execPath, ["--input-type=module", "--eval", `
+    import assert from "node:assert/strict";
+    import { inventoryJournalUpload } from "./src/journal-import/journal-upload.mjs";
+    const padding = " ".repeat(40_000);
+    const text = padding + "Invented prologue.\\n\\n" + padding + "3/4/2020\\n\\nInvented dated passage.";
+    const parsed = { source: { format: "text", byte_length: Buffer.byteLength(text) },
+      representations: [{ representation_id: "invented:spacing", text }], pages: [] };
+    const { summary } = await inventoryJournalUpload(parsed);
+    assert.equal(summary.dateOrders.month_first.firstDate, "2020-03-04");
+    assert.equal(summary.dateOrders.month_first.entries, 2);
+  `], { cwd: new URL("..", import.meta.url), encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL" });
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+});
+
+test("the date reader reconstructs its retained run without inserting at the front of an array", () => {
+  const front = Array.prototype.unshift;
+  Array.prototype.unshift = () => assert.fail("rebuilding the date run must not shift its suffix");
+  let result;
+  try {
+    result = timeOrderRun(Array.from({ length: 1_000 }, () => ({ day: "2020-04-03", written: { precision: "day" } })));
+  } finally { Array.prototype.unshift = front; }
+  assert.equal(result.kept.size, 1_000);
+  assert.deepEqual([...result.kept].slice(0, 3), [0, 1, 2]);
 });
 
 test("the real parser child is killed on abort and its invocation allows no write", async () => {
@@ -223,7 +341,7 @@ test("file preview inventory works with generation, graph and word-list builders
     const text = "Date: 17 May 2020\\n\\nAn invented passage in a local preview.";
     const parsed = { source: { format: "text", byte_length: Buffer.byteLength(text) },
       representations: [{ representation_id: "invented:preview", text }], pages: [] };
-    const inventory = inventoryJournalUpload(parsed);
+    const inventory = await inventoryJournalUpload(parsed);
     if (inventory.summary.dateOrders.month_first.entries !== 1) throw Error("Preview didn't run");
   `], { cwd: new URL("..", import.meta.url), encoding: "utf8", timeout: 5000 });
   assert.equal(result.status, 0, result.stderr);

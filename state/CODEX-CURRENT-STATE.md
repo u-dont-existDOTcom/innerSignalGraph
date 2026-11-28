@@ -11,6 +11,7 @@ Therapy skill 0.2.9 was released on `stable` at `4ee14ebd9` (pull request 251; b
 - The People tab accepts PDF, UTF-8 text or Markdown, Word, and sealed server copies. The file preview is local and in memory for at most 15 minutes. Sealed imports reuse the checked import under a one-time grant and need a cold-test pass before session use. Design 4.4–4.5 and the stage 2 plan set the limits.
 - Resume in `src/runner-trial/journal-previews.mjs` and `src/journal-import/journal-upload.mjs`. Stage 3 owns the file reading and copy. Claim a live preview under the case queue and folder lock with consent and basis rechecked before persisting it. Keep `journal.uploads` as the committed source-byte digests.
 - Targeted evidence is in `tests/runner-journal-steps.test.mjs` and `tests/runner-journal-upload.test.mjs`. The checkout is for the Claude review of draft pull request 256.
+- Fix round 1 preserves existing quote identities, excludes removed Word rows, bounds local previews, and checks a sealed upload's connection before naming its copy. The naming hold also clears the CLI cold-test files again. The local stage 2 report records the targeted gate and mutation results.
 
 ## Runner trial: the journal steps up to a first copy, stage 1 of 3 (people, consent in version 2's words, withdraw) — 28 November 2026 (branch `claude/runner-journal-steps-20261128`, draft pull request into `main` at `4ef61443c`; not merged)
 

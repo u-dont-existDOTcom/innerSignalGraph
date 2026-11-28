@@ -174,6 +174,28 @@ const page = (text, number, parseStatus = "readable") => ({ representation_id: `
 const build = (pages, dateOptions = {}, unitOptions = {}) => buildQuoteGeneration({ caseId: "quote-case", corpusId: "quote-corpus:quotes",
   generation: "dates-generation", originalObjectId: "original:test", mediaType: "application/pdf", representations: pages, dateOptions, unitOptions });
 
+test("rebuilding a generation preserves every pre-upload quote ID, span and digest with trailing spaces, tabs and CRLF", () => {
+  const text = "2020-01-02 \t\r\n\r\n" + "Invented paragraph with sentence breaks. ".repeat(53)
+    + "The final sentence. \t\r\n\r\nA short invented ending.\t \r\n";
+  const rebuilt = build([page(text, 1)]);
+  const quotes = rebuilt.graph.nodes.filter((node) => node.kind === "passage")
+    .map(({ id, data }) => [id, data.unit_id, data.start_byte, data.end_byte, data.quote_sha256]);
+  // Generated from the same input and generation on f90d4900d, before stage 2.
+  assert.deepEqual(quotes, [
+    ["passage:b83cced0f87c7d0b67bc466655578f49", "unit:b71508af0ac4ce608667f5ba71104b18", 0, 10,
+      "a630116dc9ce5f0b426a7dba57dc95f2c69927ae16a54d895508e904fb341096"],
+    ["passage:fc5641dc8ee60f5338f5e40e3af0389f", "unit:de3ed84c58b0cedac6eaf35366cb3f43", 16, 1614,
+      "481c3ba25ea6d9f89409450e53eace97a684beca2272032d0bdb5d3ac43f7c3d"],
+    ["passage:9da9606a6384de29b0997557f118bd4d", "unit:410e1fc481d88a615c7eaa49b5e01127", 1615, 2208,
+      "8895a85b0ab04d36131477fa2b3630ba416f96720c1eeca0ec3b3231911dc4b5"],
+    ["passage:ab855319fac5c8aee30c9221d03e2b89", "unit:8d9b8c46c2b575a76c2ff5edd3312fdc", 2214, 2238,
+      "ee9a7da6d13b2b587cd7561009b59ac72d7f974675628eced3619433ee84ea89"]
+  ]);
+  for (const { data } of rebuilt.graph.nodes.filter((node) => node.kind === "passage")) {
+    assert.equal(data.quote, Buffer.from(text).subarray(data.start_byte, data.end_byte).toString("utf8"));
+  }
+});
+
 test("a date written without its year takes the year of the dates before it, into the next year after December", () => {
   const built = build([
     page("28 décembre 2019\n\nLe sapin est encore là.\n\n2 janvier\n\nPremière marche de l'année.", 1),

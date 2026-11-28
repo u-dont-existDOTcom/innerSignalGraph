@@ -405,7 +405,8 @@ export function timeOrderRun(lines) {
     }
   });
   const path = [];
-  for (let run = end; run !== -1; run = previous[run]) path.unshift(run);
+  for (let run = end; run !== -1; run = previous[run]) path.push(run);
+  path.reverse();
   const lineOf = (run) => (line[run] >= 0 ? line[run] : -1 - line[run]);
   // The yearless lines before the run's first date line, back from it.
   const opener = path.findIndex((run) => line[run] >= 0);
@@ -493,12 +494,12 @@ function sentenceBreaks(text) {
 // Splits one paragraph's byte range into pieces no longer than the maximum, cutting after a sentence
 // where it can and on a character boundary otherwise. Each piece is trimmed, so pieces are exact
 // spans with no whitespace at either end.
-function splitLong(bytes, start, end, maximumBytes) {
+function splitLong(bytes, start, end, maximumBytes, keepFinalWhitespace) {
   const pieces = [];
   let cursor = start;
   while (cursor < end) {
-    // A paragraph already ends at a non-space. Scan leading whitespace in bounded pieces so a
-    // single long line doesn't decode its entire remaining suffix again for each passage.
+    // Scan leading whitespace in bounded pieces so a long line doesn't decode its entire
+    // remaining suffix again for each passage.
     while (cursor < end) {
       const limit = boundaryBefore(bytes, Math.min(end, cursor + maximumBytes), cursor);
       const head = utf8.decode(bytes.subarray(cursor, limit));
@@ -510,7 +511,10 @@ function splitLong(bytes, start, end, maximumBytes) {
       cursor = limit;
     }
     if (cursor === end) break;
-    if (end - cursor <= maximumBytes) { pieces.push({ start: cursor, end }); break; }
+    if (end - cursor <= maximumBytes) {
+      pieces.push(keepFinalWhitespace ? { start: cursor, end } : trimmed(bytes, cursor, end));
+      break;
+    }
     const text = utf8.decode(bytes.subarray(cursor, boundaryBefore(bytes, cursor + maximumBytes, cursor)));
     const breaks = sentenceBreaks(text).filter((offset) => offset >= Math.floor(text.length / 3));
     let cut;
@@ -541,7 +545,8 @@ function boundaryBefore(bytes, offset, lowerBound) {
  * unit; every other byte is in exactly one.
  */
 export function splitQuoteUnits({ representationId, text, maximumBytes = QUOTE_UNIT_DEFAULTS.maximumBytes, minimumBytes = QUOTE_UNIT_DEFAULTS.minimumBytes,
-  headingMaximumBytes = QUOTE_UNIT_DEFAULTS.headingMaximumBytes, numericOrder = QUOTE_DATE_DEFAULTS.numericOrder }) {
+  headingMaximumBytes = QUOTE_UNIT_DEFAULTS.headingMaximumBytes, numericOrder = QUOTE_DATE_DEFAULTS.numericOrder,
+  keepFinalWhitespace = false, readEntryLine = entryDateLine }) {
   invariant(typeof representationId === "string" && representationId.length > 0, "REPRESENTATION_ID_INVALID");
   invariant(typeof text === "string" && text.isWellFormed(), "REPRESENTATION_TEXT_INVALID");
   invariant(Number.isSafeInteger(maximumBytes) && maximumBytes >= 200 && Number.isSafeInteger(minimumBytes) && minimumBytes >= 0
@@ -555,7 +560,7 @@ export function splitQuoteUnits({ representationId, text, maximumBytes = QUOTE_U
   for (const line of lines(bytes)) {
     if (line.blank) { close(); continue; }
     // A line that opens an entry starts a new one, so it never continues the paragraph above.
-    const entry = entryDateLine(line.text, { numericOrder: order });
+    const entry = readEntryLine(line.text, { numericOrder: order });
     if (entry) close();
     const range = trimmed(bytes, line.start, line.end);
     if (entry && range.end - range.start <= headingMaximumBytes) {
@@ -570,7 +575,7 @@ export function splitQuoteUnits({ representationId, text, maximumBytes = QUOTE_U
   const pieces = [];
   for (const paragraph of paragraphs) {
     if (paragraph.heading) { pieces.push(paragraph); continue; }
-    const split = splitLong(bytes, paragraph.start, paragraph.end, maximumBytes);
+    const split = splitLong(bytes, paragraph.start, paragraph.end, maximumBytes, keepFinalWhitespace);
     split.forEach((range, index) => pieces.push({ ...range, entry: index === 0 ? paragraph.entry : null, heading: false }));
   }
   const merged = [];

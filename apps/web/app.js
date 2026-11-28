@@ -457,7 +457,7 @@ const RUNNER_STOPPING_LINE = "Stopping…";
 const RUNNER_STOPPED_LINE = "The runner is stopped. Start it again with the InnerSignal runner icon.";
 const RUNNER_NOT_BACK_LINE = "The runner hasn't come back. Start it again with the InnerSignal runner icon.";
 const RUNNER_NOT_STOPPED_LINE = "The runner hasn't stopped yet. Reload this page in a moment.";
-const RUNNER_BUSY_WORDS = Object.freeze({ reply: "a reply is being written", deletion: "a case is being deleted" });
+const RUNNER_BUSY_WORDS = Object.freeze({ reply: "a reply is being written", deletion: "a case is being deleted", copy: "a journal copy is being imported" });
 // What the page says when the server refused a Restart or a Stop while work runs, from the kinds it named.
 function runnerBusyText(action, running) {
   const what = (Array.isArray(running) ? running : []).filter((kind) => typeof kind === "string" && Object.hasOwn(RUNNER_BUSY_WORDS, kind)).map((kind) => RUNNER_BUSY_WORDS[kind]);
@@ -775,7 +775,7 @@ function closeRunnerConsentForm() {
 }
 
 const RUNNER_JOURNAL_FORMATS = Object.freeze({ pdf: "PDF", text: "Text or Markdown", docx: "Word document" });
-const runnerJournal = { person: null, preview: null, request: 0 };
+const runnerJournal = { person: null, preview: null, request: 0, upload: null };
 const runnerJournalFormats = (person) => person.words === 2 ? ".pdf,.txt,.md,.markdown,.docx,.sealed.json" : ".sealed.json";
 const canAddRunnerJournal = (person) => person.ready && person.consent === "confirmed";
 
@@ -829,12 +829,18 @@ function cancelRunnerJournalPreview(person, preview) {
 function clearRunnerJournal() {
   const { person, preview } = runnerJournal;
   runnerJournal.request += 1;
+  runnerJournal.upload?.abort();
+  runnerJournal.upload = null;
   runnerJournal.person = null;
   runnerJournal.preview = null;
   $("#runner-journal-preview").hidden = true;
   $("#runner-journal-file").value = "";
   renderRunnerJournalPreview();
   return preview && cancelRunnerJournalPreview(person, preview);
+}
+
+function clearRunnerJournalForCase(caseId) {
+  if (runnerJournal.person?.caseId === caseId) void clearRunnerJournal();
 }
 
 function openRunnerJournal(person) {
@@ -858,11 +864,14 @@ async function uploadRunnerJournal(file) {
     return;
   }
   if (file.size > 64 * 1024 * 1024) { showRunnerJournalStatus("Choose one file no larger than 64 MB."); return; }
+  runnerJournal.upload?.abort();
+  const controller = new AbortController();
+  runnerJournal.upload = controller;
   const request = ++runnerJournal.request;
   const previous = runnerJournal.preview;
   runnerJournal.preview = null;
   renderRunnerJournalPreview();
-  showRunnerJournalStatus(kind === "sealed" ? "Importing the server copy…" : "Preparing the preview…");
+  showRunnerJournalStatus(kind === "sealed" ? "Importing the server copy. Cancel stops it before the copy is named." : "Preparing the preview…");
   if (previous) await cancelRunnerJournalPreview(person, previous);
   if (request !== runnerJournal.request) return;
   let result;
@@ -870,10 +879,11 @@ async function uploadRunnerJournal(file) {
   try {
     response = await fetch("/v1/runner/journal/preview", {
       method: "POST", cache: "no-store", headers: { "content-type": "application/octet-stream",
-        "x-runner-case": person.caseId, "x-runner-journal-kind": kind }, body: file
+        "x-runner-case": person.caseId, "x-runner-journal-kind": kind }, body: file, signal: controller.signal
     });
     result = await response.json();
   } catch { /* reported below */ }
+  if (runnerJournal.upload === controller) runnerJournal.upload = null;
   if (request !== runnerJournal.request) {
     if (response?.ok && result?.previewId) void cancelRunnerJournalPreview(person, result);
     return;
@@ -2321,7 +2331,7 @@ $("#runner-delete-case").addEventListener("click", async () => {
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.error || `Request failed with status ${response.status}.`);
     runnerCases.epochs.set(deleting, runnerEpoch(deleting) + 1);
-    if (runnerJournal.person?.caseId === deleting) void clearRunnerJournal();
+    clearRunnerJournalForCase(deleting);
     if (deleting === state.caseId) clearDeletedCase();
     else runnerCases.buckets.delete(deleting);
     if (payload.handoffsKept) alert(`${payload.handoffsKept} handoff file(s) couldn't be confirmed as this case's and were kept.`);

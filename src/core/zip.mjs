@@ -139,7 +139,15 @@ export function readZipEntries(buffer, {
     if (buffer.readUInt16LE(localOffset + 6) & 0x0001) throw new Error(`Unsupported ZIP: encrypted entry ${name}.`);
     const localNameLength = buffer.readUInt16LE(localOffset + 26);
     const localExtraLength = buffer.readUInt16LE(localOffset + 28);
-    const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+    const localNameStart = localOffset + 30;
+    const localNameEnd = localNameStart + localNameLength;
+    if (localNameEnd > buffer.length || !buffer.subarray(localNameStart, localNameEnd).equals(buffer.subarray(nameStart, nameEnd))) {
+      throw new Error(`Invalid ZIP: local file name differs for ${name}.`);
+    }
+    if (buffer.readUInt16LE(localOffset + 8) !== method) {
+      throw new Error(`Invalid ZIP: local compression method differs for ${name}.`);
+    }
+    const dataStart = localNameEnd + localExtraLength;
     const dataEnd = dataStart + compressedSize;
     if (dataEnd > buffer.length) throw new Error(`Invalid ZIP: compressed data is out of bounds for ${name}.`);
     cursor = nameEnd + extraLength + commentLength;
