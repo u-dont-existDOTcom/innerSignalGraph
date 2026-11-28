@@ -18,6 +18,7 @@ import { CASE_ID, NEW_SCOPE, REPLY_TOOLS, fingerprintOf, makeReplyEnvironment, r
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SETTING = "INNER_SIGNAL_MCP_SUPERVISOR_DRAFTS";
 const CAP_SETTING = "INNER_SIGNAL_SUPERVISOR_DAILY_CAP_USD";
+const MONTHLY_CAP_SETTING = "INNER_SIGNAL_SUPERVISOR_MONTHLY_CAP_USD";
 const SPEND_SETTING = "INNER_SIGNAL_SUPERVISOR_SPEND_FILE";
 const API_SETTINGS = Object.freeze({
   INNER_SIGNAL_MODE: "api",
@@ -28,7 +29,7 @@ const API_SETTINGS = Object.freeze({
 });
 // Settings the tests control; anything else in the developer's shell is passed through untouched.
 const CONTROLLED = ["INNER_SIGNAL_MODE", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ACKNOWLEDGE_PROVIDER_RETENTION", "PRIVATE_RUNTIME_INVOCATION_ATTEMPTS", SETTING,
-  "ANTHROPIC_MODEL", "RESPONSE_RENDERER_MODEL", CAP_SETTING, SPEND_SETTING,
+  "ANTHROPIC_MODEL", "RESPONSE_RENDERER_MODEL", CAP_SETTING, MONTHLY_CAP_SETTING, SPEND_SETTING,
   "INNER_SIGNAL_JOURNAL_WORK_EXCHANGE_ROOT", "INNER_SIGNAL_JOURNAL_WORK_EXCHANGE_SECRET_BASE64", "INNER_SIGNAL_JOURNAL_WORK_EXCHANGE_SECRET_FILE", "INNER_SIGNAL_JOURNAL_WORK_CASE_ID"];
 const sha256Hex = (value) => createHash("sha256").update(value).digest("hex");
 const INITIALIZE = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "synthetic", version: "1" } };
@@ -164,7 +165,7 @@ test("the setting off builds nothing, and on without a model mode builds no prov
 
 test("model settings that fail to load leave the tools offered but review unavailable, for a stated reason that carries no detail", async (t) => {
   const { access } = await makeReplyEnvironment(t, { withTools: false });
-  const environment = { [SETTING]: "true", INNER_SIGNAL_MODE: "api" };
+  const environment = { [SETTING]: "true", ...API_SETTINGS };
   const failures = [
     [Object.assign(new Error("OPENAI_API_KEY=sk-synthetic-detail is required"), { code: "BAD_CONFIG" }), "BAD_CONFIG"],
     [new Error("sk-synthetic-secret-detail"), "PROVIDER_SETUP_FAILED"],
@@ -178,6 +179,7 @@ test("model settings that fail to load leave the tools offered but review unavai
       assert.equal(connector.reviewAvailable, false);
       assert.deepEqual(events, [{ event: "supervisor_review", available: false, reason, backend_drafts: false }]);
       assert.ok(!JSON.stringify(events).includes("synthetic"), "no setting or key value reaches the log");
+      await connector.close();
     }
   }
 });
@@ -230,8 +232,9 @@ test("with reply drafts off the connector keeps its tools and reports advisory r
 
 test("with reply drafts off the connector starts with an invalid cap and offers no supervisor tools", async (t) => {
   const environment = await setup(t);
-  const run = await start(t, environment, { settings: { [SETTING]: "false", [CAP_SETTING]: "invalid" } });
+  const run = await start(t, environment, { settings: { [SETTING]: "false", [CAP_SETTING]: "invalid", [MONTHLY_CAP_SETTING]: "invalid" } });
   assert.equal(run.ready.supervisorDailyCapUsd, undefined);
+  assert.equal(run.ready.supervisorMonthlyCapUsd, undefined);
   const names = await run.toolNames(environment.tokens.scoped);
   assert.ok(names.includes("load_case_context"));
   assert.deepEqual(names.filter((name) => REPLY_TOOLS.includes(name)), []);
@@ -253,26 +256,27 @@ test("a setting that is neither true nor false stops the connector from starting
   assert.match(stderr, /INNER_SIGNAL_MCP_SUPERVISOR_DRAFTS must be true or false/u);
 });
 
-test("an invalid cap stops connector startup with a fixed message that excludes the setting value", async (t) => {
-  const environment = await setup(t);
-  const invalid = "synthetic-raw-cap-value";
-  const run = spawn(process.execPath, [path.join(repositoryRoot, "src/cli/private-case-mcp.mjs"), "--credentials", environment.credentialsPath, "--port", "0"], {
-    cwd: repositoryRoot,
-    env: { ...process.env, [SETTING]: "true", [CAP_SETTING]: invalid },
-    timeout: 5_000,
-    stdio: ["ignore", "pipe", "pipe"]
+for (const [period, setting, max] of [["daily", CAP_SETTING, 50], ["monthly", MONTHLY_CAP_SETTING, 190]]) {
+  test(`an invalid ${period} cap stops startup with a fixed message that excludes the setting value`, async (t) => {
+    const environment = await setup(t);
+    const invalid = "synthetic-raw-cap-value";
+    const run = spawn(process.execPath, [path.join(repositoryRoot, "src/cli/private-case-mcp.mjs"), "--credentials", environment.credentialsPath, "--port", "0"], {
+      cwd: repositoryRoot,
+      env: { ...process.env, [SETTING]: "true", [setting]: invalid },
+      timeout: 5_000,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    t.after(() => run.kill("SIGTERM"));
+    let stdout = "";
+    let stderr = "";
+    run.stdout.on("data", (chunk) => { stdout += chunk; });
+    run.stderr.on("data", (chunk) => { stderr += chunk; });
+    const code = await new Promise((resolve) => run.once("close", resolve));
+    assert.notEqual(code, 0);
+    assert.equal(stdout, "");
+    assert.equal(stderr, `${setting} must be a number from 0 to ${max}.\n`);
   });
-  t.after(() => run.kill("SIGTERM"));
-  let stdout = "";
-  let stderr = "";
-  run.stdout.on("data", (chunk) => { stdout += chunk; });
-  run.stderr.on("data", (chunk) => { stderr += chunk; });
-  const code = await new Promise((resolve) => run.once("close", resolve));
-  assert.notEqual(code, 0);
-  assert.equal(stdout, "");
-  assert.match(stderr, /INNER_SIGNAL_SUPERVISOR_DAILY_CAP_USD must be a number from 0 to 50\./u);
-  assert.ok(!stderr.includes(invalid));
-});
+}
 
 test("with the setting on and no model configured the tools are offered, say review is unavailable, and approve nothing", async (t) => {
   const environment = await setup(t);
@@ -325,6 +329,7 @@ test("with the setting on and the model configured the review is available, and 
   assert.equal(run.ready.supervisorReview, "available");
   assert.equal(run.ready.supervisorBackendDrafts, "available");
   assert.equal(run.ready.supervisorDailyCapUsd, 5);
+  assert.equal(run.ready.supervisorMonthlyCapUsd, 150);
   assert.deepEqual(reviewEvents(run), [{ event: "supervisor_review", available: true, reason: null, backend_drafts: true }]);
   const snapshot = await run.call("get_reply_draft_context", { case_id: CASE_ID }, environment.tokens.scoped);
   assert.equal(snapshot.isError, false);
@@ -337,11 +342,12 @@ test("with the setting on and only an Anthropic key, the connector reviews a dra
   const environment = await setup(t);
   const before = await fingerprintOf(environment.vaults);
   const spendFile = path.join(environment.base, "synthetic-spend-ledger.json");
-  const settings = { [SETTING]: "true", ...API_SETTINGS, OPENAI_API_KEY: "", [CAP_SETTING]: "12.50", [SPEND_SETTING]: spendFile };
+  const settings = { [SETTING]: "true", ...API_SETTINGS, OPENAI_API_KEY: "", [CAP_SETTING]: "12.50", [MONTHLY_CAP_SETTING]: "125.25", [SPEND_SETTING]: spendFile };
   const run = await start(t, environment, { settings });
   assert.equal(run.ready.supervisorReview, "available");
   assert.equal(run.ready.supervisorBackendDrafts, "unavailable");
   assert.equal(run.ready.supervisorDailyCapUsd, 12.5);
+  assert.equal(run.ready.supervisorMonthlyCapUsd, 125.25);
   assert.deepEqual(reviewEvents(run), [{ event: "supervisor_review", available: true, reason: null, backend_drafts: false }]);
   const refused = await run.call("submit_reply_draft", { case_id: CASE_ID, source: "backend_produced", idempotency_key: "key-backend" }, environment.tokens.scoped);
   assert.equal(refused.isError, true);
@@ -349,7 +355,7 @@ test("with the setting on and only an Anthropic key, the connector reviews a dra
   assert.deepEqual(refused.structured.reasons, ["backend_drafts_need_openai_key"]);
   await run.stop();
   assert.deepEqual(Object.keys(JSON.parse(run.stdout())), ["ready", "responseEvidence", "mcpUrl", "provider", "productionReady", "journalEnabled", "journalWork",
-    "supervisorDrafts", "supervisorReview", "supervisorBackendDrafts", "supervisorDailyCapUsd"]);
+    "supervisorDrafts", "supervisorReview", "supervisorBackendDrafts", "supervisorDailyCapUsd", "supervisorMonthlyCapUsd"]);
   assert.ok(!run.stdout().includes(spendFile));
   assert.ok(!run.stderr().includes(API_SETTINGS.ANTHROPIC_API_KEY), "no provider key reaches the log");
   assert.equal(await fingerprintOf(environment.vaults), before, "the stored case is exactly as it was");
@@ -365,6 +371,56 @@ test("with the setting on and only an OpenAI key, the connector starts and the r
   const submitted = await run.call("submit_reply_draft", { case_id: CASE_ID, source: "external_draft", text: "Synthetic reply.", idempotency_key: "key-1" }, environment.tokens.scoped);
   assert.equal(submitted.structured.code, "SUPERVISOR_REVIEW_UNAVAILABLE");
   assert.equal(submitted.structured.reasons, undefined);
+});
+
+test("blank Anthropic keys leave the connector's review unavailable even with a usable OpenAI key and priced models", async (t) => {
+  const environment = await setup(t);
+  for (const blank of ["", " \t "]) {
+    const run = await start(t, environment, { settings: { [SETTING]: "true", ...API_SETTINGS, ANTHROPIC_API_KEY: blank } });
+    assert.equal(run.ready.supervisorReview, "unavailable");
+    assert.equal(run.ready.supervisorBackendDrafts, "unavailable");
+    assert.deepEqual(reviewEvents(run), [{ event: "supervisor_review", available: false, reason: "BAD_CONFIG", backend_drafts: false }]);
+    await run.stop();
+  }
+});
+
+test("two connector processes cannot share a spend ledger and shutdown lets the next startup acquire it", async (t) => {
+  const environment = await setup(t);
+  const file = path.join(environment.base, "shared-spend.json");
+  const settings = { [SETTING]: "true", ...API_SETTINGS, [SPEND_SETTING]: file };
+  const first = await start(t, environment, { settings });
+  assert.equal(first.ready.supervisorReview, "available");
+  const contender = await start(t, environment, { settings });
+  assert.equal(contender.ready.supervisorReview, "unavailable");
+  assert.equal(contender.ready.supervisorBackendDrafts, "unavailable");
+  assert.deepEqual(reviewEvents(contender), [{ event: "supervisor_review", available: false, reason: "SUPERVISOR_SPEND_LEDGER_BUSY", backend_drafts: false }]);
+  const answer = await contender.call("submit_reply_draft", { case_id: CASE_ID, source: "external_draft", text: "Synthetic reply.", idempotency_key: "ledger-busy" }, environment.tokens.scoped);
+  assert.equal(answer.isError, true);
+  assert.deepEqual(answer.structured, { code: "SUPERVISOR_REVIEW_UNAVAILABLE", reasons: ["SUPERVISOR_SPEND_LEDGER_BUSY"] });
+  await assert.rejects(fs.stat(file), { code: "ENOENT" });
+
+  const other = await start(t, environment, { settings: { ...settings, [SPEND_SETTING]: path.join(environment.base, "other-spend.json") } });
+  assert.equal(other.ready.supervisorReview, "available", "each ledger has its own lock");
+  await first.stop();
+  assert.equal((await start(t, environment, { settings })).ready.supervisorReview, "available");
+});
+
+test("closing the supervisor connector releases its ledger lock in the live process", async (t) => {
+  const { access } = await makeReplyEnvironment(t, { withTools: false });
+  const open = () => createSupervisorReplyConnector({
+    access,
+    environment: { [SETTING]: "true", ...API_SETTINGS },
+    loadConfigFn: () => ({ anthropicModel: API_SETTINGS.ANTHROPIC_MODEL }),
+    createProvidersFn: () => ({ anthropic: scriptedProvider() })
+  });
+  const first = await open();
+  t.after(() => first.close());
+  assert.equal(first.reviewAvailable, true);
+  assert.equal((await open()).reviewAvailable, false);
+  await first.close();
+  const next = await open();
+  t.after(() => next.close());
+  assert.equal(next.reviewAvailable, true);
 });
 
 test("in the hosted image's file layout the connector starts whether the setting is off, or on with a model", async (t) => {

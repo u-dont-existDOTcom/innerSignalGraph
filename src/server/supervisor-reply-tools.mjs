@@ -132,6 +132,7 @@ const REFUSALS = Object.freeze({
   SUPERVISOR_NO_PENDING_CLIENT_MESSAGE: "There is no unanswered client message for InnerSignal to write a reply to.",
   SUPERVISOR_NO_REPORTABLE_DRAFT: "No exported reply draft is waiting to be reported. Name the draft with artifact_id.",
   SUPERVISOR_REVIEW_UNAVAILABLE: "InnerSignal cannot review a draft right now. Nothing was approved.",
+  SUPERVISOR_MONTHLY_CAP_REACHED: "InnerSignal cannot review a draft right now because the Anthropic monthly spending cap was reached. Nothing was approved.",
   SUPERVISOR_DAILY_CAP_REACHED: "InnerSignal cannot review a draft right now because the Anthropic daily spending cap was reached. Nothing was approved.",
   SUPERVISOR_REVIEW_BUSY: "InnerSignal is reviewing other drafts right now. Nothing was approved; try again shortly.",
   VALIDATION_ERROR: "The request was rejected as invalid, for example because a text is blank."
@@ -198,9 +199,15 @@ export function createSupervisorReplyTools({ draftAccess, drafts, runner, review
   if (!draftAccess || typeof draftAccess.authorize !== "function") throw new TypeError("draftAccess from the access service is required.");
   if (!drafts || typeof drafts.submitCandidateForReview !== "function" || typeof drafts.getReviewStatus !== "function") throw new TypeError("A supervisor draft service is required.");
   if (!runner || typeof runner.run !== "function" || typeof runner.watch !== "function") throw new TypeError("A supervisor review runner is required.");
-  const unavailable = () => reviewUnavailableReason === "NO_PRICE_FOR_MODEL"
-    ? toolError("SUPERVISOR_REVIEW_UNAVAILABLE", "InnerSignal cannot review a draft because an Anthropic model used for review has no price. Nothing was approved.", { reasons: ["NO_PRICE_FOR_MODEL"] })
-    : toolError("SUPERVISOR_REVIEW_UNAVAILABLE", REFUSALS.SUPERVISOR_REVIEW_UNAVAILABLE);
+  const unavailable = () => {
+    if (reviewUnavailableReason === "NO_PRICE_FOR_MODEL") {
+      return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", "InnerSignal cannot review a draft because an Anthropic model used for review has no price. Nothing was approved.", { reasons: ["NO_PRICE_FOR_MODEL"] });
+    }
+    if (reviewUnavailableReason === "SUPERVISOR_SPEND_LEDGER_BUSY") {
+      return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", "InnerSignal cannot review a draft because another process holds the spending ledger. Nothing was approved.", { reasons: ["SUPERVISOR_SPEND_LEDGER_BUSY"] });
+    }
+    return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", REFUSALS.SUPERVISOR_REVIEW_UNAVAILABLE);
+  };
 
   const validators = new Map();
   for (const definition of SUPERVISOR_REPLY_TOOL_DEFINITIONS) {

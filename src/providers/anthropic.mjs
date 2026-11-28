@@ -1,5 +1,11 @@
 import { ProviderError } from "../core/errors.mjs";
 
+const UNBILLED_STATUSES = new Set([400, 401, 403, 404, 413, 429, 529]);
+const ANTHROPIC_ERROR_TYPES = new Set([
+  "invalid_request_error", "authentication_error", "permission_error", "not_found_error", "request_too_large",
+  "rate_limit_error", "overloaded_error", "api_error", "billing_error", "timeout_error"
+]);
+
 function extractText(payload) {
   return (payload.content ?? [])
     .filter((block) => block.type === "text" && typeof block.text === "string")
@@ -28,12 +34,12 @@ export class AnthropicProvider {
       messages: [{ role: "user", content: user }]
     });
     if (this.requestBudget) {
-      return this.requestBudget(this.model, (recordUsage) => this.#generate(body, metadata, recordUsage));
+      return this.requestBudget(this.model, body, this.maxOutputTokens, (recordReceipt) => this.#generate(body, metadata, recordReceipt));
     }
     return this.#generate(body, metadata);
   }
 
-  async #generate(body, metadata, recordUsage) {
+  async #generate(body, metadata, recordReceipt) {
     const response = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: {
@@ -49,8 +55,12 @@ export class AnthropicProvider {
 
     const requestId = response.headers.get("request-id") ?? undefined;
     const payload = await response.json().catch(() => ({}));
-    // An HTTP error without a usage receipt settles at zero tokens.
-    recordUsage?.(payload?.usage ?? (response.status >= 400 ? { output_tokens: 0 } : undefined));
+    if (recordReceipt) {
+      if (payload?.usage != null) recordReceipt({ usage: payload.usage });
+      else if (UNBILLED_STATUSES.has(response.status) && ANTHROPIC_ERROR_TYPES.has(payload?.error?.type)) {
+        recordReceipt({ unbilled: true });
+      }
+    }
     if (!response.ok) {
       throw new ProviderError(`Anthropic returned HTTP ${response.status}.`, {
         details: { requestId, status: response.status, error: payload?.error ?? payload }

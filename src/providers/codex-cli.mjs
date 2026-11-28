@@ -32,6 +32,7 @@ export class CodexCliProvider {
     cwd = process.cwd(),
     isolateConfig = true,
     detectCapabilities = true,
+    environment,
     configOverrides = [],
     systemAs = "prompt"
   } = {}) {
@@ -42,6 +43,7 @@ export class CodexCliProvider {
     this.reasoningEffort = reasoningEffort;
     this.timeoutMs = timeoutMs;
     this.cwd = cwd;
+    this.environment = environment;
     this.isolateConfig = isolateConfig;
     // Extra `-c key=value` settings for this caller, such as features it wants turned off.
     this.configOverrides = [...configOverrides];
@@ -57,7 +59,7 @@ export class CodexCliProvider {
 
   async capabilities() {
     if (!this.detectCapabilities) return null;
-    this.capabilitiesPromise ??= detectCodexCapabilities(this.command, this.baseArgs);
+    this.capabilitiesPromise ??= detectCodexCapabilities(this.command, this.baseArgs, this.environment);
     return await this.capabilitiesPromise;
   }
 
@@ -108,6 +110,7 @@ export class CodexCliProvider {
         args,
         stdin: prompt,
         cwd: this.cwd,
+        env: this.environment,
         timeoutMs: this.timeoutMs,
         label: `Codex CLI ${metadata.stage ?? "generation"}`
       });

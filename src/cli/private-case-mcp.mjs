@@ -91,7 +91,11 @@ process.stderr.on("error", () => {});
 const callLog = (event) => { process.stderr.write(`${JSON.stringify(event)}\n`); };
 
 // Optional reply-draft tools (off unless INNER_SIGNAL_MCP_SUPERVISOR_DRAFTS is true; see src/server/supervisor-reply-setup.mjs).
-const supervisorReply = await createSupervisorReplyConnector({ access: service, log: callLog });
+const supervisorReply = await createSupervisorReplyConnector({ access: service, log: callLog }).catch(async (error) => {
+  if (error?.code !== "BAD_SUPERVISOR_SPEND_CAP") throw error;
+  await new Promise((resolve) => process.stderr.write(`${error.message}\n`, resolve));
+  process.exit(1);
+});
 
 // Optional feedback place (off unless INNER_SIGNAL_FEEDBACK is on; its chat tool needs INNER_SIGNAL_FEEDBACK_TOOL too; see
 // src/feedback/setup.mjs and docs/FEEDBACK.md). Its modules are loaded only when it is on.
@@ -134,7 +138,8 @@ const ready = {
     supervisorDrafts: true,
     supervisorReview: supervisorReply.reviewAvailable ? "available" : "unavailable",
     supervisorBackendDrafts: supervisorReply.backendDraftsAvailable ? "available" : "unavailable",
-    supervisorDailyCapUsd: supervisorReply.dailyCapUsd
+    supervisorDailyCapUsd: supervisorReply.dailyCapUsd,
+    supervisorMonthlyCapUsd: supervisorReply.monthlyCapUsd
   } : {}),
   // Present only when the feedback place is on, for the same reason.
   ...(feedback ? { feedback: feedback.health } : {})
@@ -157,6 +162,7 @@ console.log(JSON.stringify(ready));
 async function shutdown() {
   feedback?.close();
   await listener.close();
+  await supervisorReply?.close();
   providers.close();
 }
 process.once("SIGINT", () => { void shutdown().then(() => process.exit(0)); });

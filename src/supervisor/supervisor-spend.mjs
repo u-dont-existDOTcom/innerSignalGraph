@@ -1,87 +1,150 @@
 import fs from "node:fs/promises";
+import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
-import { anthropicCallCostUsd, hasAnthropicPrice } from "../providers/anthropic-prices.mjs";
+import { anthropicCallCostUsd, anthropicMaximumCallCostUsd, hasAnthropicPrice } from "../providers/anthropic-prices.mjs";
 
 export const SUPERVISOR_SPEND_FILENAME = "supervisor-spend.json";
-const CAP_SETTING = "INNER_SIGNAL_SUPERVISOR_DAILY_CAP_USD";
-const UNREPORTED_COST_USD = 1;
 // The quoted rates resolve to whole tenths of a microdollar per token. Sum integers so
 // repeated small charges can reach the cap exactly.
 const UNITS_PER_USD = 10_000_000;
 
-export function readSupervisorDailyCap(environment) {
-  const raw = environment[CAP_SETTING];
-  if (raw === undefined) return 5;
+function readCap(raw, setting, fallback, maximum) {
+  if (raw === undefined) return fallback;
   const number = typeof raw === "number" || (typeof raw === "string" && /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*$/iu.test(raw))
     ? Number(raw) : NaN;
-  if (!Number.isFinite(number) || number < 0 || number > 50) {
-    throw new Error(`${CAP_SETTING} must be a number from 0 to 50.`);
+  if (!Number.isFinite(number) || number < 0 || number > maximum) {
+    throw new RuntimeError(`${setting} must be a number from 0 to ${maximum}.`, { code: "BAD_SUPERVISOR_SPEND_CAP" });
   }
   return number;
 }
 
+export function readSupervisorDailyCap(environment) {
+  const setting = "INNER_SIGNAL_SUPERVISOR_DAILY_CAP_USD";
+  return readCap(environment[setting], setting, 5, 50);
+}
+
+export function readSupervisorMonthlyCap(environment) {
+  const setting = "INNER_SIGNAL_SUPERVISOR_MONTHLY_CAP_USD";
+  return readCap(environment[setting], setting, 150, 190);
+}
+
 const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
-const capReached = () => new RuntimeError("The supervisor review's daily spending cap has been reached.", { code: "SUPERVISOR_DAILY_CAP_REACHED" });
+const utcMonth = (day) => day.slice(0, 7);
+const capReached = (period = "daily") => new RuntimeError(`The supervisor review's ${period} spending cap has been reached.`, {
+  code: `SUPERVISOR_${period.toUpperCase()}_CAP_REACHED`
+});
+const validUnits = (units) => Number.isSafeInteger(units) && units >= 0;
 
 async function readSpend(file, day) {
   const raw = await fs.readFile(file, "utf8").catch((error) => {
     if (error?.code === "ENOENT") return null;
     throw error;
   });
-  if (raw === null) return 0;
+  if (raw === null) return null;
   const entry = JSON.parse(raw);
   if (typeof entry?.day !== "string" || entry.day !== utcDay(Date.parse(`${entry.day}T00:00:00.000Z`)) || entry.day > day
-    || !Number.isSafeInteger(entry.spendUnits) || entry.spendUnits < 0) throw capReached();
-  return entry.day === day ? entry.spendUnits : 0;
+    || !validUnits(entry.spendUnits)) throw capReached();
+  // A daily-only ledger has no record of earlier days. Carry forward the spend it does record.
+  if (entry.month === undefined && entry.monthSpendUnits === undefined) {
+    return { ...entry, month: utcMonth(entry.day), monthSpendUnits: entry.spendUnits };
+  }
+  if (entry.month !== utcMonth(entry.day) || !validUnits(entry.monthSpendUnits) || entry.monthSpendUnits < entry.spendUnits) throw capReached();
+  return entry;
 }
 
-async function writeSpend(file, day, spendUnits) {
+async function writeSpend(file, entry) {
   const temporary = `${file}.${randomUUID()}.tmp`;
+  const handle = await fs.open(temporary, "wx", 0o600);
   try {
-    await fs.writeFile(temporary, `${JSON.stringify({ day, spendUnits })}\n`, { mode: 0o600, flag: "wx" });
+    try {
+      await handle.writeFile(`${JSON.stringify(entry)}\n`);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     await fs.rename(temporary, file);
+    const directory = await fs.open(path.dirname(file), "r");
+    try {
+      await directory.sync();
+    } finally {
+      await directory.close();
+    }
   } finally {
     await fs.rm(temporary, { force: true });
   }
 }
 
-export function createSupervisorSpendLedger({ file, capUsd, now = Date.now }) {
+function spendForDay(day, disk, remembered) {
+  const month = utcMonth(day);
+  return {
+    day,
+    spendUnits: Math.max(disk?.day === day ? disk.spendUnits : 0, remembered?.day === day ? remembered.spendUnits : 0),
+    month,
+    monthSpendUnits: Math.max(disk?.month === month ? disk.monthSpendUnits : 0, remembered?.month === month ? remembered.monthSpendUnits : 0)
+  };
+}
+
+export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, now = Date.now }) {
   let tail = Promise.resolve();
   let blockedDay;
+  let remembered;
 
-  return function requestBudget(model, request) {
+  const write = async (balance, units) => {
+    const entry = { ...balance, spendUnits: balance.spendUnits + units, monthSpendUnits: balance.monthSpendUnits + units };
+    try {
+      if (!validUnits(entry.spendUnits) || !validUnits(entry.monthSpendUnits)) throw capReached();
+      await writeSpend(file, entry);
+      remembered = entry;
+    } catch {
+      blockedDay = balance.day;
+      throw capReached();
+    }
+  };
+
+  async function reserve(day, holdUnits) {
+    if (day === blockedDay || dailyCapUsd === 0) throw capReached();
+    if (monthlyCapUsd === 0) throw capReached("monthly");
+    let disk;
+    try {
+      disk = await readSpend(file, day);
+    } catch {
+      blockedDay = day;
+      throw capReached();
+    }
+    const balance = spendForDay(day, disk, remembered);
+    remembered = balance;
+    if ((balance.spendUnits + holdUnits) / UNITS_PER_USD > dailyCapUsd) throw capReached();
+    if ((balance.monthSpendUnits + holdUnits) / UNITS_PER_USD > monthlyCapUsd) throw capReached("monthly");
+
+    await write(balance, holdUnits);
+    return balance;
+  }
+
+  return function requestBudget(model, body, maxOutputTokens, request) {
     const result = tail.then(async () => {
       if (!hasAnthropicPrice(model)) throw new RuntimeError("This model has no supervisor review price.", { code: "NO_PRICE_FOR_MODEL" });
-      const day = utcDay(now());
-      if (day === blockedDay || capUsd === 0) throw capReached();
-      let spent;
-      try {
-        spent = await readSpend(file, day);
-      } catch {
-        blockedDay = day;
-        throw capReached();
+      const maximumCost = anthropicMaximumCallCostUsd(model, body, maxOutputTokens);
+      if (maximumCost === null) throw capReached();
+      const holdUnits = Math.round(maximumCost * UNITS_PER_USD);
+      let balance;
+      for (;;) {
+        const day = utcDay(now());
+        balance = await reserve(day, holdUnits);
+        if (utcDay(now()) === day) break;
+        // The hold never dispatched. Release it before reserving against the new UTC day and month.
+        await write(balance, 0);
       }
-      if (spent / UNITS_PER_USD >= capUsd) throw capReached();
-
-      const write = async (units) => {
-        try {
-          if (!Number.isSafeInteger(units)) throw capReached();
-          await writeSpend(file, day, units);
-        } catch {
-          blockedDay = day;
-          throw capReached();
-        }
-      };
-      // Persist the fixed fallback before dispatch so a stopped process leaves a charge.
-      // Replace it with the usage-based charge while the queue still holds this call.
-      await write(spent + UNREPORTED_COST_USD * UNITS_PER_USD);
-      let usage;
+      let receipt;
       try {
-        return await request((value) => { usage = value; });
+        return await request((value) => { receipt = value; });
       } finally {
-        const cost = anthropicCallCostUsd(model, usage);
-        if (cost !== null && cost !== UNREPORTED_COST_USD) await write(spent + Math.round(cost * UNITS_PER_USD));
+        const cost = receipt?.unbilled === true ? 0 : anthropicCallCostUsd(model, receipt?.usage);
+        if (cost !== null) {
+          const units = Math.round(cost * UNITS_PER_USD);
+          // A successful settlement is an authorized reduction of a provisional hold.
+          if (units !== holdUnits) await write(balance, units);
+        }
       }
     });
     tail = result.catch(() => {});

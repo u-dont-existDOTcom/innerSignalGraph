@@ -54,26 +54,31 @@ async function assertPrivateRoot(rootDir) {
   await fs.chmod(rootDir, 0o700);
 }
 
+export async function acquirePrivateRootWriterLock({ rootDir, flockCommand = "flock" } = {}) {
+  const root = ensureAbsoluteRoot(rootDir);
+  await assertPrivateRoot(root);
+  const lock = await acquireFileWriterLock({ lockPath: path.join(root, ".journal-writer.lock"), flockCommand });
+  return Object.freeze({ rootDir: root, ...lock });
+}
+
 /**
  * Acquire a Linux flock on an inherited descriptor. Linux associates flock locks
  * with the shared open-file description, so the lock remains held by lockHandle
  * after the short-lived flock process exits and is released when lockHandle closes.
  * The file itself is only an inode anchor and is never interpreted as a PID/lease.
  */
-export async function acquirePrivateRootWriterLock({ rootDir, flockCommand = "flock" } = {}) {
-  const root = ensureAbsoluteRoot(rootDir);
-  await assertPrivateRoot(root);
-  const lockPath = path.join(root, ".journal-writer.lock");
+export async function acquireFileWriterLock({ lockPath, flockCommand = "flock" }) {
   const lockHandle = await fs.open(lockPath, "a", 0o600);
-  await lockHandle.chmod(0o600);
-  const child = spawn(flockCommand, ["--exclusive", "--nonblock", "3"], {
-    cwd: root,
-    stdio: ["ignore", "ignore", "pipe", lockHandle.fd]
-  });
-  let stderr = "";
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk) => { if (stderr.length < 2_000) stderr += chunk; });
+  let child;
   try {
+    await lockHandle.chmod(0o600);
+    child = spawn(flockCommand, ["--exclusive", "--nonblock", "3"], {
+      cwd: path.dirname(lockPath),
+      stdio: ["ignore", "ignore", "pipe", lockHandle.fd]
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => { if (stderr.length < 2_000) stderr += chunk; });
     const acquired = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new ValidationError("Private root writer lock timed out.", { code: "PRIVATE_ROOT_LOCK_TIMEOUT" })), 5_000);
       child.once("error", (error) => { clearTimeout(timer); reject(error); });
@@ -89,13 +94,12 @@ export async function acquirePrivateRootWriterLock({ rootDir, flockCommand = "fl
       });
     }
   } catch (error) {
-    child.kill("SIGTERM");
+    child?.kill("SIGTERM");
     await lockHandle.close().catch(() => {});
     throw error;
   }
   let released = false;
   return Object.freeze({
-    rootDir: root,
     lockPath,
     async release() {
       if (released) return;

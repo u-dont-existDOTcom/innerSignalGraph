@@ -4,15 +4,19 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { AnthropicProvider } from "../src/providers/anthropic.mjs";
-import { createSupervisorSpendLedger, readSupervisorDailyCap } from "../src/supervisor/supervisor-spend.mjs";
+import { createSupervisorSpendLedger, readSupervisorDailyCap, readSupervisorMonthlyCap } from "../src/supervisor/supervisor-spend.mjs";
 
 const MODEL = "claude-sonnet-5-5";
-const CAP_SETTING = "INNER_SIGNAL_SUPERVISOR_DAILY_CAP_USD";
-const CAPPED = { code: "SUPERVISOR_DAILY_CAP_REACHED" };
-const LATE = Date.parse("2026-11-28T23:59:59Z");
-const MIDNIGHT = Date.parse("2026-11-29T00:00:00Z");
+const DAILY = { code: "SUPERVISOR_DAILY_CAP_REACHED" };
+const MONTHLY = { code: "SUPERVISOR_MONTHLY_CAP_REACHED" };
+const LATE = Date.parse("2026-11-29T23:59:59Z");
+const MIDNIGHT = Date.parse("2026-11-30T00:00:00Z");
+const NEXT_MONTH = Date.parse("2026-12-01T00:00:00Z");
 const read = async (file) => JSON.parse(await fs.readFile(file, "utf8"));
-const charge = (output_tokens) => (recordUsage) => recordUsage({ output_tokens });
+const row = (day, spendUnits, monthSpendUnits = spendUnits) => ({ day, spendUnits, month: day.slice(0, 7), monthSpendUnits });
+const charge = (output_tokens) => (record) => record({ usage: { input_tokens: 0, output_tokens } });
+const invoke = (ledger, limit, request = charge(limit)) => ledger(MODEL, "", limit, request);
+const mustNotDispatch = () => assert.fail("a refused call must not dispatch");
 
 async function spendFile(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "supervisor-spend-"));
@@ -20,160 +24,283 @@ async function spendFile(t) {
   return path.join(dir, "spend.json");
 }
 
-test("the daily cap defaults to five and accepts only numbers from zero through fifty", () => {
-  assert.equal(readSupervisorDailyCap({}), 5);
-  for (const [raw, expected] of [["0", 0], ["0.125", 0.125], ["50", 50], ["5e-2", 0.05]]) {
-    assert.equal(readSupervisorDailyCap({ [CAP_SETTING]: raw }), expected);
-  }
-  for (const raw of ["", " ", "-0.01", "50.01", "Infinity", "0x10", "5 USD", "synthetic-secret"]) {
-    assert.throws(() => readSupervisorDailyCap({ [CAP_SETTING]: raw }), {
-      message: `${CAP_SETTING} must be a number from 0 to 50.`
-    });
-  }
+function budget(file, options = {}) {
+  return createSupervisorSpendLedger({ file, dailyCapUsd: 5, monthlyCapUsd: 150, now: () => LATE, ...options });
+}
+
+for (const [period, readCap, setting, fallback, max] of [
+  ["daily", readSupervisorDailyCap, "INNER_SIGNAL_SUPERVISOR_DAILY_CAP_USD", 5, 50],
+  ["monthly", readSupervisorMonthlyCap, "INNER_SIGNAL_SUPERVISOR_MONTHLY_CAP_USD", 150, 190]
+]) {
+  test(`the ${period} cap defaults to ${fallback} and accepts only numbers from zero through ${max}`, () => {
+    assert.equal(readCap({}), fallback);
+    for (const [raw, expected] of [["0", 0], ["0.125", 0.125], [String(max), max], ["5e-2", 0.05]]) {
+      assert.equal(readCap({ [setting]: raw }), expected);
+    }
+    for (const raw of ["", " ", "-0.01", String(max + 0.01), "Infinity", "0x10", "5 USD", "synthetic-secret"]) {
+      assert.throws(() => readCap({ [setting]: raw }), { message: `${setting} must be a number from 0 to ${max}.` });
+    }
+  });
+}
+
+test("a hold prices the actual UTF-8 request body and max_tokens and must fit the daily balance before dispatch", async (t) => {
+  const file = await spendFile(t);
+  const request = { system: "Synthetic rules.", user: "Synthetic question 🧪" };
+  const body = '{"model":"claude-sonnet-5-5","max_tokens":120000,"system":"Synthetic rules.","messages":[{"role":"user","content":"Synthetic question 🧪"}]}';
+  const hold = Buffer.byteLength(body) * 40 + 120_000 * 100;
+  const fetch = t.mock.method(globalThis, "fetch", async (_, options) => {
+    assert.equal(options.body, body);
+    assert.deepEqual(await read(file), row("2026-11-29", hold));
+    return Response.json({ content: [{ type: "text", text: "Synthetic reply." }], usage: { input_tokens: 50, output_tokens: 400 } });
+  });
+  const makeProvider = (dailyCapUsd) => new AnthropicProvider({ model: MODEL, maxOutputTokens: 120_000, requestBudget: budget(file, { dailyCapUsd }) });
+
+  await assert.rejects(makeProvider((hold - 1) / 10_000_000).generate(request), DAILY);
+  assert.equal(fetch.mock.callCount(), 0);
+  await assert.rejects(fs.stat(file), { code: "ENOENT" });
+  assert.equal((await makeProvider(hold / 10_000_000).generate(request)).text, "Synthetic reply.");
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(await read(file), row("2026-11-29", 41_000));
 });
 
-test("spend survives a new ledger and resets at UTC midnight, using the day of dispatch", async (t) => {
+test("the daily balance resets at UTC midnight and the monthly balance survives UTC days and restart", async (t) => {
   const file = await spendFile(t);
   let time = LATE;
-  const options = { file, capUsd: 0.5, now: () => time };
-  const ledger = createSupervisorSpendLedger(options);
-  await ledger(MODEL, charge(50_000));
-
-  const restarted = createSupervisorSpendLedger(options);
-  await assert.rejects(restarted(MODEL, () => assert.fail("a capped call must not run")), CAPPED);
+  const options = { dailyCapUsd: 0.5, monthlyCapUsd: 0.65, now: () => time };
+  await invoke(budget(file, options), 50_000);
+  const restarted = budget(file, options);
+  await assert.rejects(invoke(restarted, 1, mustNotDispatch), DAILY);
   time = MIDNIGHT;
-  await restarted(MODEL, async (recordUsage) => {
-    time += 86_400_000;
-    recordUsage({ output_tokens: 100_000 });
-  });
-  assert.deepEqual(await read(file), { day: "2026-11-29", spendUnits: 10_000_000 });
-  await restarted(MODEL, charge(20_000));
-  assert.deepEqual(await read(file), { day: "2026-11-30", spendUnits: 2_000_000 });
+  await assert.rejects(invoke(restarted, 15_001, mustNotDispatch), MONTHLY);
+  await invoke(restarted, 15_000);
+  assert.deepEqual(await read(file), row("2026-11-30", 1_500_000, 6_500_000));
+  await assert.rejects(invoke(budget(file, options), 1, mustNotDispatch), MONTHLY);
+  time = NEXT_MONTH;
+  await invoke(restarted, 50_000);
+  assert.deepEqual(await read(file), row("2026-12-01", 5_000_000));
 });
 
-test("the ledger atomically replaces its file with mode 0600 and leaves no temporary", async (t) => {
+test("a daily-only ledger carries its recorded day into the monthly balance", async (t) => {
   const file = await spendFile(t);
-  const ledger = createSupervisorSpendLedger({ file, capUsd: 5, now: () => LATE });
-  await ledger(MODEL, charge(25_000));
+  await fs.writeFile(file, JSON.stringify({ day: "2026-11-29", spendUnits: 4_000_000 }));
+  const ledger = budget(file, { monthlyCapUsd: 0.5, now: () => MIDNIGHT });
+  await assert.rejects(invoke(ledger, 10_001, mustNotDispatch), MONTHLY);
+  await invoke(ledger, 10_000);
+  assert.deepEqual(await read(file), row("2026-11-30", 1_000_000, 5_000_000));
+});
+
+test("the ledger rebases an undispatched hold if the date changes during the write", async (t) => {
+  const file = await spendFile(t);
+  let time = NEXT_MONTH - 1;
+  const ledger = budget(file, { now: () => time });
+  await invoke(ledger, 10_000);
+  const rename = fs.rename;
+  t.mock.method(fs, "rename", async (...args) => {
+    await rename(...args);
+    time = NEXT_MONTH;
+  });
+  await invoke(ledger, 25_000, async (record) => {
+    assert.deepEqual(await read(file), row("2026-12-01", 2_500_000), "the hold is on disk for the dispatch month");
+    charge(5_000)(record);
+  });
+  assert.deepEqual(await read(file), row("2026-12-01", 500_000));
+});
+
+test("a hold moved at midnight in the same month is counted once", async (t) => {
+  const file = await spendFile(t);
+  let time = LATE;
+  const ledger = budget(file, { monthlyCapUsd: 0.2, now: () => time });
+  await invoke(ledger, 10_000);
+  const rename = fs.rename;
+  t.mock.method(fs, "rename", async (...args) => {
+    await rename(...args);
+    time = MIDNIGHT;
+  });
+  await invoke(ledger, 10_000);
+  assert.deepEqual(await read(file), row("2026-11-30", 1_000_000, 2_000_000));
+});
+
+test("the hold is fsynced before rename and the renamed entry is fsynced before dispatch", async (t) => {
+  const file = await spendFile(t);
+  const ledger = budget(file);
+  await invoke(ledger, 25_000);
   const previous = await fs.open(file, "r");
   t.after(() => previous.close());
-  await ledger(MODEL, charge(25_000));
-  assert.deepEqual(JSON.parse(await previous.readFile("utf8")), { day: "2026-11-28", spendUnits: 2_500_000 });
-  assert.deepEqual(await read(file), { day: "2026-11-28", spendUnits: 5_000_000 });
+  const events = [];
+  const open = fs.open;
+  t.mock.method(fs, "open", async (filename, ...args) => {
+    const handle = await open(filename, ...args);
+    const sync = handle.sync.bind(handle);
+    t.mock.method(handle, "sync", async () => {
+      const dir = filename === path.dirname(file);
+      assert.deepEqual(await read(dir ? file : filename), row("2026-11-29", 5_000_000));
+      await sync();
+      events.push(dir ? "directory fsynced" : "file fsynced");
+    });
+    return handle;
+  });
+  const rename = fs.rename;
+  t.mock.method(fs, "rename", async (...args) => {
+    await rename(...args);
+    events.push("renamed");
+  });
+  await invoke(ledger, 25_000, (record) => {
+    assert.deepEqual(events, ["file fsynced", "renamed", "directory fsynced"]);
+    charge(25_000)(record);
+  });
+  assert.deepEqual(JSON.parse(await previous.readFile("utf8")), row("2026-11-29", 2_500_000));
+  assert.deepEqual(await read(file), row("2026-11-29", 5_000_000));
   assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
   assert.notEqual((await previous.stat()).ino, (await fs.stat(file)).ino);
   assert.deepEqual(await fs.readdir(path.dirname(file)), ["spend.json"]);
 });
 
 test("an unreadable, corrupt or invalid ledger refuses a call without replacing the file", async (t) => {
-  for (const bad of ["{broken", '{"day":"2026-11-28","spendUnits":-1}', '{"day":"2026-11-31","spendUnits":0}', null]) {
+  for (const bad of ["{broken", '{"day":"2026-11-29","spendUnits":-1}', '{"day":"2026-11-31","spendUnits":0}',
+    JSON.stringify(row("2026-11-29", 1, 0)), null]) {
     const file = await spendFile(t);
     if (bad === null) await fs.mkdir(file);
     else await fs.writeFile(file, bad);
-    const ledger = createSupervisorSpendLedger({ file, capUsd: 5, now: () => LATE });
-    await assert.rejects(ledger(MODEL, () => assert.fail("a call must not run against an invalid ledger")), CAPPED);
+    await assert.rejects(invoke(budget(file), 1, mustNotDispatch), DAILY);
     if (bad === null) assert.ok((await fs.stat(file)).isDirectory());
     else assert.equal(await fs.readFile(file, "utf8"), bad);
   }
+});
+
+test("a valid date in the future refuses a call without overwriting the ledger", async (t) => {
+  const file = await spendFile(t);
+  const future = row("2026-11-30", 100);
+  await fs.writeFile(file, JSON.stringify(future));
+  await assert.rejects(invoke(budget(file), 1, mustNotDispatch), DAILY);
+  assert.deepEqual(await read(file), future);
+});
+
+test("deleting or lowering the file cannot reduce this process's current day or month spend", async (t) => {
+  const file = await spendFile(t);
+  let time = LATE;
+  const ledger = budget(file, { dailyCapUsd: 0.5, monthlyCapUsd: 0.6, now: () => time });
+  await invoke(ledger, 50_000, charge(49_999));
+  await fs.unlink(file);
+  await assert.rejects(invoke(ledger, 2, mustNotDispatch), DAILY);
+  await fs.writeFile(file, JSON.stringify(row("2026-11-29", 0)));
+  await invoke(ledger, 1);
+  await fs.writeFile(file, JSON.stringify(row("2026-11-29", 100)));
+  time = MIDNIGHT;
+  await assert.rejects(invoke(ledger, 10_001, mustNotDispatch), MONTHLY);
+  await invoke(ledger, 10_000);
+  assert.deepEqual(await read(file), row("2026-11-30", 1_000_000, 6_000_000));
 });
 
 test("queued calls check the ledger only after the preceding call records its actual cost", async (t) => {
   const file = await spendFile(t);
   const realRead = fs.readFile;
   const reads = t.mock.method(fs, "readFile", (...args) => realRead(...args));
-  const ledger = createSupervisorSpendLedger({ file, capUsd: 1.5, now: () => LATE });
+  const ledger = budget(file, { dailyCapUsd: 1.5 });
   const { promise: entered, resolve: markEntered } = Promise.withResolvers();
   const { promise: held, resolve: release } = Promise.withResolvers();
-  const first = ledger(MODEL, async (recordUsage) => {
+  const first = invoke(ledger, 150_000, async (record) => {
     markEntered();
     await held;
-    recordUsage({ output_tokens: 150_000 });
+    charge(125_000)(record);
   });
   await entered;
-  const second = ledger(MODEL, charge(25_000));
-  const refused = assert.rejects(second, CAPPED);
+  const second = invoke(ledger, 25_000);
   try {
     await new Promise(setImmediate);
     assert.equal(reads.mock.callCount(), 1);
   } finally {
     release();
     await first;
-    await refused;
+    await second;
   }
-  assert.deepEqual(await read(file), { day: "2026-11-28", spendUnits: 15_000_000 });
+  assert.deepEqual(await read(file), row("2026-11-29", 15_000_000));
 });
 
-test("a request cannot send without a writable ledger and an unsettled request survives as a one-dollar charge", async (t) => {
+test("a request cannot dispatch without a writable ledger and a restart retains an unsettled hold", async (t) => {
   const file = await spendFile(t);
-  const options = { file, capUsd: 1, now: () => LATE };
-  const unwritable = createSupervisorSpendLedger({ ...options, file: path.join(file, "missing-parent.json") });
-  await assert.rejects(unwritable(MODEL, () => assert.fail("an unrecordable call must not run")), CAPPED);
+  const options = { dailyCapUsd: 1 };
+  await assert.rejects(invoke(budget(path.join(file, "missing-parent.json"), options), 1, mustNotDispatch), DAILY);
 
-  const ledger = createSupervisorSpendLedger(options);
-  await ledger(MODEL, async (recordUsage) => {
-    const restarted = createSupervisorSpendLedger(options);
-    await assert.rejects(restarted(MODEL, () => assert.fail("a restart must retain the unsettled charge")), CAPPED);
-    recordUsage({ output_tokens: 10_000 });
+  await invoke(budget(file, options), 100_000, async () => {
+    await assert.rejects(invoke(budget(file, options), 1, mustNotDispatch), DAILY);
   });
-  assert.deepEqual(await read(file), { day: "2026-11-28", spendUnits: 1_000_000 });
+  assert.deepEqual(await read(file), row("2026-11-29", 10_000_000));
 });
 
-for (const [status, body] of [[400, "null"], [429, '{"error":{"message":"Synthetic rate limit"}}'], [529, "Synthetic overload"]]) {
-  test(`an HTTP ${status} without usage costs $0 and the next call can run`, async (t) => {
-    const file = await spendFile(t);
-    const ledger = createSupervisorSpendLedger({ file, capUsd: 1, now: () => LATE });
-    const provider = new AnthropicProvider({ model: MODEL, apiKey: "synthetic", requestBudget: ledger });
-    const responses = [
-      new Response(body, { status }),
-      Response.json({ content: [{ type: "text", text: "Synthetic reply." }], usage: { output_tokens: 25_000 } })
-    ];
-    const fetch = t.mock.method(globalThis, "fetch", async () => responses.shift());
-    const request = { system: "Synthetic rules.", user: "Synthetic question?" };
+test("a failed settlement write keeps the hold and blocks a same-day call that would still fit", async (t) => {
+  const file = await spendFile(t);
+  let time = LATE;
+  const ledger = budget(file, { now: () => time });
+  const rename = fs.rename;
+  let renames = 0;
+  t.mock.method(fs, "rename", async (...args) => {
+    if (++renames === 2) throw new Error("synthetic settlement write failure");
+    return rename(...args);
+  });
+  await assert.rejects(invoke(ledger, 25_000, charge(1)), DAILY);
+  assert.deepEqual(await read(file), row("2026-11-29", 2_500_000));
+  await assert.rejects(invoke(ledger, 1, mustNotDispatch), DAILY);
+  time = MIDNIGHT;
+  await invoke(ledger, 1);
+  assert.deepEqual(await read(file), row("2026-11-30", 100, 2_500_100));
+});
 
-    await assert.rejects(provider.generate(request), { message: `Anthropic returned HTTP ${status}.` });
-    assert.deepEqual(await read(file), { day: "2026-11-28", spendUnits: 0 });
-    assert.equal((await provider.generate(request)).text, "Synthetic reply.");
-    assert.equal(fetch.mock.callCount(), 2);
-    assert.deepEqual(await read(file), { day: "2026-11-28", spendUnits: 2_500_000 });
+const ERRORS = [
+  [400, "invalid_request_error"], [401, "authentication_error"], [403, "permission_error"], [404, "not_found_error"],
+  [413, "request_too_large"], [429, "rate_limit_error"], [529, "overloaded_error"]
+];
+const REQUEST = { system: "Synthetic rules.", user: "Synthetic question?" };
+const ERROR = { type: "error", error: { type: "overloaded_error" } };
+
+function stubResponse(t, file, response) {
+  const provider = new AnthropicProvider({ model: MODEL, apiKey: "synthetic", requestBudget: budget(file) });
+  let hold;
+  t.mock.method(globalThis, "fetch", async (_, { body }) => {
+    hold = Buffer.byteLength(body) * 40 + JSON.parse(body).max_tokens * 100;
+    assert.deepEqual(await read(file), row("2026-11-29", hold));
+    return response();
+  });
+  return { generate: () => provider.generate(REQUEST), hold: () => hold };
+}
+
+for (const [status, type] of ERRORS) {
+  test(`a whole Anthropic HTTP ${status} error settles at $0`, async (t) => {
+    const file = await spendFile(t);
+    const stub = stubResponse(t, file, () => Response.json({ type: "error", error: { type } }, { status }));
+    await assert.rejects(stub.generate(), { message: `Anthropic returned HTTP ${status}.` });
+    assert.deepEqual(await read(file), row("2026-11-29", 0));
   });
 }
 
-test("a network error before any response keeps the $1 reserve", async (t) => {
-  const file = await spendFile(t);
-  const ledger = createSupervisorSpendLedger({ file, capUsd: 1, now: () => LATE });
-  const provider = new AnthropicProvider({ model: MODEL, apiKey: "synthetic", requestBudget: ledger });
-  const cause = new TypeError("Synthetic network failure");
-  t.mock.method(globalThis, "fetch", async () => { throw cause; });
-
-  await assert.rejects(provider.generate({ system: "Synthetic rules.", user: "Synthetic question?" }), {
-    message: "Anthropic request failed during generation.", cause
+for (const [name, response, message] of [
+  ["a different HTTP status with an Anthropic error type", () => Response.json(ERROR, { status: 500 }), /HTTP 500/u],
+  ["an allowed status with an unknown error type", () => Response.json({ error: { type: "synthetic_gateway_error" } }, { status: 529 }), /HTTP 529/u],
+  ["an allowed status with unparseable JSON", () => new Response("truncated {", { status: 529 }), /HTTP 529/u],
+  ["an allowed status with an unreadable body", () => ({ status: 529, headers: new Headers(), ok: false, json: async () => { throw new Error("synthetic disconnect"); } }), /HTTP 529/u],
+  ["no response", async () => { throw new TypeError("synthetic network failure"); }, /request failed/u],
+  ["a timeout", async () => { throw new DOMException("synthetic timeout", "TimeoutError"); }, /request failed/u],
+  ["an abort", async () => { throw new DOMException("synthetic abort", "AbortError"); }, /request failed/u],
+  ["a success without usage", () => Response.json({ content: [{ type: "text", text: "Synthetic reply." }] }), null],
+  ["a success with only output usage", () => Response.json({ content: [{ type: "text", text: "Synthetic reply." }], usage: { output_tokens: 0 } }), null]
+]) {
+  test(`${name} keeps the full hold`, async (t) => {
+    const file = await spendFile(t);
+    const stub = stubResponse(t, file, response);
+    if (message) await assert.rejects(stub.generate(), message);
+    else assert.equal((await stub.generate()).text, "Synthetic reply.");
+    assert.deepEqual(await read(file), row("2026-11-29", stub.hold()));
   });
-  assert.deepEqual(await read(file), { day: "2026-11-28", spendUnits: 10_000_000 });
-});
+}
 
-test("an HTTP 200 without usage keeps the $1 reserve", async (t) => {
+test("a call finishing after month rollover settles against its UTC dispatch date", async (t) => {
   const file = await spendFile(t);
-  const ledger = createSupervisorSpendLedger({ file, capUsd: 1, now: () => LATE });
-  const provider = new AnthropicProvider({ model: MODEL, apiKey: "synthetic", requestBudget: ledger });
-  t.mock.method(globalThis, "fetch", async () => Response.json({ content: [{ type: "text", text: "Synthetic reply." }] }));
-
-  assert.equal((await provider.generate({ system: "Synthetic rules.", user: "Synthetic question?" })).text, "Synthetic reply.");
-  assert.deepEqual(await read(file), { day: "2026-11-28", spendUnits: 10_000_000 });
-});
-
-test("an API timeout or interrupted success costs $1 and a response with usage is priced", async (t) => {
-  const file = await spendFile(t);
-  const ledger = createSupervisorSpendLedger({ file, capUsd: 5, now: () => LATE });
-  const provider = new AnthropicProvider({ model: MODEL, apiKey: "synthetic", requestBudget: ledger });
-  const responses = [
-    () => Promise.reject(new DOMException("Synthetic timeout", "TimeoutError")),
-    () => ({ ok: true, headers: new Headers(), json: async () => { throw new Error("Synthetic response disconnect"); } }),
-    () => Response.json({ stop_reason: "refusal", usage: { output_tokens: 25_000 } }),
-    () => Response.json({ usage: { output_tokens: 25_000 } }, { status: 400 })
-  ];
-  t.mock.method(globalThis, "fetch", async () => responses.shift()());
-  for (const [message, spendUnits] of [[/request failed/u, 10_000_000], [/returned no text/u, 20_000_000], [/refused the request/u, 22_500_000], [/returned HTTP 400/u, 25_000_000]]) {
-    await assert.rejects(provider.generate({ system: "Synthetic rules.", user: "Synthetic question?" }), message);
-    assert.deepEqual(await read(file), { day: "2026-11-28", spendUnits });
-  }
+  let time = NEXT_MONTH - 1;
+  const ledger = budget(file, { now: () => time });
+  await invoke(ledger, 10_000, (record) => {
+    time = NEXT_MONTH;
+    charge(5_000)(record);
+  });
+  assert.deepEqual(await read(file), row("2026-11-30", 500_000));
+  await invoke(ledger, 2_000);
+  assert.deepEqual(await read(file), row("2026-12-01", 200_000));
 });

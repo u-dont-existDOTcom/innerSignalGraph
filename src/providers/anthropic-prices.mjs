@@ -7,18 +7,23 @@ const PRICES = Object.freeze({
 });
 
 export const hasAnthropicPrice = (model) => Object.hasOwn(PRICES, model);
+const isTokenCount = (count) => Number.isSafeInteger(count) && count >= 0;
 
-// Null means the price or a usable token count is unavailable. Anthropic's split, when
-// present, accounts for cache writes in place of the aggregate count.
+export function anthropicMaximumCallCostUsd(model, body, maxOutputTokens) {
+  if (!hasAnthropicPrice(model) || !isTokenCount(maxOutputTokens)) return null;
+  const { write1h, output } = PRICES[model];
+  return (write1h * Buffer.byteLength(body, "utf8") + output * maxOutputTokens) / 1_000_000;
+}
+
+// A partial receipt cannot replace the hold. Price any cache-write tokens whose TTL is unknown at the highest rate.
 export function anthropicCallCostUsd(model, usage) {
-  if (!hasAnthropicPrice(model) || !usage) return null;
-  const split = usage.cache_creation;
-  const hasSplit = split?.ephemeral_5m_input_tokens !== undefined || split?.ephemeral_1h_input_tokens !== undefined;
-  const counts = [usage.input_tokens, hasSplit ? split.ephemeral_5m_input_tokens : usage.cache_creation_input_tokens,
-    hasSplit ? split.ephemeral_1h_input_tokens : undefined, usage.cache_read_input_tokens, usage.output_tokens];
-  if (counts.every((count) => count === undefined)
-    || counts.some((count) => count !== undefined && (!Number.isSafeInteger(count) || count < 0))) return null;
+  if (!hasAnthropicPrice(model) || !isTokenCount(usage?.input_tokens) || !isTokenCount(usage?.output_tokens)) return null;
+  const { cache_creation: split, cache_creation_input_tokens: aggregate = 0, cache_read_input_tokens: readTokens = 0 } = usage;
+  if (split !== undefined && (!split || typeof split !== "object" || Array.isArray(split))) return null;
+  const { ephemeral_5m_input_tokens: write5mTokens = 0, ephemeral_1h_input_tokens: write1hTokens = 0 } = split ?? {};
+  if (![aggregate, readTokens, write5mTokens, write1hTokens].every(isTokenCount)) return null;
+  const unsplit = Math.max(0, aggregate - write5mTokens - write1hTokens);
   const { input, write5m, write1h, read, output } = PRICES[model];
-  const [inputTokens = 0, write5mTokens = 0, write1hTokens = 0, readTokens = 0, outputTokens = 0] = counts;
-  return (input * inputTokens + write5m * write5mTokens + write1h * write1hTokens + read * readTokens + output * outputTokens) / 1_000_000;
+  return (input * usage.input_tokens + write5m * write5mTokens + write1h * (write1hTokens + unsplit)
+    + read * readTokens + output * usage.output_tokens) / 1_000_000;
 }
