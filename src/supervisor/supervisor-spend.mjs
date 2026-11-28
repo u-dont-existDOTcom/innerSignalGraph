@@ -31,6 +31,10 @@ export function readSupervisorMonthlyCap(environment) {
 
 const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
 const utcMonth = (day) => day.slice(0, 7);
+function validDay(day) {
+  const date = typeof day === "string" ? Date.parse(`${day}T00:00:00.000Z`) : NaN;
+  return Number.isFinite(date) && day === utcDay(date);
+}
 const capReached = (period = "daily") => new RuntimeError(`The supervisor review's ${period} spending cap has been reached.`, {
   code: `SUPERVISOR_${period.toUpperCase()}_CAP_REACHED`
 });
@@ -63,8 +67,11 @@ export async function readSupervisorSpendLedger(file, day = utcDay(Date.now())) 
     if (error?.code === "ENOENT") return null;
     throw ledgerUnreadable();
   }
-  const entryDate = typeof entry?.day === "string" ? Date.parse(`${entry.day}T00:00:00.000Z`) : NaN;
-  if (!Number.isFinite(entryDate) || entry.day !== utcDay(entryDate) || entry.day > day || !validUnits(entry.spendUnits)) throw ledgerUnreadable();
+  if (!validDay(entry?.day) || entry.day > day || !validUnits(entry.spendUnits)) throw ledgerUnreadable();
+  if (entry.earlierHolds !== undefined && (!Array.isArray(entry.earlierHolds)
+    || entry.earlierHolds.some((hold) => !validDay(hold?.day) || hold.day >= entry.day || !validUnits(hold.units)))) {
+    throw ledgerUnreadable();
+  }
   // A daily-only ledger has no record of earlier days. Carry forward the spend it does record.
   if (entry.month === undefined && entry.monthSpendUnits === undefined) {
     return { ...entry, month: utcMonth(entry.day), monthSpendUnits: entry.spendUnits };
@@ -128,7 +135,7 @@ export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, 
       month,
       monthSpendUnits: balance.monthSpendUnits + (month === utcMonth(hold.day) ? units : 0)
     };
-    // The current day already includes its own holds. Preserve older in-flight holds across ledger rollover.
+    // The current day already includes its own holds. Preserve older holds without a receipt across rollover.
     const earlierHolds = [...holds].filter(({ day }) => day !== entry.day);
     if (earlierHolds.length) entry.earlierHolds = earlierHolds;
     try {
@@ -207,14 +214,16 @@ export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, 
       return await request((value) => { receipt = value; });
     } finally {
       const cost = receipt?.unbilled === true ? 0 : anthropicCallCostUsd(model, receipt?.usage);
-      const units = cost === null ? hold.units : Math.round(cost * UNITS_PER_USD);
-      const aboveHold = units > hold.units;
-      // Block admission as soon as the overage is known, including while settlement waits or fails.
-      if (aboveHold) aboveHoldMonths.add(utcMonth(hold.day));
-      try {
-        await enqueue(() => settle(hold, units));
-      } finally {
-        if (aboveHold) throw spendAboveHold();
+      if (cost !== null) {
+        const units = Math.round(cost * UNITS_PER_USD);
+        const aboveHold = units > hold.units;
+        // Block admission as soon as the overage is known, including while settlement waits or fails.
+        if (aboveHold) aboveHoldMonths.add(utcMonth(hold.day));
+        try {
+          await enqueue(() => settle(hold, units));
+        } finally {
+          if (aboveHold) throw spendAboveHold();
+        }
       }
     }
   }
@@ -231,6 +240,7 @@ export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, 
     requestBudget,
     async initialize() {
       remembered = await readSupervisorSpendLedger(file, utcDay(now()));
+      for (const hold of remembered?.earlierHolds ?? []) holds.add(hold);
     },
     close() {
       closing = true;

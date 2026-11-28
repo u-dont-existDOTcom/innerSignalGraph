@@ -175,7 +175,10 @@ test("the hold is fsynced before rename and the renamed entry is fsynced before 
 
 test("an unreadable, corrupt or invalid ledger refuses a call without replacing the file", async (t) => {
   for (const bad of ["{broken", '{"day":"2026-11-29","spendUnits":-1}', '{"day":"2026-11-31","spendUnits":0}',
-    JSON.stringify(row("2026-11-29", 1, 0)), null]) {
+    JSON.stringify(row("2026-11-29", 1, 0)), ...[
+      {}, [null], [{ day: "2026-11-29", units: 100 }], [{ day: "2026-11-31", units: 100 }],
+      [{ day: "2026-11-28", units: -1 }], [{ day: "2026-11-28", units: "100" }]
+    ].map((earlierHolds) => JSON.stringify({ ...row("2026-11-29", 0), earlierHolds })), null]) {
     const file = await spendFile(t);
     if (bad === null) await fs.mkdir(file);
     else await fs.writeFile(file, bad);
@@ -209,39 +212,36 @@ test("deleting or lowering the file cannot reduce this process's current day or 
   assert.deepEqual(await read(file), row("2026-11-30", 1_000_000, 6_000_000));
 });
 
-test("overlapping calls persist both holds and settle in either order", async (t) => {
-  const file = await spendFile(t);
-  const ledger = createSupervisorSpendLedger({ file, dailyCapUsd: 1.5, monthlyCapUsd: 150, now: () => LATE });
-  const { promise: entered, resolve: markEntered } = Promise.withResolvers();
-  const { promise: held, resolve: release } = Promise.withResolvers();
-  const first = invoke(ledger.requestBudget, 100_000, async (record) => {
-    markEntered();
-    await held;
-    charge(50_000)(record);
-  });
-  await entered;
-  const second = invoke(ledger.requestBudget, 50_000, async (record) => {
-    assert.deepEqual(await read(file), row("2026-11-29", 15_000_000));
-    charge(25_000)(record);
-  });
-  try {
-    await beforeRelease(second);
-    assert.deepEqual(await read(file), row("2026-11-29", 12_500_000));
-    let closed = false;
-    const closing = ledger.close().then(() => { closed = true; });
+test("shutdown waits for both overlapping calls to settle in either order", async (t) => {
+  for (const firstToSettle of [0, 1]) {
+    const file = await spendFile(t);
+    const ledger = createSupervisorSpendLedger({ file, dailyCapUsd: 1.5, monthlyCapUsd: 150, now: () => LATE });
+    const entered = [Promise.withResolvers(), Promise.withResolvers()];
+    const held = [Promise.withResolvers(), Promise.withResolvers()];
+    const requests = [100_000, 50_000].map((limit, index) => invoke(ledger.requestBudget, limit, async (record) => {
+      entered[index].resolve();
+      await held[index].promise;
+      charge(limit / 2)(record);
+    }));
     try {
+      await beforeRelease(Promise.all(entered.map(({ promise }) => promise)));
+      assert.deepEqual(await read(file), row("2026-11-29", 15_000_000));
+      let closed = false;
+      const closing = ledger.close().then(() => { closed = true; });
+      held[firstToSettle].resolve();
+      await requests[firstToSettle];
       await new Promise(setImmediate);
-      assert.equal(closed, false, "shutdown still waits for the first request's settlement");
+      assert.equal(closed, false, "shutdown still waits for the other request's settlement");
+      assert.deepEqual(await read(file), row("2026-11-29", firstToSettle === 0 ? 10_000_000 : 12_500_000));
+      held[1 - firstToSettle].resolve();
+      await Promise.all([...requests, closing]);
+      assert.deepEqual(await read(file), row("2026-11-29", 7_500_000));
     } finally {
-      release();
-      await closing;
+      for (const gate of held) gate.resolve();
+      await Promise.allSettled(requests);
+      await ledger.close();
     }
-  } finally {
-    release();
-    await Promise.allSettled([first, second]);
   }
-  await first;
-  assert.deepEqual(await read(file), row("2026-11-29", 7_500_000));
 });
 
 for (const [period, limit, options, finishDate, expectedMonth] of [
@@ -279,6 +279,48 @@ for (const [period, limit, options, finishDate, expectedMonth] of [
     } finally {
       release();
       await first;
+    }
+  });
+
+  test(`a rollover hold without a receipt counts toward the ${period} cap after restart and after an uncertain outcome`, async (t) => {
+    const file = await spendFile(t);
+    let time = finishDate - 1;
+    const settings = { file, dailyCapUsd: 5, monthlyCapUsd: 150, ...options, now: () => time };
+    const ledger = createSupervisorSpendLedger(settings);
+    await ledger.initialize();
+    const entered = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    const first = assert.rejects(invoke(ledger.requestBudget, 60_000, async () => {
+      entered.resolve();
+      await held.promise;
+      throw new Error("synthetic timeout without a receipt");
+    }), /synthetic timeout/u);
+    try {
+      await beforeRelease(entered.promise);
+      const dispatchDay = new Date(time).toISOString().slice(0, 10);
+      time = finishDate;
+      await beforeRelease(invoke(ledger.requestBudget, 40_000));
+      const day = new Date(time).toISOString().slice(0, 10);
+      const full = {
+        ...row(day, 4_000_000, finishDate === MIDNIGHT ? 10_000_000 : 4_000_000),
+        earlierHolds: [{ day: dispatchDay, units: 6_000_000 }]
+      };
+      assert.deepEqual(await read(file), full);
+
+      // A fresh ledger has only the file available while the first call still lacks a receipt.
+      const restarted = createSupervisorSpendLedger(settings);
+      await restarted.initialize();
+      await assert.rejects(invoke(restarted.requestBudget, 1, mustNotDispatch), limit);
+      await restarted.close();
+
+      held.resolve();
+      await first;
+      assert.deepEqual(await read(file), full);
+      await assert.rejects(invoke(ledger.requestBudget, 1, mustNotDispatch), limit);
+    } finally {
+      held.resolve();
+      await first;
+      await ledger.close();
     }
   });
 }

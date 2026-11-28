@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import path from "node:path";
 import { CASE_ID, OTHER_CASE_ID, makeReplyEnvironment } from "./fixtures/supervisor-reply-environment.mjs";
 
 // Reviews take minutes in life, so a call is answered within a bounded time and the review carries on in the background, one
@@ -204,14 +206,47 @@ test("two cases are reviewed together up to the concurrency limit, and the rest 
     const release = () => { gates[1].resolve(); gates[2].resolve(); };
     t.after(release);
     const a = await env.submit({ case_id: CASE_ID, text: "Synthetic reply for the first case.", idempotency_key: "key-one" });
+    await until(() => env.provider.counts.audit === 1, "the first review to reach its audit", 30_000);
     const b = await env.submit({ case_id: OTHER_CASE_ID, text: "Synthetic reply for the second case.", idempotency_key: "key-two" });
     assert.equal(a.status, "reviewing");
     assert.equal(b.status, "reviewing");
     if (concurrency === 2) {
-      await until(() => env.provider.counts.audit === 2, "both cases to be under review at once");
+      await until(() => env.provider.counts.audit === 2, "both cases to be under review at once", 30_000);
       assert.equal(env.provider.peak.audits, 2);
+      const writes = new Map([CASE_ID, OTHER_CASE_ID].map((id) => [path.join(env.rootDir, `${id}.vault.json`), deferred()]));
+      const writing = new Set();
+      const rename = fs.rename;
+      const renameMock = t.mock.method(fs, "rename", async (from, to) => {
+        if (writes.has(to) && !writing.has(to)) {
+          writing.add(to);
+          await writes.get(to).promise;
+        }
+        return rename(from, to);
+      });
+      let rootMkdirs = 0;
+      const mkdir = fs.mkdir;
+      const mkdirMock = t.mock.method(fs, "mkdir", (dir, options) => {
+        if (dir === env.rootDir) rootMkdirs += 1;
+        return mkdir(dir, options);
+      });
+      try {
+        gates[1].resolve();
+        await until(() => writing.size === 1, "the first audit write to hold the vault lock", 30_000);
+        const before = rootMkdirs;
+        gates[2].resolve();
+        // From the model result to the lock's mkdir, only promise callbacks run. The first rename stays gated.
+        await new Promise(setImmediate);
+        assert.equal(rootMkdirs, before, "the second review must queue before trying to take the vault lock");
+        writes.get(path.join(env.rootDir, `${CASE_ID}.vault.json`)).resolve();
+        await until(() => writing.size === 2, "the second audit write to reach the vault", 30_000);
+      } finally {
+        for (const gate of writes.values()) gate.resolve();
+        release();
+        await env.runner.idle();
+        renameMock.mock.restore();
+        mkdirMock.mock.restore();
+      }
     } else {
-      await until(() => env.provider.counts.audit === 1, "the first case to be under review", 30_000);
       await sleep(60);
       assert.equal(env.provider.counts.audit, 1, "with room for one, the second case waits");
       assert.deepEqual(env.runner.stats(), { running: 1, waiting: 1, jobs: 2 });
