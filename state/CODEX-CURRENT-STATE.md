@@ -4,7 +4,8 @@
 
 - **Owner decision and baseline.** Answer `i87 1b` approved using the owner's Anthropic API key for the existing connector review after adding a daily cap. The local branch `claude/draft-review-daily-cap-20261128` starts at `main` `4ef61443c`. Commits `ee8a64aa7` and `e1ad62b1e` contain the price table, request caching and the cap.
 - **Runtime.** The connector's Anthropic API calls share a persisted UTC ledger with a $5 default and fixed refusal codes. The configured reviewer and renderer both need a price. One in-flight call can exceed the day's threshold. The default thresholds total $155 over 31 days before overages, so the daily cap alone cannot guarantee a $200 account-wide monthly ceiling. See “Deploying” in `docs/PRIVATE-CASE-CONTINUITY.md`.
-- **Verification and next step.** On Node 24.18.0 the seven `tests/supervisor-reply-*.test.mjs` files passed with `node --test --test-concurrency=2` (80 passed). The targeted tests detected 21 temporary rule removals or changes. All model traffic was stubbed and the connector fixtures used localhost. The feature awaits Claude review in this checkout before any deployment or key configuration.
+- **Claude review, fix round 1.** `985e1cb8d` settles HTTP responses with status 400 or higher and absent usage at $0. A transport failure or a successful response without usable usage keeps the $1 reserve. `2accc1102` reads the cap setting only when draft review is enabled.
+- **Verification and next step.** On Node 24.18.0 the seven `tests/supervisor-reply-*.test.mjs` files passed with `node --test --test-concurrency=2` (86 passed). Four temporary source changes triggered all six new regression tests. The model calls were stubbed and the connector fixtures used localhost. This checkout is ready for Claude to review the fixes before any deployment or key configuration.
 
 ## Therapy skill 0.2.9, the owner's line in the forgiveness box, live — 25 November 2026
 
