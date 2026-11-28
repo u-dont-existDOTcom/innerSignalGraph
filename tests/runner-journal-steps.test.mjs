@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import fsPromises from "node:fs/promises";
 import { Readable } from "node:stream";
 import { EventEmitter } from "node:events";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fsSync from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -111,12 +111,12 @@ function localServer(t, server) {
   t.after(() => listeners.delete(base));
   return base;
 }
-function request(address, { method = "GET", headers = {}, body = null, onBodyRead, signal } = {}) {
+function request(address, { method = "GET", headers = {}, body = null, onBodyRead, beforeResponseEnd, signal } = {}) {
   const url = new URL(address);
   const req = Readable.from((function* () {
     onBodyRead?.();
     for (const chunk of body === null ? [] : Array.isArray(body) ? body : [body]) yield Buffer.from(chunk);
-  })());
+  })(), { emitClose: !beforeResponseEnd });
   Object.assign(req, { method, url: url.pathname + url.search, headers: { host: url.host, ...headers } });
   return new Promise((resolve, reject) => {
     let status;
@@ -130,10 +130,12 @@ function request(address, { method = "GET", headers = {}, body = null, onBodyRea
         this.headersSent = true;
       },
       end(text = "") {
+        if (beforeResponseEnd?.(req, res, text) === false) return;
         this.writableEnded = true;
         this.writableFinished = true;
         resolve(new Response(text, { status, headers: fields }));
-      }
+      },
+      destroy() { reject(new Error("Synthetic response loss")); }
     });
     const disconnect = () => { res.destroyed = true; res.emit("close"); };
     signal?.addEventListener("abort", disconnect, { once: true });
@@ -473,6 +475,8 @@ async function peoplePage(t, { view, launcher = "on", answers = {} }) {
   const context = vm.createContext({
     document,
     AbortController,
+    crypto,
+    setTimeout,
     $: (selector) => document.querySelector(selector),
     runnerTrial: { launcher },
     fetch: async (url, init = {}) => {
@@ -765,6 +769,63 @@ test("a date-heavy preview at the import limit finishes promptly, and the route 
   }
 });
 
+test("a file with many short undated paragraphs is refused before quote segmentation", async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const text = "X\n\n".repeat(JOURNAL_GRAPH_CONTRACT.source_defaults.file_max_pages * 5);
+  const refused = await upload(s.base, caseId, "text", Buffer.from(text));
+  assert.equal(refused.status, 400);
+  assert.deepEqual(await refused.json(), {
+    code: "RUNNER_JOURNAL_FILE_INVALID", error: "This file has too many paragraphs to preview."
+  });
+});
+
+test("the quote-piece preflight refuses a single undated paragraph too wide to bound", async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const refused = await upload(s.base, caseId, "text", Buffer.from("x".repeat(3_600_000)));
+  assert.equal(refused.status, 400);
+  assert.deepEqual(await refused.json(), {
+    code: "RUNNER_JOURNAL_FILE_INVALID", error: "This file would make too many quote pieces to preview."
+  });
+});
+
+for (const [mode, loseResponse] of [
+  ["response close", (_req, res) => res.emit("close")],
+  ["response error", (_req, res) => {
+    res.once("error", () => {});
+    res.emit("error", new Error("Synthetic write error"));
+  }],
+  ["unfinished request close", (req) => { req.complete = false; req.emit("close"); }],
+  ["synchronous write failure", () => { throw new Error("Synthetic write failure"); }]
+]) {
+  test(`a completed preview is dropped when its ID is lost to ${mode}`, async (t) => {
+    const s = await trialServer(t);
+    const [caseId] = s.clientCases;
+    await setWords(s.home, stampConsent(2));
+    const steps = s.trial.journalSteps;
+    const ticket = steps.admit(caseId);
+    let previewId;
+    await assert.rejects(upload(s.base, caseId, "text", inventedText, {}, {
+      beforeResponseEnd(req, res, text) {
+        previewId = JSON.parse(text).previewId;
+        assert.equal(steps.getPreview(ticket, previewId).previewId, previewId);
+        if (mode === "synchronous write failure") loseResponse(req, res);
+        else setImmediate(() => {
+          loseResponse(req, res);
+          res.destroy();
+        });
+        return false;
+      }
+    }), /Synthetic response loss/u);
+    assert.ok(previewId);
+    assert.throws(() => steps.getPreview(ticket, previewId), { code: "RUNNER_JOURNAL_PREVIEW_GONE" });
+    assert.equal((await upload(s.base, caseId, "text", inventedText)).status, 200);
+  });
+}
+
 test("a text preview writes nothing, shows only counts, dates and opaque id, picks the ordered dates, and hands BOM and text to stage 3 only", async (t) => {
   const s = await trialServer(t);
   const [a] = s.clientCases;
@@ -984,12 +1045,14 @@ test("People uploads bytes without a filename, shows both date orders and the di
     ambiguousDates: 1, outOfOrder: 0, addMore: null, questionFloorMet: false,
     reading: { pages: 1, unreadablePages: 0, heldBackPages: 0, calls: 2, minimumSeconds: 30, maximumSeconds: 90 } });
   const previewId = "7".repeat(64);
+  const cancelAnswer = Promise.withResolvers();
   const p = await peoplePage(t, { view: viewOf([ownEntry(), clientEntry({ consent: "confirmed", words: 2 }),
     clientEntry({ consent: "confirmed", words: 1 }, { caseId: CASE_B, number: 2 }),
     clientEntry({ consent: "confirmed", words: 2 }, { caseId: "case-44444444-4444-4444-8444-444444444444", number: 3, ready: false })]),
   answers: { [previewRoute]: [{ status: 200, body: { previewId, kind: "text", bytes: inventedText.length, pdf: null,
     preferred: "day_first", dateOrders: { day_first: stats("2020-04-03"), month_first: stats("2020-03-04") } } }],
-  [keyRoute]: [{ status: 200, body: { publicKey: "SyntheticPublicKey" } }] } });
+  [keyRoute]: [{ status: 200, body: { publicKey: "SyntheticPublicKey" } }],
+  [cancelRoute]: [() => cancelAnswer.promise] } });
   assert.equal(p.button(0, "Add journal"), undefined);
   assert.equal(p.button(3, "Add journal"), undefined);
   p.button(2, "Add journal").click();
@@ -1019,36 +1082,50 @@ test("People uploads bytes without a filename, shows both date orders and the di
   assert.equal(read.hidden, false);
   assert.match(p.document.querySelector("#runner-journal-preview").textContent, /Comes with the next build/u);
   p.document.querySelector("#runner-journal-cancel").click();
+  assert.equal(p.document.querySelector("#runner-journal-preview").hidden, false);
+  assert.deepEqual(JSON.parse(p.fetched.find(({ url }) => url === cancelRoute).body), { caseId: CASE_A, previewId });
+  cancelAnswer.resolve({ ok: true, json: async () => ({ cancelled: true }) });
   await p.settle();
   assert.equal(p.document.querySelector("#runner-journal-preview").hidden, true);
-  assert.deepEqual(JSON.parse(p.fetched.find(({ url }) => url === cancelRoute).body), { caseId: CASE_A, previewId });
   p.button(1, "Key for a copy from the server").click();
   await p.settle();
   assert.equal(p.document.querySelector("#runner-people output:not([hidden])").textContent, "SyntheticPublicKey");
 });
 
-test("People Cancel aborts a sealed upload in flight and says when cancellation takes effect", async (t) => {
-  let started;
-  const sending = new Promise((resolve) => { started = resolve; });
-  const p = await peoplePage(t, { view: viewOf([clientEntry({ consent: "confirmed", words: 2 })]), answers: {
-    [previewRoute]: [({ signal }) => new Promise((resolve, reject) => {
-      started(signal);
-      if (signal) signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-      else setImmediate(() => resolve({ ok: true, json: async () => ({ kind: "sealed" }) }));
-    })]
-  } });
-  p.button(0, "Add journal").click();
-  const upload = vm.runInContext('uploadRunnerJournal({name: "invented.sealed.json", size: 15})', p.context);
-  const signal = await sending;
-  assert.match(p.document.querySelector("#runner-journal-status").textContent, /Importing.*Cancel stops it before the copy is named/u);
-  p.document.querySelector("#runner-journal-cancel").click();
-  assert.equal(signal?.aborted, true, "Cancel aborted the fetch");
-  await upload;
-  assert.equal(p.changes(), 0);
-});
+for (const kept of [false, true]) {
+  test(`People Cancel keeps a sealed upload open and shows it was ${kept ? "already kept" : "stopped"}`, async (t) => {
+    const sending = Promise.withResolvers();
+    const answer = Promise.withResolvers();
+    const cancelling = Promise.withResolvers();
+    const p = await peoplePage(t, { view: viewOf([clientEntry({ consent: "confirmed", words: 2 })]), answers: {
+      [previewRoute]: [(init) => { sending.resolve(init); return answer.promise; }],
+      [cancelRoute]: [({ body }) => {
+        cancelling.resolve(JSON.parse(body));
+        return { ok: true, json: async () => ({ stopping: !kept }) };
+      }]
+    } });
+    p.button(0, "Add journal").click();
+    const upload = vm.runInContext('uploadRunnerJournal({name: "invented.sealed.json", size: 15})', p.context);
+    const { signal, headers } = await sending.promise;
+    const status = p.document.querySelector("#runner-journal-status");
+    const panel = p.document.querySelector("#runner-journal-preview");
+    assert.match(status.textContent, /Importing.*Cancel stops it before the copy is named/u);
+    panel.querySelector("#runner-journal-cancel").click();
+    assert.equal(panel.hidden, false);
+    assert.equal(signal.aborted, false);
+    assert.deepEqual(await cancelling.promise, { caseId: CASE_A, uploadId: headers["x-runner-journal-upload"] });
+    await p.settle();
+    assert.equal(panel.hidden, false);
+    answer.resolve({ ok: kept, json: async () => kept ? { kind: "sealed", records: 4, passages: 1 }
+      : { code: "RUNNER_JOURNAL_UPLOAD_CANCELLED", error: "The journal upload was cancelled." } });
+    await upload;
+    assert.match(status.textContent, kept ? /already kept/u : /upload was cancelled/u);
+    assert.equal(p.changes(), kept ? 1 : 0);
+  });
+}
 
-async function pendingSealedCopy(t) {
-  const s = await trialServer(t);
+async function pendingSealedCopy(t, options) {
+  const s = await trialServer(t, options);
   const [caseId] = s.clientCases;
   await setWords(s.home, stampConsent(2));
   const bytes = await sealedFor(t, s, caseId, ["Invented passage for cancellation."]);
@@ -1087,6 +1164,125 @@ test("disconnect during sealed corpus writes removes the unpublished staging cop
   } finally { intercepted.mock.restore(); }
   assert.equal(wrote, true);
   await assertUnmadeCopy();
+  assert.equal((await upload(s.base, caseId, "sealed", bytes)).status, 200);
+});
+
+for (const stop of ["Cancel", "consent withdrawal", "Delete", "an encrypted write failure"]) {
+  test(`${stop} removes the staged sealed copy and reservation and allows the same file to be retried`, { timeout: 15_000 }, async (t) => {
+    const { s, caseId, bytes, directory, assertUnmadeCopy } = await pendingSealedCopy(t);
+    const uploadId = randomUUID();
+    const rename = fs.rename.bind(fs);
+    let stopped = false;
+    let deletion;
+    const intercepted = t.mock.method(fs, "rename", async (from, to) => {
+      await rename(from, to);
+      if (stopped || path.dirname(to) !== directory || !to.endsWith(".journal-object.json")) return;
+      stopped = true;
+      if (stop === "Cancel") {
+        const other = await post(s.base, cancelRoute, { caseId: s.clientCases[1], uploadId });
+        assert.deepEqual(other.json, { stopping: false });
+        const cancel = await post(s.base, cancelRoute, { caseId, uploadId });
+        assert.deepEqual(cancel.json, { stopping: true });
+      } else if (stop === "consent withdrawal") {
+        const withdrawn = await post(s.base, "/v1/runner/consent", { caseId, action: "withdraw", parts: ["journal"] });
+        assert.equal(withdrawn.status, 200);
+      } else if (stop === "Delete") {
+        // With the vault refusing Delete, the import still has to roll back its own writes.
+        s.refuseNextDelete();
+        deletion = post(s.base, "/v1/case/delete", { caseId, confirmation: "DELETE" });
+        while (!s.trial.journalSteps.deleting(caseId)) await new Promise((resolve) => setImmediate(resolve));
+      } else {
+        throw new Error("Synthetic failure after the first encrypted write");
+      }
+    });
+    let response;
+    try {
+      response = await upload(s.base, caseId, "sealed", bytes, { "x-runner-journal-upload": uploadId });
+    } finally {
+      intercepted.mock.restore();
+      if (deletion) assert.equal((await deletion).status, 403);
+    }
+    assert.equal(stopped, true);
+    assert.equal(response.status, 409);
+    const expected = {
+      Cancel: "RUNNER_JOURNAL_UPLOAD_CANCELLED",
+      "consent withdrawal": "RUNNER_JOURNAL_CONSENT",
+      Delete: "RUNNER_JOURNAL_CASE_DELETED",
+      "an encrypted write failure": "RUNNER_COPY_IMPORT_FAILED"
+    }[stop];
+    assert.equal((await response.json()).code, expected);
+    await assertUnmadeCopy();
+    if (stop === "consent withdrawal") {
+      const consent = await post(s.base, "/v1/runner/consent", { caseId, action: "confirm", parts: ["journal"],
+        words: 2, revision: await revisionOf(s.base, caseId) });
+      assert.equal(consent.status, 200);
+    }
+    assert.equal((await upload(s.base, caseId, "sealed", bytes)).status, 200);
+  });
+}
+
+for (const method of ["createJournalCorpus", "publishJournalGeneration"]) {
+  test(`a sealed import cleans up when ${method} fails after writing`, { timeout: 15_000 }, async (t) => {
+    let fail = true;
+    const { s, caseId, bytes, assertUnmadeCopy } = await pendingSealedCopy(t, { wrapStepAccess: (service) => ({
+      ...service,
+      async [method](...args) {
+        const result = await service[method](...args);
+        if (!fail) return result;
+        fail = false;
+        throw new Error("Synthetic storage acknowledgement failure");
+      }
+    }) });
+    assert.equal((await upload(s.base, caseId, "sealed", bytes)).status, 409);
+    assert.equal(fail, false);
+    await assertUnmadeCopy();
+    assert.equal((await upload(s.base, caseId, "sealed", bytes)).status, 200);
+  });
+}
+
+test("the sealed upload reports success if Cancel arrives after the copy was named", { timeout: 15_000 }, async (t) => {
+  const { s, caseId, bytes, corpusId } = await pendingSealedCopy(t);
+  const uploadId = randomUUID();
+  const rename = fs.rename.bind(fs);
+  let cancelled = false;
+  const intercepted = t.mock.method(fs, "rename", async (from, to) => {
+    await rename(from, to);
+    if (to !== path.join(s.home, "clients.json") || (await readRunnerClients(s.home)).clients[0].journal.corpus_id !== corpusId) return;
+    const cancel = await post(s.base, cancelRoute, { caseId, uploadId });
+    assert.deepEqual(cancel.json, { stopping: true });
+    cancelled = true;
+  });
+  try {
+    const response = await upload(s.base, caseId, "sealed", bytes, { "x-runner-journal-upload": uploadId });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).kind, "sealed");
+    assert.equal(cancelled, true);
+    assert.equal((await readRunnerClients(s.home)).clients[0].journal.corpus_id, corpusId);
+  } finally { intercepted.mock.restore(); }
+});
+
+test("failure to rename the client list discards the unnamed sealed publication and its reservation", { timeout: 15_000 }, async (t) => {
+  const { s, caseId, bytes, corpusId, assertUnmadeCopy } = await pendingSealedCopy(t);
+  const rename = fs.rename.bind(fs);
+  let blocked = false;
+  const intercepted = t.mock.method(fs, "rename", async (from, to) => {
+    if (to === path.join(s.home, "clients.json")) {
+      const list = JSON.parse(await fs.readFile(from, "utf8"));
+      if (list.clients[0].journal.corpus_id === corpusId) {
+        blocked = true;
+        throw new Error("Synthetic client-list write failure");
+      }
+    }
+    return rename(from, to);
+  });
+  try {
+    const response = await upload(s.base, caseId, "sealed", bytes);
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).code, "RUNNER_COPY_IMPORT_FAILED");
+    assert.equal(blocked, true);
+    await assertUnmadeCopy();
+  } finally { intercepted.mock.restore(); }
+  assert.equal((await upload(s.base, caseId, "sealed", bytes)).status, 200);
 });
 
 test("disconnect just before the list rename discards the sealed import and the same file can be retried", { timeout: 15_000 }, async (t) => {

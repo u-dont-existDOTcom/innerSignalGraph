@@ -130,7 +130,10 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     };
   }
 
-  const previews = createJournalPreviews({ trialDir, ownCaseId, granted, admit, track, inQueue, check, grantFor: journalStepGrant,
+  // Rollback still runs when Delete has raised its guard. Delete waits for the tracked import
+  // before taking this queue, so cleanup cannot run against a case that Delete has removed.
+  const inRollback = (caseId, operation) => inCaseQueue(caseId, () => underLock(operation));
+  const previews = createJournalPreviews({ trialDir, ownCaseId, granted, admit, track, inQueue, inRollback, check, grantFor: journalStepGrant,
     createStepAccess, parseFile, runCopy, now: () => now().getTime() });
 
   return Object.freeze({
@@ -157,7 +160,9 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
       if (action === "confirm" && (typeof revision !== "string" || !/^[0-9a-f]{16}$/u.test(revision))) throw new ValidationError("A confirmation names the consent it was asked on.");
       return underLock(async () => {
         const result = await recordRunnerConsentLocked({ trialDir, ownCaseId, caseId, action, parts, words, revision: action === "confirm" ? revision : null, now });
-        if (action === "withdraw" && parts.includes("journal")) previews.dropPreview(caseId);
+        if (action === "withdraw" && parts.includes("journal")) {
+          previews.dropPreview(caseId, new RuntimeError("This person's journal consent was withdrawn.", { code: "RUNNER_JOURNAL_CONSENT" }));
+        }
         return result;
       });
     }

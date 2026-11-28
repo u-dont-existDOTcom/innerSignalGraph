@@ -829,7 +829,7 @@ function cancelRunnerJournalPreview(person, preview) {
 function clearRunnerJournal() {
   const { person, preview } = runnerJournal;
   runnerJournal.request += 1;
-  runnerJournal.upload?.abort();
+  runnerJournal.upload?.controller.abort();
   runnerJournal.upload = null;
   runnerJournal.person = null;
   runnerJournal.preview = null;
@@ -837,6 +837,46 @@ function clearRunnerJournal() {
   $("#runner-journal-file").value = "";
   renderRunnerJournalPreview();
   return preview && cancelRunnerJournalPreview(person, preview);
+}
+
+async function cancelReadyRunnerJournal(person, preview, request) {
+  showRunnerJournalStatus("Cancelling the preview…");
+  const answer = await cancelRunnerJournalPreview(person, preview);
+  if (request !== runnerJournal.request) return;
+  if (answer.ok) {
+    runnerJournal.preview = null;
+    void clearRunnerJournal();
+  } else {
+    if (answer.code === "RUNNER_JOURNAL_PREVIEW_GONE") {
+      runnerJournal.preview = null;
+      renderRunnerJournalPreview();
+    }
+    showRunnerJournalStatus(answer.words);
+  }
+}
+
+async function cancelRunnerJournal() {
+  const { person, preview, upload, request } = runnerJournal;
+  if (!upload) {
+    if (preview) await cancelReadyRunnerJournal(person, preview, request);
+    else void clearRunnerJournal();
+    return;
+  }
+  if (upload.cancelling) return;
+  upload.cancelling = true;
+  showRunnerJournalStatus("Stopping the journal upload…");
+  // Keep the upload response open: it reports whether cancellation won or a copy was named.
+  while (runnerJournal.upload === upload) {
+    const answer = await sendRunnerPeopleChange("/v1/runner/journal/cancel", { caseId: person.caseId, uploadId: upload.id });
+    if (runnerJournal.upload !== upload || answer.payload?.stopping) return;
+    if (!answer.ok) {
+      upload.cancelling = false;
+      showRunnerJournalStatus(answer.words);
+      return;
+    }
+    // A Cancel can arrive on another connection before the upload reaches the server.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 }
 
 function clearRunnerJournalForCase(caseId) {
@@ -857,16 +897,17 @@ function openRunnerJournal(person) {
 
 async function uploadRunnerJournal(file) {
   const person = runnerJournal.person;
-  if (!person || !file) return;
+  if (!person || !file || runnerJournal.upload?.cancelling) return;
   const kind = runnerJournalFileKind(file.name);
   if (!kind || (person.words !== 2 && kind !== "sealed")) {
     showRunnerJournalStatus(person.words === 2 ? "Choose a PDF, UTF-8 text or Markdown, a Word .docx, or a .sealed.json server copy." : "Choose a .sealed.json server copy, or ask again in the new words to add a journal file.");
     return;
   }
   if (file.size > 64 * 1024 * 1024) { showRunnerJournalStatus("Choose one file no larger than 64 MB."); return; }
-  runnerJournal.upload?.abort();
+  runnerJournal.upload?.controller.abort();
   const controller = new AbortController();
-  runnerJournal.upload = controller;
+  const upload = { controller, id: crypto.randomUUID(), cancelling: false };
+  runnerJournal.upload = upload;
   const request = ++runnerJournal.request;
   const previous = runnerJournal.preview;
   runnerJournal.preview = null;
@@ -879,18 +920,23 @@ async function uploadRunnerJournal(file) {
   try {
     response = await fetch("/v1/runner/journal/preview", {
       method: "POST", cache: "no-store", headers: { "content-type": "application/octet-stream",
-        "x-runner-case": person.caseId, "x-runner-journal-kind": kind }, body: file, signal: controller.signal
+        "x-runner-case": person.caseId, "x-runner-journal-kind": kind, "x-runner-journal-upload": upload.id }, body: file, signal: controller.signal
     });
     result = await response.json();
   } catch { /* reported below */ }
-  if (runnerJournal.upload === controller) runnerJournal.upload = null;
+  if (runnerJournal.upload === upload) runnerJournal.upload = null;
   if (request !== runnerJournal.request) {
     if (response?.ok && result?.previewId) void cancelRunnerJournalPreview(person, result);
     return;
   }
-  if (!response?.ok || !result) { showRunnerJournalStatus(result?.error ?? "The runner couldn't preview the journal."); return; }
+  if (!response?.ok || !result) {
+    showRunnerJournalStatus(result?.error ?? (upload.cancelling ? "The runner couldn't report what happened to the upload." : "The runner couldn't preview the journal."));
+    return;
+  }
   if (result.kind === "sealed") {
-    showRunnerJournalStatus("Server copy imported. It needs to pass its cold test before replies can use it.");
+    showRunnerJournalStatus(upload.cancelling
+      ? "The server copy was already kept. It needs to pass its cold test before replies can use it."
+      : "Server copy imported. It needs to pass its cold test before replies can use it.");
     await runnerPeople.afterChange();
     return;
   }
@@ -900,8 +946,12 @@ async function uploadRunnerJournal(file) {
   }
   runnerJournal.preview = result;
   $("#runner-journal-date-order").value = result.preferred;
-  showRunnerJournalStatus("");
   renderRunnerJournalPreview();
+  if (upload.cancelling) {
+    await cancelReadyRunnerJournal(person, result, request);
+    return;
+  }
+  showRunnerJournalStatus("");
 }
 
 function appendRunnerJournalActions(actions, person) {
@@ -1089,7 +1139,7 @@ function initRunnerPeople({ afterChange = () => {} } = {}) {
     void uploadRunnerJournal(file);
   });
   $("#runner-journal-date-order").addEventListener("change", renderRunnerJournalPreview);
-  $("#runner-journal-cancel").addEventListener("click", () => { void clearRunnerJournal(); });
+  $("#runner-journal-cancel").addEventListener("click", () => { void cancelRunnerJournal(); });
   $("#runner-add-client").addEventListener("submit", (event) => {
     event.preventDefault();
     void addRunnerClient();

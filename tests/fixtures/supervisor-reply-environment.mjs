@@ -234,11 +234,12 @@ export async function buildReplyConnector(t, {
 
 // Builds two cases, each with one client message waiting for a reply, and the connector in front of them. `rootDir` reuses an
 // earlier environment's storage (a restart): nothing is seeded again. `withTools: false` leaves the reply-draft tools out, which is
-// how the connector ships unless the feature is turned on.
+// how the connector ships unless the feature is turned on. `withConnector: false` builds just the access service and its store.
 export async function makeReplyEnvironment(t, {
   rootDir: existingRoot = null,
   accounts = ACCOUNTS,
   cases = [CASE_ID, OTHER_CASE_ID],
+  withConnector = true,
   ...connectorOptions
 } = {}) {
   const rootDir = existingRoot ?? await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-reply-"));
@@ -276,7 +277,7 @@ export async function makeReplyEnvironment(t, {
   });
   t.after(() => store.close());
   if (!existingRoot) for (const caseId of cases) await seedReplyCase(store, caseId);
-  const connector = await buildReplyConnector(t, { access, ...connectorOptions });
+  const connector = withConnector ? await buildReplyConnector(t, { access, ...connectorOptions }) : {};
   return {
     rootDir,
     access,

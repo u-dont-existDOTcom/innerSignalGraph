@@ -325,7 +325,7 @@ send here without a preflight the server never answers; no label, theme or file 
 As built (pull request 3, stage 1): the People tab reads `GET /v1/runner/people` (each person, label and consent, and the words), a route
 the table didn't name.
 
-As built (pull request 3, stage 2): the preview reads `X-Runner-Case` and `X-Runner-Journal-Kind`, preview Cancel takes `{caseId, previewId}`, and `POST /v1/runner/journal/copy-key` shows or creates only the recipient key's public half on the person's row.
+As built (pull request 3, stage 2). The preview reads `X-Runner-Case` and `X-Runner-Journal-Kind`. The page sends a random `X-Runner-Journal-Upload` ID so Cancel can name an active upload with `{caseId, uploadId}`. A finished file preview uses `{caseId, previewId}`. The server drops a finished preview if its response cannot be sent. `POST /v1/runner/journal/copy-key` shows or creates only the recipient key's public half on the person's row.
 
 **4.2 Add a client.** A text field and "Add", with `validateClientLabel`'s rule (one line of 1 to 80 characters; no two labels alike
 but for capitals). The server does what `addClientLocked` does (the keys first, then the list), and the command and the page share
@@ -389,7 +389,7 @@ export ("Key for a copy from the server"). So neither `--copy-key` nor `--import
 again: 1b is about an uploaded file, and a server copy is the server's published generation as it was built there, which the order
 leaves as it is; so it needs no reading, and a consent in version 1's words is enough for it, as today.
 
-As built (pull request 3, stage 2): a sealed server copy goes through the checked import on the upload route and returns counts. Restart and Stop wait during the import. Cancel disconnects the upload. Before the client list is renamed, the server checks for that disconnect and removes a fresh unnamed corpus it wrote for the cancelled import. Naming takes the trial lock in the same hold as clearing the old cold-test receipt and marker.
+As built (pull request 3, stage 2). A sealed server copy goes through the checked import on the upload route and returns counts. Restart and Stop wait during the import. On Cancel, the page stays open for the upload's answer, including when the copy was already kept. Before renaming the client list, the server checks for stops such as Cancel, disconnect, journal consent withdrawal, or Delete. A stopped import removes its own fresh, unnamed corpus and any source reservation it made. A cancelled update may already have removed the previous copy's cold-test receipt and attempt marker. Naming takes the trial lock in the same hold as clearing both files again.
 
 **4.5 What is shown before anything is kept.** The file is parsed in the child process (no network, no file read beyond its code, and
 no write at all). In the server's memory its text is then cut by the quote index's own segmentation (`splitQuoteUnits`), its date
@@ -414,7 +414,7 @@ Its answer holds numbers and dates only:
   a half a page (a guess, not a measure; the reading's progress shows its own pace);
 - "Nothing is kept until you press Read it and copy it in. This step sends nothing anywhere."
 
-As built (pull request 3, stage 2): the preview gives the child bytes over IPC. All three child formats can read `parser-child.mjs`, `network-guard.mjs`, and their own adapter in `src/journal-import/parsers/`. The Word child can also read `src/core/zip.mjs`. The PDF child can also read `node_modules/` for PDF.js and its dependencies. The text and Markdown child reads only the two shared files and `text-adapter.mjs`. The parser's file-path caller also grants its one input file. Node permissions give all three children no file write grant. The network guard blocks the Node network module imports, `fetch` and `WebSocket`.
+As built (pull request 3, stage 2). The preview gives the child bytes over IPC. All three child formats can read `parser-child.mjs`, `network-guard.mjs`, and their own adapter in `src/journal-import/parsers/`. The Word child can also read `src/core/zip.mjs`. The PDF child can also read `node_modules/` for PDF.js and its dependencies. The text and Markdown child reads only the two shared files and `text-adapter.mjs`. The parser's file-path caller also grants its one input file. Node permissions give all three children no file write grant. The network guard blocks Node network modules through imports, CommonJS require, and `process.getBuiltinModule`. It also blocks `fetch` and `WebSocket`. The server preflight applies the import's 20,000-page ceiling separately to entries, date lines, paragraphs, and the estimated maximum number of quote pieces. Segmentation yields between slices.
 
 The preview caps entries and date lines at the source import's 20,000-page ceiling and yields between the two date readings. A ready preview is held for 15 minutes from its creation. The three slots include uploads in progress, and a replacement takes the previous ready preview's slot. The page shows the date order and keeps “Read it and copy it in” disabled with “Comes with the next build”.
 
@@ -523,7 +523,7 @@ live and under a journal consent in version 2's words, read again under the tria
 - **Withdrawal, Delete, Cancel.** Before each call, under the folder's lock, the deletion count, the consent (in version 2's words)
   and the reading the list names are read again: a withdrawal or a Delete stops it before the next call. Cancel takes the reading off
   the list; what was stored (the pages and their readings, encrypted, never published) stays unused until the case's Delete, since the
-  store deletes no single corpus (section 12).
+  store erases a single corpus only for a fresh unnamed sealed import that stopped (section 12).
 - **Time.** Not measured. A call carries a page's text and answers with up to 25 quotations and 30 findings, much more than the
   trial's writer calls, which took up to 20 s. At a guess of half a minute to a minute and a half a page, a journal of 100 reading
   pages (400 KB of text at most) takes roughly one to three hours with its ten or so summary calls, and one of 1,000 pages a day or
@@ -882,8 +882,7 @@ was asked as i84 and answered `1c` (see "What the owner decided"). No choice of 
 - The copy is protected like the rest of the trial, by its development key file: whoever can read the owner's files can open the
   vault (and the digests of hidden passages, beside it).
 - A preview's text stays in the server's memory until it is dropped (minutes); text in memory can't be wiped.
-- A replaced or withdrawn copy is tombstoned, not deleted (the store deletes no single corpus): its encrypted objects stay until
-  Delete, so each Add more adds a copy's size; so does a cancelled reading's stored text and readings.
+- A replaced or withdrawn copy is tombstoned. Its encrypted objects stay until Delete, so each Add more adds a copy's size, as do a cancelled reading's stored text and readings. A stopped sealed import can erase the fresh, unnamed corpus it created.
 - The reading sends the whole journal to OpenAI and is a long run on the owner's ChatGPT plan (4.6: roughly one to three hours for 100
   reading pages, not measured). Its findings and summary are GPT's provisional reading, kept encrypted with the copy and shown nowhere
   in this slice; no reply reads them.

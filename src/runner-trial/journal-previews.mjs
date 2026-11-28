@@ -11,6 +11,7 @@ export const JOURNAL_PREVIEW_TTL_MS = 15 * 60 * 1000;
 const MAX_PREVIEWS = 3;
 const UPLOAD_KINDS = new Set(["pdf", "text", "docx", "sealed"]);
 const PREVIEW_ID = /^[a-f0-9]{64}$/u;
+const UPLOAD_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const PARTITION_ORDER = ["month_first", "day_first"];
 
 const FILE_ERRORS = Object.freeze({
@@ -47,11 +48,13 @@ export const JOURNAL_UPLOAD_STATUS = Object.freeze({
   RUNNER_COPY_SOURCE_IN_USE: 409,
   RUNNER_COPY_SOURCE_CHANGED: 409,
   RUNNER_COPY_IMPORT_FAILED: 409,
+  RUNNER_COPY_CLEANUP_FAILED: 409,
   RUNNER_JOURNAL_KEY_INVALID: 409
 });
 
 const error = (code, words) => new RuntimeError(words, { code });
 const gone = () => error("RUNNER_JOURNAL_PREVIEW_GONE", "This preview expired, was replaced, or belongs to another person. Add the journal again.");
+const cancelled = () => error("RUNNER_JOURNAL_UPLOAD_CANCELLED", "The journal upload was cancelled.");
 const baseChanged = () => error("RUNNER_JOURNAL_BASE_CHANGED", "This person's journal changed meanwhile. Add the journal again.");
 
 function checkKind(kind) {
@@ -76,11 +79,12 @@ function sniff(bytes, kind) {
 const entries = (list) => [...list.clients, ...(list.own_journal ? [{ case_id: list.own_journal.case_id, journal: list.own_journal }] : [])];
 const newest = (entry) => entry.journal.pending_corpus_id ?? entry.journal.corpus_id;
 
-export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, track, inQueue, check, grantFor,
+export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, track, inQueue, inRollback, check, grantFor,
   createStepAccess, parseFile = async (input) => (await import("../journal-import/parsers/index.mjs")).parseSourceFile(input),
   runCopy = (operation) => operation(), now = Date.now }) {
   const slots = new Map();
   const active = new Set();
+  const requests = new Map();
 
   function drop(caseId, reason = gone()) {
     const slot = slots.get(caseId);
@@ -114,7 +118,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     return { list, found };
   }
 
-  function updateJournal(list, found, journal, guard) {
+  function updateJournal(list, found, journal, guard = () => {}) {
     if (found.kind === "own") list.own_journal = { case_id: found.entry.case_id, ...journal };
     else found.entry.journal = journal;
     guard();
@@ -128,7 +132,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     return { caseAccessService: createStepAccess(grant.authorizationProvider), authContext: grant.authContext };
   }
 
-  async function importSealed(ticket, bytes, guard, requestSignal) {
+  async function importSealed(ticket, bytes, guard) {
     const { importJournalCopy, journalCopyCorpusId, journalCopySourceDigest, openJournalCopy, parseSealedJournalCopy } =
       await import("../journal-import/journal-copy.mjs");
     let sealed;
@@ -171,7 +175,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
 
     const stagingManifest = `sealed-import-${randomBytes(16).toString("hex")}`;
     let reserved;
-    let created;
+    let creating = false;
     let publication;
     const protectedStore = {
       inspectJournalCorpus(...args) {
@@ -182,17 +186,16 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
         return locked(async (state) => {
           checkSource(state);
           guard();
-          created = await caseAccessService.createJournalCorpus(...args);
-          return created;
+          creating = true;
+          return caseAccessService.createJournalCorpus(...args);
         });
       },
       publishJournalGeneration(...args) {
         return locked(async (state) => {
           checkSource(state);
           guard();
-          const published = await caseAccessService.publishJournalGeneration(...args);
-          publication = { ...published, manifestObjectId: args[1].manifestObjectId };
-          return published;
+          publication = args[1];
+          return caseAccessService.publishJournalGeneration(...args);
         });
       },
       withJournalCorpus(caseId, id, options, operation, context) {
@@ -230,55 +233,60 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
       });
       return { kind: "sealed", records: imported.records_verified, passages: imported.passages_verified };
     } catch (failure) {
-      // Delete owns its cleanup. A disconnected request rolls back its new corpus; other failures
-      // retire any publication that the list did not name.
-      const cancelled = requestSignal?.aborted;
-      if (cancelled ? reserved || created : publication) {
+      if (reserved || creating) {
         try {
-          check(ticket);
-          await inQueue(ticket, async () => {
+          await inRollback(ticket.caseId, async () => {
             const list = await readRunnerClients(trialDir);
             const found = runnerListEntry(list, ticket.caseId, { ownCaseId });
             const journal = found?.entry.journal;
             if ([journal?.corpus_id, journal?.pending_corpus_id].includes(corpusId)) return;
-            const stillPresent = () => check(ticket);
-            if (created) {
-              const tombstone = access(ticket, "tombstone", stillPresent);
-              if (cancelled) {
-                const reference = publication ?? created.reference;
+            if (creating) {
+              const tombstone = access(ticket, "tombstone", () => {});
+              // A write can fail after replacing a file. Read back the exact reference before
+              // deciding whether this attempt left a staging or a published corpus.
+              const { reference } = await tombstone.caseAccessService.inspectJournalCorpus(ticket.caseId, corpusId, {
+                requiredScope: "case:write", requiredPurpose: "delete"
+              }, tombstone.authContext);
+              if (reference) {
+                const staging = reference.active_generation === null && reference.manifest_object_id === stagingManifest;
+                const published = publication && reference.active_generation === publication.generation
+                  && reference.manifest_object_id === publication.manifestObjectId;
+                if (!staging && !published) throw error("RUNNER_COPY_IMPORT_FAILED", "The unfinished server copy changed.");
                 await tombstone.caseAccessService.discardUnnamedJournalCopy(ticket.caseId, {
                   corpusId, expectedGeneration: reference.active_generation, expectedEpoch: reference.visibility_epoch,
-                  expectedManifest: publication?.manifestObjectId ?? stagingManifest
-                }, tombstone.authContext);
-              } else {
-                await tombstone.caseAccessService.tombstoneJournalCorpus(ticket.caseId, {
-                  corpusId, expectedGeneration: publication.active_generation, expectedEpoch: publication.visibility_epoch, tombstoneId: stagingManifest
+                  expectedManifest: reference.manifest_object_id
                 }, tombstone.authContext);
               }
             }
-            if (cancelled && reserved && journal?.source_sha256 === source
+            if (reserved && journal?.source_sha256 === source
               && journal.corpus_id === reserved.corpusId && journal.pending_corpus_id === reserved.pendingId) {
               const restored = { ...journal };
               delete restored.source_sha256;
-              await updateJournal(list, found, restored, stillPresent);
+              await updateJournal(list, found, restored);
             }
-          }, { lock: true });
-        } catch { /* kept inaccessible by the list, or removed by Delete */ }
+          });
+        } catch {
+          throw error("RUNNER_COPY_CLEANUP_FAILED", "The runner couldn't clean up the unfinished server copy.");
+        }
       }
       throw failure;
     }
   }
 
-  async function preview({ caseId, kind, readBytes, signal }) {
+  async function preview({ caseId, kind, uploadId, readBytes, signal }) {
     checkKind(kind);
+    if (uploadId !== undefined && (typeof uploadId !== "string" || !UPLOAD_ID.test(uploadId) || requests.has(uploadId))) {
+      throw error("VALIDATION_ERROR", "The journal upload ID is invalid or already in use.");
+    }
     const ticket = admit(caseId);
     const controller = new AbortController();
     const uploadSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
     const slot = { controller, preview: null, expires: 0, timer: null };
     let admitted = false;
     const guard = () => { check(ticket); uploadSignal.throwIfAborted(); };
+    if (uploadId !== undefined) requests.set(uploadId, { caseId, controller });
     try {
-      return await track(ticket, async () => {
+      const result = await track(ticket, async () => {
         const expected = kind === "sealed" ? "sealed" : "file";
         const { found } = await inQueue(ticket, () => permitted(ticket, expected, guard));
         expire();
@@ -298,7 +306,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
         guard();
         if (bytes.length > JOURNAL_UPLOAD_LIMIT) throw error("RUNNER_JOURNAL_FILE_INVALID", FILE_ERRORS.SOURCE_BYTE_LIMIT_EXCEEDED);
         if (kind === "sealed") {
-          try { return await runCopy(() => importSealed(ticket, bytes, guard, signal)); }
+          try { return await runCopy(() => importSealed(ticket, bytes, guard)); }
           catch (failure) {
             if (failure?.code === "RUNNER_CLOSING" || Object.hasOwn(JOURNAL_UPLOAD_STATUS, failure?.code) || /^RUNNER_(FOLDER|JOURNAL_CASE)_/u.test(failure?.code ?? "")) throw failure;
             throw error("RUNNER_COPY_IMPORT_FAILED", "The server copy couldn't be imported. Try the same copy again or export a new one.");
@@ -364,13 +372,17 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
           return { previewId, ...inventory.summary };
         });
       }, { stop: () => controller.abort() });
+      if (kind !== "sealed") guard();
+      return result;
     } catch (failure) {
+      if (failure?.code === "RUNNER_COPY_CLEANUP_FAILED") throw failure;
       guard();
       if (Object.hasOwn(JOURNAL_UPLOAD_STATUS, failure?.code) || ["RUNNER_BODY_TOO_LARGE", "RUNNER_CASE_UNKNOWN", "RUNNER_CLOSING", "VALIDATION_ERROR", "RUNNER_FOLDER_BUSY"].includes(failure?.code)) throw failure;
       throw error("RUNNER_JOURNAL_FILE_INVALID", "The journal couldn't be previewed.");
     } finally {
+      requests.delete(uploadId);
       if (admitted) active.delete(caseId);
-      if (slots.get(caseId) === slot && !slot.preview) drop(caseId);
+      if (slots.get(caseId) === slot && (!slot.preview || uploadSignal.aborted)) drop(caseId);
     }
   }
 
@@ -382,7 +394,20 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     return slot.preview;
   }
 
-  async function cancel({ caseId, previewId }) {
+  function discardPreview({ caseId, previewId }) {
+    if (previewId && slots.get(caseId)?.preview?.previewId === previewId) drop(caseId);
+  }
+
+  async function cancel({ caseId, previewId, uploadId }) {
+    if (uploadId !== undefined) {
+      if (previewId !== undefined || typeof uploadId !== "string" || !UPLOAD_ID.test(uploadId)) {
+        throw error("VALIDATION_ERROR", "Name one journal upload to cancel.");
+      }
+      const request = requests.get(uploadId);
+      if (request?.caseId !== caseId) return { stopping: false };
+      request.controller.abort(cancelled());
+      return { stopping: true };
+    }
     const ticket = admit(caseId);
     return track(ticket, () => inQueue(ticket, () => {
       getPreview(ticket, previewId);
@@ -401,5 +426,5 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     }, { lock: true }));
   }
 
-  return { preview, getPreview, cancel, copyKey, dropPreview: drop };
+  return { preview, getPreview, cancel, copyKey, discardPreview, dropPreview: drop };
 }

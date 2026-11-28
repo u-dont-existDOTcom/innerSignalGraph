@@ -761,23 +761,38 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           const caseId = readCaseId(req.headers["x-runner-case"]);
           const kind = req.headers["x-runner-journal-kind"];
           const request = new AbortController();
-          // The response's close also catches a disconnect after Node has received the entire upload.
-          const disconnect = () => {
-            if (!res.writableFinished) request.abort(supervisorError("RUNNER_JOURNAL_UPLOAD_CANCELLED", "The journal upload was cancelled."));
+          let result;
+          const cleanup = () => {
+            req.off("close", requestClosed);
+            res.off("finish", cleanup);
+            res.off("close", disconnect);
+            res.off("error", disconnect);
           };
+          // A request can close normally after its body. Keep watching the response until it is sent.
+          const requestClosed = () => { if (req.complete === false) disconnect(); };
+          const disconnect = () => {
+            cleanup();
+            if (res.writableFinished) return;
+            request.abort(supervisorError("RUNNER_JOURNAL_UPLOAD_CANCELLED", "The journal upload was cancelled."));
+            if (result?.previewId) steps.discardPreview({ caseId, previewId: result.previewId });
+          };
+          req.once("close", requestClosed);
+          res.once("finish", cleanup);
           res.once("close", disconnect);
+          res.once("error", disconnect);
           if (res.destroyed) disconnect();
           try {
-            const result = await steps.preview({ caseId, kind, signal: request.signal,
+            result = await steps.preview({ caseId, kind, uploadId: req.headers["x-runner-journal-upload"], signal: request.signal,
               readBytes: (signal) => readRunnerBytes(req, res, JOURNAL_UPLOAD_LIMIT, signal) });
-            if (!res.destroyed) return send(res, 200, result);
-            return;
+            if (res.destroyed || res.writableEnded || request.signal.aborted) return disconnect();
+            try { send(res, 200, result); }
+            catch { disconnect(); res.destroy(); }
+            if (res.writableFinished) cleanup();
           } catch (error) {
+            cleanup();
             if (!request.signal.aborted) throw error;
-            return;
-          } finally {
-            res.off("close", disconnect);
           }
+          return;
         }
         const input = await readRunnerControlBody(req, res);
         if (url.pathname === "/v1/runner/people/add") {
@@ -785,7 +800,9 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           return send(res, 200, { added: true, number: added.number, ready: false });
         }
         const caseId = readCaseId(input.caseId);
-        if (url.pathname === "/v1/runner/journal/cancel") return send(res, 200, await steps.cancel({ caseId, previewId: input.previewId }));
+        if (url.pathname === "/v1/runner/journal/cancel") {
+          return send(res, 200, await steps.cancel({ caseId, previewId: input.previewId, uploadId: input.uploadId }));
+        }
         if (url.pathname === "/v1/runner/journal/copy-key") return send(res, 200, await steps.copyKey({ caseId }));
         const recorded = await steps.recordConsent({ caseId, action: input.action, parts: input.parts, words: input.words ?? null, revision: input.revision ?? null });
         return send(res, 200, { caseId, changed: recorded.changed });

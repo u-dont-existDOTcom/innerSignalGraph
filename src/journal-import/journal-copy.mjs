@@ -317,7 +317,7 @@ const keepsNothing = Object.freeze({
 // builder compared with the export's. The caller holds the vault (the runner stopped) and a one-time grant with write and the archive,
 // organize_search and session_use purposes the store asks, for that case alone. A copy already imported (the same corpus, published with
 // the same generation) is checked again rather than written twice; one an earlier import left unpublished is refused.
-// The page gives its staging reference an import-specific identity so it can discard this attempt on disconnect.
+// The page gives its staging reference an import-specific identity so it can discard a stopped attempt.
 export async function importJournalCopy({ caseAccessService, caseId, corpusId, authContext, bundle, check = () => {}, stagingManifest = "manifest:staging" }) {
   check();
   validateJournalCopyBundle(bundle);
