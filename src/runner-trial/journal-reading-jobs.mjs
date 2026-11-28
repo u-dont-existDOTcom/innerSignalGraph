@@ -52,6 +52,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
   previews, accessFor, runReading, runCopy, workerForReading, now }) {
   const attempts = new Map();
   const outcomes = new Map();
+  const pausedSnapshots = new Map();
   const liveReads = new Set();
 
   async function person(caseId) {
@@ -66,8 +67,9 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
     attempt.controller.abort(reason);
   }
 
-  function activeReadingCount() {
-    return [...attempts.values()].filter((attempt) => attempt.kind === "reading" && !attempt.controller.signal.aborted).length;
+  function forget(caseId) {
+    outcomes.delete(caseId);
+    pausedSnapshots.delete(caseId);
   }
 
   async function pauseReadings() {
@@ -88,7 +90,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
     if (attempts.get(caseId) && !attempts.get(caseId).controller.signal.aborted) throw busy();
     if (attempts.get(caseId)?.kind === "copy") throw busy();
     attempts.set(caseId, attempt);
-    outcomes.delete(caseId);
+    forget(caseId);
     liveReads.add(attempt);
     const signal = attempt.controller.signal;
     const guard = () => {
@@ -140,24 +142,25 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       attempt.kind = "copy";
       try {
         const signingKey = await readingModule.readReadingKey(trialDir, caseId);
-        let built;
+        let built, uploadDigest;
         try {
           built = await service.withJournalCorpus(caseId, reading.corpus_id, readingModule.READING_STORAGE, async ({ corpusStore, reference }) => {
             guard();
             if (reference.active_generation !== null || reference.visibility_epoch !== 0) throw changed();
-            const verified = await readingModule.verifyStoredReading(corpusStore, reading, signingKey, guard);
+            const { pages, observations, uploadDigest: digest } = await readingModule.verifyStoredReading(corpusStore, reading, signingKey, guard);
+            uploadDigest = digest;
             await readLocked(() => guard());
             const { buildJournalUploadCopy } = await import("../journal-import/journal-upload.mjs");
             const store = {
               writeJsonObject: (input) => commit(() => corpusStore.writeJsonObject(input)),
               writeChunkedOriginal: (input) => corpusStore.writeChunkedOriginal({ ...input, check: () => readLocked(() => guard()) })
             };
-            return buildJournalUploadCopy({ store, caseId, reading, ...verified });
+            return buildJournalUploadCopy({ store, caseId, reading, pages, observations });
           }, auth);
         } finally { signingKey.fill(0); }
         await queued(async () => {
           const { list } = await permitted();
-          assertUniqueFile(list, caseId, reading.upload_sha256);
+          assertUniqueFile(list, caseId, uploadDigest);
           guard();
           candidate = { generation: built.generation, manifestObjectId: built.manifestObjectId };
           const publication = await service.publishJournalGeneration(caseId, {
@@ -171,12 +174,12 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
         });
         await queued(async () => {
           const { list, found } = await permitted();
-          assertUniqueFile(list, caseId, reading.upload_sha256);
+          assertUniqueFile(list, caseId, uploadDigest);
           const { reference } = await service.inspectJournalCorpus(caseId, reading.corpus_id, readingModule.READING_READBACK, auth);
           if (reference?.active_generation !== candidate.generation || reference.manifest_object_id !== candidate.manifestObjectId
             || reference.visibility_epoch !== candidate.epoch) throw changed();
           const journal = { ...found.entry.journal, corpus_id: reading.corpus_id,
-            uploads: [...new Set([...(found.entry.journal.uploads ?? []), reading.upload_sha256])],
+            uploads: [...new Set([...(found.entry.journal.uploads ?? []), uploadDigest])],
             copy_counts: { pages: reading.pages, passages: verified.passages_verified } };
           delete journal.reading;
           await updateRunnerJournal(trialDir, list, found, journal, { check: guard, onRenamed: () => { named = true; } });
@@ -237,11 +240,11 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
           guard();
         });
         await service.withJournalCorpus(caseId, reading.corpus_id, readingModule.READING_STORAGE,
-          ({ corpusStore }) => readingModule.storeReadingPages(corpusStore, pages, beforeStagingWrite), auth);
+          ({ corpusStore }) => readingModule.storeReadingPages(corpusStore, reading, pages, claimed.sourceSha256, beforeStagingWrite), auth);
         await queued(async () => {
           const { list, found } = await permitted({ named: false });
           if (found.entry.journal.reading || previews.getPreview(ticket, previewId) !== claimed) throw changed();
-          assertUniqueFile(list, caseId, reading.upload_sha256);
+          assertUniqueFile(list, caseId, claimed.sourceSha256);
           await updateRunnerJournal(trialDir, list, found, { ...found.entry.journal, reading }, {
             check: guard, onRenamed: () => previews.discardPreview({ caseId, previewId })
           });
@@ -323,7 +326,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
         delete journal.reading;
         await updateRunnerJournal(trialDir, list, found, journal, { check: () => check(ticket) });
       }
-      if (cancel) outcomes.delete(caseId);
+      if (cancel) forget(caseId);
       return cancel ? { cancelled: true } : { stopped: true };
     }, { lock: true });
   }
@@ -358,15 +361,24 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
     let progress = attempt?.progress ?? (reading?.token === outcome?.token ? outcome?.progress : null);
     let complete = false, publishedAndLost = false;
     if (reading && !attempt) {
-      const access = accessFor(caseId, "copy");
-      const reader = await import("./journal-reading.mjs");
-      const stored = await access.caseAccessService.withJournalCorpus(caseId, reading.corpus_id, reader.READING_READBACK,
-        async ({ corpusStore, reference }) => {
-          const pages = await reader.readStoredPages(corpusStore, reading, () => check(ticket));
-          return { progress: progress ?? reader.ledgerProgress(await reader.readPageLedger(corpusStore, pages, () => check(ticket))),
+      // A fresh process reconstructs an inactive reading's counts once. Repeated
+      // People polling neither re-opens all of its pages nor retains their text.
+      let snapshot = pausedSnapshots.get(caseId);
+      if (snapshot?.token !== reading.token) {
+        const access = accessFor(caseId, "copy");
+        const reader = await import("./journal-reading.mjs");
+        const stored = access.caseAccessService.withJournalCorpus(caseId, reading.corpus_id, reader.READING_READBACK,
+          async ({ corpusStore, reference }) => ({
+            progress: progress ?? reader.ledgerProgress(await reader.readPageLedger(corpusStore,
+              await reader.readStoredPages(corpusStore, reading, () => check(ticket)), () => check(ticket))),
             complete: Boolean(await reader.readReadingObject(corpusStore, reader.READING_RECEIPTS)),
-            publishedAndLost: reference.visibility_epoch !== 0 || reference.active_generation !== null };
-        }, access.authContext).catch((error) => {
+            publishedAndLost: reference.visibility_epoch !== 0 || reference.active_generation !== null
+          }), access.authContext);
+        snapshot = { token: reading.token, stored };
+        if (!attempts.has(caseId) && current(ticket)) pausedSnapshots.set(caseId, snapshot);
+      }
+      const stored = await snapshot.stored.catch((error) => {
+        if (pausedSnapshots.get(caseId) === snapshot) pausedSnapshots.delete(caseId);
         if (!current(ticket)) throw error;
         return { progress, complete: false, publishedAndLost: true };
       });
@@ -410,10 +422,10 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
     }
   }
 
-  return { start, status, sweep, activeReadingCount, pauseReadings,
+  return { start, status, sweep, pauseReadings,
     stop: (input) => changeAttempt(input, false), cancel: (input) => changeAttempt(input, true),
     running: (caseId) => attempts.has(caseId),
     withdraw: (caseId) => endAttempt(attempts.get(caseId), consent()),
-    forget: (caseId) => outcomes.delete(caseId)
+    forget
   };
 }

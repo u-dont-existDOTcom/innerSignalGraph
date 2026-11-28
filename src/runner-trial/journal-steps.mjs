@@ -158,7 +158,6 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     copy: (input) => readings.start(input, { copyOnly: true }),
     status: readings.status,
     sweep: typeof createStepAccess === "function" ? readings.sweep : async () => {},
-    activeReadingCount: readings.activeReadingCount,
     async pauseForClosing(action) {
       if (closing) return false;
       closing = action;

@@ -1751,6 +1751,8 @@ test("stage 3: the sealed reading sees only page and journal-only summary packet
   assert.equal((await post(s.base, READ, { ...payload, confirmed: false })).status, 400);
   await setWords(s.home, stampConsent(1));
   assert.equal((await post(s.base, READ, payload)).json.code, "RUNNER_JOURNAL_CONSENT_WORDS");
+  await assert.rejects(fs.stat(clientJournalFolder(s.home, caseId)), { code: "ENOENT" });
+  assert.equal((await journalOf(s, caseId)).reading, undefined);
   assert.equal((await journalStatus(s, caseId, { origin: "http://another.example" })).status, 403);
   assert.equal((await journalStatus(s, caseId, { authorization: "Bearer invented" })).status, 403);
   assert.equal((await journalStatus(s, CASE_A)).status, 404);
@@ -1758,6 +1760,8 @@ test("stage 3: the sealed reading sees only page and journal-only summary packet
   assert.equal((await post(s.base, READ, payload)).status, 202);
   await firstPage.promise;
   const reading = (await journalOf(s, caseId)).reading;
+  const uploadDigest = createHash("sha256").update(bytes).digest("hex");
+  assert.doesNotMatch(await fs.readFile(path.join(s.home, "clients.json"), "utf8"), new RegExp(uploadDigest, "u"));
   const access = await stepAccess(t, s, caseId);
   const status = await journalStatus(s, caseId);
   assert.equal(status.cache, "no-store");
@@ -1779,7 +1783,7 @@ test("stage 3: the sealed reading sees only page and journal-only summary packet
   assert.doesNotMatch(JSON.stringify([status, finished]), /Readingzorb|Quillabrandt|journal-upload-|reading-[a-f0-9]{32}/u);
   const kept = await journalOf(s, caseId);
   assert.equal(kept.reading, undefined);
-  assert.deepEqual(kept.uploads, [createHash("sha256").update(bytes).digest("hex")]);
+  assert.deepEqual(kept.uploads, [uploadDigest]);
   const pagePackets = worker.calls.filter(({ packet }) => packet.page);
   assert.deepEqual(pagePackets.map(({ packet }) => packet.text), sources);
   const common = ["protocol_version", "output_schema_id", "assigned_core_ids", "source_locators", "expected_generation", "controller_provenance_tag", "grant_purpose"];
@@ -2105,7 +2109,12 @@ setInterval(() => {}, 1000);
   assert.ok(processInfo.args.includes("--ephemeral"));
   assert.ok(processInfo.args.includes("read-only"));
   abort.abort(new Error("Invented stop"));
-  await done;
+  let deadline;
+  try {
+    await Promise.race([done, new Promise((_resolve, reject) => {
+      deadline = setTimeout(() => reject(new Error("The worker waited for its timeout instead of handling the abort.")), 1000);
+    })]);
+  } finally { clearTimeout(deadline); }
   assert.throws(() => process.kill(processInfo.pid, 0), { code: "ESRCH" });
 });
 
@@ -2212,4 +2221,50 @@ test("stage 3: an invalid summary is asked twice more, then a fresh service reus
   assert.equal((await post(fresh.base, READ, { caseId })).status, 202);
   await waitJournal(fresh, caseId, ({ copy }) => Boolean(copy));
   assert.deepEqual(worker.calls.map(({ packet }) => packet.page ?? "summary"), [1, 2, "summary", "summary", "summary", "summary"]);
+});
+
+test("stage 3: Cancel before publication prevents it, and a lost publication acknowledgement leaves a tombstone", { timeout: 12_000 }, async (t) => {
+  for (const fault of ["cancel before publication", "publish then throw"]) {
+    await t.test(fault, async (t) => {
+      const built = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      t.after(() => release.resolve());
+      let publishes = 0;
+      const cancel = fault === "cancel before publication";
+      const s = await trialServer(t, { readingParser: async () => pdfFixture([miniature(1)]), readingWorker: readingWorker(),
+        wrapStepAccess: (service) => Object.create(service, {
+          withJournalCorpus: { async value(...args) {
+            const result = await service.withJournalCorpus(...args);
+            if (result?.graph?.generation && cancel) {
+              built.resolve();
+              await release.promise;
+            }
+            return result;
+          } },
+          publishJournalGeneration: { async value(...args) {
+            publishes += 1;
+            await service.publishJournalGeneration(...args);
+            throw Object.assign(new Error("Invented lost publication acknowledgement"), { code: "ENOSPC" });
+          } }
+        })
+      });
+      const [caseId] = s.clientCases;
+      await setWords(s.home, stampConsent(2));
+      await previewAndRead(s, caseId);
+      const reading = (await journalOf(s, caseId)).reading;
+      if (cancel) {
+        await built.promise;
+        assert.equal((await post(s.base, cancelRoute, { caseId })).status, 200);
+        release.resolve();
+      }
+      await waitJournal(s, caseId, ({ reading }) => !reading || reading.state === "unavailable");
+      assert.equal(publishes, cancel ? 0 : 1);
+      const access = await stepAccess(t, s, caseId);
+      const { reference } = await access.service.inspectJournalCorpus(caseId, reading.corpus_id,
+        { requiredScope: "case:read", requiredPurpose: "session_use" }, access.auth);
+      assert.equal(reference.active_generation, null);
+      assert.equal(reference.visibility_epoch, cancel ? 0 : 1);
+      assert.equal((await journalOf(s, caseId)).corpus_id, null);
+    });
+  }
 });

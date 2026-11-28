@@ -95,9 +95,9 @@ function validateJournalFields(journal, name, { version, tab }) {
   }
   if (Object.hasOwn(journal, "reading")) {
     const reading = journal.reading;
-    exactKeys(reading, ["token", "corpus_id", "source_sha256", "upload_sha256", "pages", "date_order", "media_type"], "The journal reading");
+    exactKeys(reading, ["token", "corpus_id", "source_sha256", "pages", "date_order", "media_type"], "The journal reading");
     if (!READING_TOKEN.test(reading.token) || !UPLOAD_CORPUS_ID.test(reading.corpus_id) || reading.corpus_id === journal.corpus_id
-      || reading.corpus_id === journal.pending_corpus_id || !DIGEST.test(reading.source_sha256) || !DIGEST.test(reading.upload_sha256)
+      || reading.corpus_id === journal.pending_corpus_id || !DIGEST.test(reading.source_sha256)
       || !Number.isSafeInteger(reading.pages) || reading.pages < 1 || reading.pages > 20_000
       || !["month_first", "day_first"].includes(reading.date_order)
       || !["text/plain", "text/plain; charset=utf-8", "text/markdown", "application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"].includes(reading.media_type)) {

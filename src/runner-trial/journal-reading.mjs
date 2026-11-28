@@ -22,6 +22,7 @@ const PENDING_CODES = {
   reader_unavailable: "INFERENCE_RETRY_LIMIT"
 };
 const STAGING_MANIFEST = "reading-first:staging";
+const READING_UPLOAD = "reading-first:upload";
 export const READING_RECEIPTS = "reading-first:attested-receipts";
 export const readingPageId = (page) => `reading-first:source:${page}`;
 export const readingEvidenceId = (page) => `reading-first:page:${page}`;
@@ -39,7 +40,6 @@ export function newReading(preview, pages, dateOrder) {
     token: `reading-${randomBytes(16).toString("hex")}`,
     corpus_id: `journal-upload-${randomBytes(16).toString("hex")}`,
     source_sha256: readingSourceDigest(pages),
-    upload_sha256: preview.sourceSha256,
     pages: pages.length,
     date_order: dateOrder,
     media_type: preview.mediaType
@@ -79,7 +79,10 @@ async function writeReadingObject(store, objectId, value, beforeWrite) {
   } finally { encoded.fill(0); }
 }
 
-export async function storeReadingPages(store, pages, beforeWrite) {
+export async function storeReadingPages(store, reading, pages, uploadDigest, beforeWrite) {
+  await writeReadingObject(store, READING_UPLOAD, {
+    token: reading.token, source_sha256: reading.source_sha256, upload_sha256: uploadDigest
+  }, beforeWrite);
   for (const page of pages) await writeReadingObject(store, readingPageId(page.pageNumber), page, beforeWrite);
 }
 
@@ -397,5 +400,9 @@ export async function verifyStoredReading(store, reading, key, check) {
       && dispositions[n - 1]?.read_result_sha256 === jsonSha(evidence.observation), "JOURNAL_READING_FIRST_SOURCE_PERSISTENCE_FAILED");
     observations.push({ ...evidence, private_reference });
   }
-  return { pages, observations };
+  const upload = await readReadingObject(store, READING_UPLOAD);
+  invariant(upload?.token === reading.token && upload.source_sha256 === reading.source_sha256
+    && typeof upload.upload_sha256 === "string" && /^[0-9a-f]{64}$/u.test(upload.upload_sha256),
+  "JOURNAL_READING_FIRST_PAGE_BINDING_INVALID");
+  return { pages, observations, uploadDigest: upload.upload_sha256 };
 }
