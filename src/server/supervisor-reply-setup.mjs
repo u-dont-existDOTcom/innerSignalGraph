@@ -77,7 +77,7 @@ export async function buildSupervisorReviewRuntime({ environment = process.env, 
       try {
         spendLock = await acquireFileWriterLock({ lockPath });
       } catch (error) {
-        return unavailable(error?.code === "PRIVATE_ROOT_WRITER_ACTIVE" ? "SUPERVISOR_SPEND_LEDGER_BUSY" : "PROVIDER_SETUP_FAILED");
+        return unavailable(error?.code === "PRIVATE_ROOT_WRITER_ACTIVE" ? "SUPERVISOR_SPEND_LEDGER_BUSY" : "SUPERVISOR_SPEND_LEDGER_UNREADABLE");
       }
       try {
         await spendLedger.initialize();
@@ -129,10 +129,12 @@ export async function createSupervisorReplyConnector({
     modelRuntime: built.runtime,
     maximumInvocationAttempts: built.maximumInvocationAttempts
   });
+  let closing = false;
   const tools = createSupervisorReplyTools({
     draftAccess,
     drafts,
     runner,
+    isClosing: () => closing,
     reviewAvailable,
     backendDraftsAvailable,
     reviewUnavailableReason: built.reason
@@ -142,11 +144,13 @@ export async function createSupervisorReplyConnector({
     dailyCapUsd,
     monthlyCapUsd,
     async close() {
+      closing = true;
+      // A failed parallel drafting stage can leave its sibling's Anthropic call in flight.
+      const spendIdle = built.spendLedger?.close();
       try {
         await runner.idle();
       } finally {
-        // A failed parallel drafting stage can leave its sibling's Anthropic call in flight.
-        await built.spendLedger?.idle();
+        await spendIdle;
         await built.spendLock?.release();
       }
     }

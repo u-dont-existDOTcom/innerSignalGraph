@@ -37,6 +37,9 @@ const capReached = (period = "daily") => new RuntimeError(`The supervisor review
 const ledgerUnreadable = () => new RuntimeError("The supervisor review's spending ledger is unusable.", {
   code: "SUPERVISOR_SPEND_LEDGER_UNREADABLE"
 });
+const reviewClosing = () => new RuntimeError("The supervisor review is shutting down.", {
+  code: "SUPERVISOR_REVIEW_UNAVAILABLE"
+});
 const spendAboveHold = () => new RuntimeError("An Anthropic usage receipt exceeded its spending hold.", {
   code: "SUPERVISOR_SPEND_ABOVE_HOLD"
 });
@@ -104,6 +107,7 @@ function spendForDay(day, disk, remembered) {
 
 export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, now = Date.now }) {
   let tail = Promise.resolve();
+  let closing = false;
   let blockedDay;
   let aboveHoldMonth;
   let remembered;
@@ -121,6 +125,7 @@ export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, 
   };
 
   async function reserve(day, holdUnits) {
+    if (closing) throw reviewClosing();
     if (utcMonth(day) === aboveHoldMonth) throw spendAboveHold();
     if (day === blockedDay) throw ledgerUnreadable();
     if (dailyCapUsd === 0) throw capReached();
@@ -151,9 +156,10 @@ export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, 
       for (;;) {
         const day = utcDay(now());
         balance = await reserve(day, holdUnits);
-        if (utcDay(now()) === day) break;
-        // The hold never dispatched. Release it before reserving against the new UTC day and month.
+        if (!closing && utcDay(now()) === day) break;
+        // The hold never dispatched. Release it before stopping or reserving against the new UTC day.
         await write(balance, 0);
+        if (closing) throw reviewClosing();
       }
       let receipt;
       try {
@@ -182,7 +188,8 @@ export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, 
     async initialize() {
       remembered = await readSupervisorSpendLedger(file, utcDay(now()));
     },
-    idle() {
+    close() {
+      closing = true;
       return tail;
     }
   };

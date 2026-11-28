@@ -1,4 +1,5 @@
 import Ajv2020 from "ajv/dist/2020.js";
+import { RuntimeError } from "../core/errors.mjs";
 import { PRIVATE_CASE_SCOPES } from "../storage/private-case-access.mjs";
 import { sha256Json } from "../storage/private-case-supervisor.mjs";
 import { supervisorOperationKeyForIdempotencyKey } from "../supervisor/private-supervisor-draft.mjs";
@@ -197,7 +198,7 @@ function exportText(exported) {
 // submitting says plainly that review is unavailable and stores nothing. `backendDraftsAvailable` is whether InnerSignal can also
 // write a draft itself (it follows `reviewAvailable` unless a host says otherwise); without it a `backend_produced` request is
 // refused the same way, before anything is stored, and a draft someone else wrote is still reviewed.
-export function createSupervisorReplyTools({ draftAccess, drafts, runner, reviewAvailable = false, backendDraftsAvailable = reviewAvailable, reviewUnavailableReason } = {}) {
+export function createSupervisorReplyTools({ draftAccess, drafts, runner, isClosing = () => false, reviewAvailable = false, backendDraftsAvailable = reviewAvailable, reviewUnavailableReason } = {}) {
   if (!draftAccess || typeof draftAccess.authorize !== "function") throw new TypeError("draftAccess from the access service is required.");
   if (!drafts || typeof drafts.submitCandidateForReview !== "function" || typeof drafts.getReviewStatus !== "function") throw new TypeError("A supervisor draft service is required.");
   if (!runner || typeof runner.run !== "function" || typeof runner.watch !== "function") throw new TypeError("A supervisor review runner is required.");
@@ -212,6 +213,17 @@ export function createSupervisorReplyTools({ draftAccess, drafts, runner, review
       return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", REFUSALS[reviewUnavailableReason], { reasons: [reviewUnavailableReason] });
     }
     return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", REFUSALS.SUPERVISOR_REVIEW_UNAVAILABLE);
+  };
+
+  const assertReviewOpen = () => {
+    if (isClosing()) throw new RuntimeError(REFUSALS.SUPERVISOR_REVIEW_UNAVAILABLE, { code: "SUPERVISOR_REVIEW_UNAVAILABLE" });
+  };
+  const runReview = ({ work, ...job }) => {
+    assertReviewOpen();
+    return runner.run({ ...job, work: () => {
+      assertReviewOpen();
+      return work();
+    } });
   };
 
   const validators = new Map();
@@ -280,7 +292,7 @@ export function createSupervisorReplyTools({ draftAccess, drafts, runner, review
       // An identical request that arrives while its review runs joins it. Any difference makes a separate job, which the draft
       // service then compares with what the first one stored.
       const identity = `submit:${caseId}:${sha256Json({ source: args.source, text: args.text ?? null, companion: args.companion ?? null, basis: args.basis_sha256 ?? null, key: args.idempotency_key })}`;
-      const outcome = await runner.run({
+      const outcome = await runReview({
         caseId,
         lineage: operationKey,
         identity,
@@ -310,7 +322,7 @@ export function createSupervisorReplyTools({ draftAccess, drafts, runner, review
       const stored = await drafts.getReviewStatus({ caseId, operationKey, authContext: ticket });
       if (stored.status !== "reviewing") return value(stored);
       if (!reviewAvailable) return unavailable();
-      const outcome = await runner.run({
+      const outcome = await runReview({
         caseId,
         lineage: operationKey,
         identity: `resume:${caseId}:${operationKey}`,

@@ -7,8 +7,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ClaudeCliProvider } from "../src/providers/claude-cli.mjs";
 import { createProviders } from "../src/providers/factory.mjs";
 import { buildSupervisorReviewRuntime, createSupervisorReplyConnector } from "../src/server/supervisor-reply-setup.mjs";
-import { SUPERVISOR_REPLY_TOOL_DEFINITIONS } from "../src/server/supervisor-reply-tools.mjs";
+import { createSupervisorReplyTools, SUPERVISOR_REPLY_TOOL_DEFINITIONS } from "../src/server/supervisor-reply-tools.mjs";
 import { acquireFileWriterLock } from "../src/storage/shared-case-coordinator.mjs";
+import { createSupervisorReviewRunner } from "../src/supervisor/private-supervisor-review-runner.mjs";
 import { CASE_ID, OTHER_CASE_ID, makeReplyEnvironment, scriptedProvider, serveReplyTools } from "./fixtures/supervisor-reply-environment.mjs";
 
 // Which keys the reply-draft review needs. The reviewer and the repair are Anthropic's, so a draft someone else wrote is reviewed
@@ -396,6 +397,149 @@ test("with both keys everything works as it did: Anthropic reviews, and InnerSig
   const spend = JSON.parse(await fs.readFile(path.join(rig.env.rootDir, "supervisor-spend.json"), "utf8"));
   assert.equal(spend.spendUnits, 360 + 12_000 * rig.services.counts.other, "backend drafting adds its billed usage");
   assert.equal(spend.monthSpendUnits, spend.spendUnits);
+});
+
+for (const failure of ["EACCES", "EROFS", "ENOENT", "flock failure"]) {
+  test(`a spending ledger lock with ${failure} disables review with the fixed ledger reason`, async (t) => {
+    const { access, rootDir } = await makeReplyEnvironment(t, { withTools: false });
+    const file = path.join(rootDir, failure === "ENOENT" ? "missing/spend.json" : "spend.json");
+    const lockPath = `${file}.lock`;
+    if (failure === "flock failure") {
+      await fs.writeFile(path.join(rootDir, "flock"), "#!/bin/sh\nexit 71\n", { mode: 0o700 });
+      const originalPath = process.env.PATH;
+      process.env.PATH = `${rootDir}:${originalPath}`;
+      t.after(() => { process.env.PATH = originalPath; });
+    } else if (failure !== "ENOENT") {
+      await fs.writeFile(lockPath, "");
+      const open = fs.open;
+      t.mock.method(fs, "open", async (name, ...args) => {
+        if (name === lockPath) throw Object.assign(new Error("synthetic lock open failure"), { code: failure });
+        return open(name, ...args);
+      });
+    }
+    const events = [];
+    const tools = await createSupervisorReplyConnector({
+      access,
+      environment: { [SETTING]: "true", ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY, [SPEND_SETTING]: file },
+      log: (event) => events.push(event)
+    });
+    t.after(() => tools.close());
+    assert.equal(tools.reviewAvailable, false);
+    const reason = "SUPERVISOR_SPEND_LEDGER_UNREADABLE";
+    assert.deepEqual(events, [{ event: "supervisor_review", available: false, reason, backend_drafts: false }]);
+    const result = await tools.call("submit_reply_draft", {
+      case_id: CASE_ID, source: "external_draft", text: "Synthetic reply.", idempotency_key: "lock-unreadable"
+    }, { bearerToken: "token-reply-only" });
+    assert.equal(result.toolError?.code, "SUPERVISOR_REVIEW_UNAVAILABLE");
+    assert.deepEqual(result.toolError.details, { reasons: [reason] });
+  });
+}
+
+test("authorization still pending at shutdown cannot submit a review after the ledger unlocks", async (t) => {
+  const env = await makeReplyEnvironment(t, { withTools: false });
+  const draftAccess = env.access.supervisorDraftAccess;
+  const authorizationStarted = Promise.withResolvers();
+  const finishAuthorization = Promise.withResolvers();
+  const runnerClock = t.mock.fn(Date.now);
+  const services = modelServices(t);
+  const tools = await createSupervisorReplyConnector({
+    access: {
+      ...env.access,
+      supervisorDraftAccess: {
+        ...draftAccess,
+        async authorize(...args) {
+          authorizationStarted.resolve();
+          await finishAuthorization.promise;
+          return draftAccess.authorize(...args);
+        }
+      }
+    },
+    environment: { [SETTING]: "true", ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY },
+    runnerOptions: { now: runnerClock }
+  });
+  t.after(() => tools.close());
+  const before = await env.fingerprint();
+  const submission = tools.call("submit_reply_draft", {
+    case_id: CASE_ID, source: "external_draft", text: "Synthetic reply.", idempotency_key: "shutdown-authorization"
+  }, { bearerToken: "token-reply-only" });
+  await authorizationStarted.promise;
+  try {
+    await tools.close();
+    const replacement = await acquireFileWriterLock({ lockPath: path.join(env.rootDir, "supervisor-spend.json.lock") });
+    try {
+      finishAuthorization.resolve();
+      assert.equal((await submission).toolError?.code, "SUPERVISOR_REVIEW_UNAVAILABLE");
+      assert.equal(runnerClock.mock.callCount(), 0, "the submission did not enter the runner");
+      assert.deepEqual(services.requests, []);
+      assert.equal(await env.fingerprint(), before);
+    } finally {
+      await replacement.release();
+    }
+  } finally {
+    finishAuthorization.resolve();
+    await submission;
+  }
+});
+
+test("shutdown stops queued reviews and a status call waiting to resume a stored review", async () => {
+  const runner = createSupervisorReviewRunner();
+  const occupied = Promise.withResolvers();
+  const readingStatus = Promise.withResolvers();
+  const finishStatus = Promise.withResolvers();
+  let closing = false;
+  const tools = createSupervisorReplyTools({
+    draftAccess: { async authorize() {} },
+    drafts: {
+      submitCandidateForReview: () => assert.fail("a queued review started during shutdown"),
+      async getReviewStatus() {
+        readingStatus.resolve();
+        await finishStatus.promise;
+        return { status: "reviewing" };
+      },
+      resumeReview: () => assert.fail("a stored review resumed during shutdown")
+    },
+    runner,
+    reviewAvailable: true,
+    isClosing: () => closing
+  });
+  const active = runner.run({ caseId: CASE_ID, identity: "active", work: () => occupied.promise });
+  const queued = tools.call("submit_reply_draft", {
+    case_id: CASE_ID, source: "external_draft", text: "Synthetic reply.", idempotency_key: "shutdown-queued"
+  });
+  const status = tools.call("get_reply_draft_status", { case_id: CASE_ID, idempotency_key: "shutdown-resume" });
+  await readingStatus.promise;
+  const beforeClose = runner.stats();
+  closing = true;
+  finishStatus.resolve();
+  occupied.resolve();
+  const [submission, resumed] = await Promise.all([queued, status, active]);
+  assert.equal(beforeClose.waiting, 1);
+  assert.equal(submission.toolError?.code, "SUPERVISOR_REVIEW_UNAVAILABLE");
+  assert.equal(resumed.toolError?.code, "SUPERVISOR_REVIEW_UNAVAILABLE");
+});
+
+test("shutdown prevents an in-flight audit from dispatching an Anthropic repair", async (t) => {
+  const auditing = Promise.withResolvers();
+  const finishAudit = Promise.withResolvers();
+  const rig = await hostedConnector(t, { ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY }, {
+    verdicts: ["fail", "pass"],
+    async beforeRequest(stage) {
+      if (stage === "audit") {
+        auditing.resolve();
+        await finishAudit.promise;
+      }
+    }
+  });
+  const submission = rig.call("submit_reply_draft", {
+    case_id: CASE_ID, source: "external_draft", text: "Synthetic reply.", idempotency_key: "shutdown-repair"
+  });
+  await auditing.promise;
+  const closing = rig.tools.close();
+  finishAudit.resolve();
+  await closing;
+  const answer = await submission;
+  assert.deepEqual(rig.services.stages(), ["audit"]);
+  assert.equal(answer.structured?.code, "SUPERVISOR_REVIEW_UNAVAILABLE");
 });
 
 test("shutdown waits for a parallel Anthropic call to settle after forensic review finishes", async (t) => {

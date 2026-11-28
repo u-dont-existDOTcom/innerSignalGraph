@@ -14,6 +14,7 @@ const DAILY = { code: "SUPERVISOR_DAILY_CAP_REACHED" };
 const MONTHLY = { code: "SUPERVISOR_MONTHLY_CAP_REACHED" };
 const UNREADABLE = { code: "SUPERVISOR_SPEND_LEDGER_UNREADABLE" };
 const ABOVE_HOLD = { code: "SUPERVISOR_SPEND_ABOVE_HOLD" };
+const UNAVAILABLE = { code: "SUPERVISOR_REVIEW_UNAVAILABLE" };
 const LATE = Date.parse("2026-11-29T23:59:59Z");
 const MIDNIGHT = Date.parse("2026-11-30T00:00:00Z");
 const NEXT_MONTH = Date.parse("2026-12-01T00:00:00Z");
@@ -248,6 +249,48 @@ test("a failed settlement write keeps the hold and blocks a same-day call that w
   time = MIDNIGHT;
   await invoke(ledger, 1);
   assert.deepEqual(await read(file), row("2026-11-30", 100, 2_500_100));
+});
+
+test("shutdown reverses an undispatched hold and refuses queued and later reservations", async (t) => {
+  const file = await spendFile(t);
+  const ledger = createSupervisorSpendLedger({ file, dailyCapUsd: 5, monthlyCapUsd: 150, now: () => LATE });
+  const holdWriting = Promise.withResolvers();
+  const finishHold = Promise.withResolvers();
+  const rename = fs.rename;
+  let renames = 0;
+  t.mock.method(fs, "rename", async (...args) => {
+    if (++renames === 1) {
+      holdWriting.resolve();
+      await finishHold.promise;
+    }
+    return rename(...args);
+  });
+  const first = assert.rejects(invoke(ledger.requestBudget, 1, mustNotDispatch), UNAVAILABLE);
+  await holdWriting.promise;
+  const queued = assert.rejects(invoke(ledger.requestBudget, 1, mustNotDispatch), UNAVAILABLE);
+  const closing = ledger.close();
+  const late = assert.rejects(invoke(ledger.requestBudget, 1, mustNotDispatch), UNAVAILABLE);
+  finishHold.resolve();
+  await Promise.all([first, queued, closing, late]);
+  assert.equal(renames, 2, "only the first hold and its reversal were written");
+  assert.deepEqual(await read(file), row("2026-11-29", 0));
+});
+
+test("a failed above-hold settlement keeps the process blocked on the next UTC day of the same month", async (t) => {
+  const file = await spendFile(t);
+  let time = LATE;
+  const ledger = budget(file, { now: () => time });
+  const rename = fs.rename;
+  let renames = 0;
+  t.mock.method(fs, "rename", async (...args) => {
+    if (++renames === 2) throw new Error("synthetic settlement write failure");
+    return rename(...args);
+  });
+  await assert.rejects(invoke(ledger, 1, charge(2)), ABOVE_HOLD);
+  assert.deepEqual(await read(file), row("2026-11-29", 100));
+  time = MIDNIGHT;
+  await assert.rejects(invoke(ledger, 1, mustNotDispatch), ABOVE_HOLD);
+  assert.equal(renames, 2, "no reservation was attempted on the next UTC day");
 });
 
 test("settlement charges an above-hold receipt and blocks the rest of its UTC month in this process", async (t) => {

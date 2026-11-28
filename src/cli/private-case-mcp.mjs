@@ -161,8 +161,7 @@ console.log(JSON.stringify(ready));
 
 async function shutdown() {
   feedback?.close();
-  await listener.close();
-  await supervisorReply?.close();
+  await Promise.all([supervisorReply?.close(), listener.close()]);
   providers.close();
 }
 process.once("SIGINT", () => { void shutdown().then(() => process.exit(0)); });

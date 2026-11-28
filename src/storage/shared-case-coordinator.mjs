@@ -69,30 +69,32 @@ export async function acquirePrivateRootWriterLock({ rootDir, flockCommand = "fl
  */
 export async function acquireFileWriterLock({ lockPath, flockCommand = "flock" }) {
   const lockHandle = await fs.open(lockPath, "a", 0o600);
+  const conflictExitCode = 200;
   let child;
   try {
     await lockHandle.chmod(0o600);
-    child = spawn(flockCommand, ["--exclusive", "--nonblock", "3"], {
+    child = spawn(flockCommand, ["--exclusive", "--nonblock", "--conflict-exit-code", String(conflictExitCode), "3"], {
       cwd: path.dirname(lockPath),
       stdio: ["ignore", "ignore", "pipe", lockHandle.fd]
     });
     let stderr = "";
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => { if (stderr.length < 2_000) stderr += chunk; });
-    const acquired = await new Promise((resolve, reject) => {
+    const status = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new ValidationError("Private root writer lock timed out.", { code: "PRIVATE_ROOT_LOCK_TIMEOUT" })), 5_000);
       child.once("error", (error) => { clearTimeout(timer); reject(error); });
       child.once("exit", (code) => {
         clearTimeout(timer);
-        resolve(code === 0);
+        resolve(code);
       });
     });
-    if (acquired !== true) {
+    if (status === conflictExitCode) {
       throw new ValidationError("Private root already has an active writer.", {
         code: "PRIVATE_ROOT_WRITER_ACTIVE",
         details: stderr ? "lock command rejected acquisition" : undefined
       });
     }
+    if (status !== 0) throw new ValidationError("Could not acquire the writer lock.", { code: "PRIVATE_ROOT_LOCK_FAILED" });
   } catch (error) {
     child?.kill("SIGTERM");
     await lockHandle.close().catch(() => {});
