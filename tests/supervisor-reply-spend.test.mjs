@@ -24,6 +24,18 @@ const charge = (output_tokens) => (record) => record({ usage: { input_tokens: 0,
 const invoke = (ledger, limit, request = charge(limit)) => ledger(MODEL, "", limit, request);
 const mustNotDispatch = () => assert.fail("a refused call must not dispatch");
 
+async function beforeRelease(result) {
+  const timer = new AbortController();
+  try {
+    return await Promise.race([
+      result,
+      delay(5_000, undefined, { signal: timer.signal }).then(() => assert.fail("the second call waited for the first to finish"))
+    ]);
+  } finally {
+    timer.abort();
+  }
+}
+
 async function spendFile(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "supervisor-spend-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -197,30 +209,79 @@ test("deleting or lowering the file cannot reduce this process's current day or 
   assert.deepEqual(await read(file), row("2026-11-30", 1_000_000, 6_000_000));
 });
 
-test("queued calls check the ledger only after the preceding call records its actual cost", async (t) => {
+test("overlapping calls persist both holds and settle in either order", async (t) => {
   const file = await spendFile(t);
-  const realRead = fs.readFile;
-  const reads = t.mock.method(fs, "readFile", (...args) => realRead(...args));
-  const ledger = budget(file, { dailyCapUsd: 1.5 });
+  const ledger = createSupervisorSpendLedger({ file, dailyCapUsd: 1.5, monthlyCapUsd: 150, now: () => LATE });
   const { promise: entered, resolve: markEntered } = Promise.withResolvers();
   const { promise: held, resolve: release } = Promise.withResolvers();
-  const first = invoke(ledger, 150_000, async (record) => {
+  const first = invoke(ledger.requestBudget, 100_000, async (record) => {
     markEntered();
     await held;
-    charge(125_000)(record);
+    charge(50_000)(record);
   });
   await entered;
-  const second = invoke(ledger, 25_000);
+  const second = invoke(ledger.requestBudget, 50_000, async (record) => {
+    assert.deepEqual(await read(file), row("2026-11-29", 15_000_000));
+    charge(25_000)(record);
+  });
   try {
-    await new Promise(setImmediate);
-    assert.equal(reads.mock.callCount(), 1);
+    await beforeRelease(second);
+    assert.deepEqual(await read(file), row("2026-11-29", 12_500_000));
+    let closed = false;
+    const closing = ledger.close().then(() => { closed = true; });
+    try {
+      await new Promise(setImmediate);
+      assert.equal(closed, false, "shutdown still waits for the first request's settlement");
+    } finally {
+      release();
+      await closing;
+    }
   } finally {
     release();
-    await first;
-    await second;
+    await Promise.allSettled([first, second]);
   }
-  assert.deepEqual(await read(file), row("2026-11-29", 15_000_000));
+  await first;
+  assert.deepEqual(await read(file), row("2026-11-29", 7_500_000));
 });
+
+for (const [period, limit, options, finishDate, expectedMonth] of [
+  ["daily", DAILY, { dailyCapUsd: 1 }, MIDNIGHT, 6_000_000],
+  ["monthly", MONTHLY, { monthlyCapUsd: 1 }, NEXT_MONTH, 2_000_000]
+]) {
+  test(`concurrent holds cannot jointly exceed the ${period} cap, even over UTC rollover`, async (t) => {
+    const file = await spendFile(t);
+    let time = LATE;
+    const ledger = budget(file, { ...options, now: () => time });
+    const { promise: entered, resolve: markEntered } = Promise.withResolvers();
+    const { promise: held, resolve: release } = Promise.withResolvers();
+    const first = invoke(ledger, 60_000, async (record) => {
+      markEntered();
+      await held;
+      charge(40_000)(record);
+    });
+    try {
+      await beforeRelease(assert.rejects(invoke(ledger, 60_000, mustNotDispatch), limit));
+      await entered;
+      time = finishDate;
+      await beforeRelease(assert.rejects(invoke(ledger, 60_000, mustNotDispatch), limit));
+      const day = new Date(time).toISOString().slice(0, 10);
+      await beforeRelease(invoke(ledger, 40_000, async (record) => {
+        const monthly = finishDate === MIDNIGHT ? 10_000_000 : 4_000_000;
+        assert.deepEqual(await read(file), {
+          ...row(day, 4_000_000, monthly),
+          earlierHolds: [{ day: "2026-11-29", units: 6_000_000 }]
+        });
+        charge(20_000)(record);
+      }));
+      release();
+      await first;
+      assert.deepEqual(await read(file), row(day, 2_000_000, expectedMonth));
+    } finally {
+      release();
+      await first;
+    }
+  });
+}
 
 test("a request cannot dispatch without a writable ledger and a restart retains an unsettled hold", async (t) => {
   const file = await spendFile(t);
@@ -298,6 +359,17 @@ test("settlement charges an above-hold receipt and blocks the rest of its UTC mo
   let time = LATE;
   const options = { now: () => time };
   const ledger = budget(file, options);
+  const writing = Promise.withResolvers();
+  const finishWrite = Promise.withResolvers();
+  const rename = fs.rename;
+  let renames = 0;
+  t.mock.method(fs, "rename", async (...args) => {
+    if (++renames === 2) {
+      writing.resolve();
+      await finishWrite.promise;
+    }
+    return rename(...args);
+  });
   const { promise: entered, resolve: markEntered } = Promise.withResolvers();
   const { promise: held, resolve: release } = Promise.withResolvers();
   const first = invoke(ledger, 1, async (record) => {
@@ -306,12 +378,19 @@ test("settlement charges an above-hold receipt and blocks the rest of its UTC mo
     charge(2)(record);
   });
   await entered;
-  const refusals = Promise.all([
-    assert.rejects(first, ABOVE_HOLD),
-    assert.rejects(invoke(ledger, 1, mustNotDispatch), ABOVE_HOLD)
-  ]);
-  release();
-  await refusals;
+  const firstRefusal = assert.rejects(first, ABOVE_HOLD);
+  const secondRefusal = assert.rejects(invoke(ledger, 1, mustNotDispatch), ABOVE_HOLD);
+  try {
+    await beforeRelease(writing.promise);
+    release();
+    // The first receipt arrives while the second hold is still being written.
+    await new Promise(setImmediate);
+  } finally {
+    release();
+    finishWrite.resolve();
+    await Promise.all([firstRefusal, secondRefusal]);
+  }
+  await assert.rejects(invoke(ledger, 1, mustNotDispatch), ABOVE_HOLD);
   assert.deepEqual(await read(file), row("2026-11-29", 200));
 
   time = MIDNIGHT;

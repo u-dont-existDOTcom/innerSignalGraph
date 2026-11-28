@@ -108,78 +108,122 @@ function spendForDay(day, disk, remembered) {
 export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, now = Date.now }) {
   let tail = Promise.resolve();
   let closing = false;
-  let blockedDay;
-  let aboveHoldMonth;
+  const blockedDays = new Set();
+  const aboveHoldMonths = new Set();
+  const holds = new Set();
+  const requests = new Set();
   let remembered;
 
-  const write = async (balance, units) => {
-    const entry = { ...balance, spendUnits: balance.spendUnits + units, monthSpendUnits: balance.monthSpendUnits + units };
+  function enqueue(step) {
+    const result = tail.then(step);
+    tail = result.catch(() => {});
+    return result;
+  }
+
+  async function write(balance, hold, units) {
+    const { day, month } = balance;
+    const entry = {
+      day,
+      spendUnits: balance.spendUnits + (day === hold.day ? units : 0),
+      month,
+      monthSpendUnits: balance.monthSpendUnits + (month === utcMonth(hold.day) ? units : 0)
+    };
+    // The current day already includes its own holds. Preserve older in-flight holds across ledger rollover.
+    const earlierHolds = [...holds].filter(({ day }) => day !== entry.day);
+    if (earlierHolds.length) entry.earlierHolds = earlierHolds;
     try {
       if (!validUnits(entry.spendUnits) || !validUnits(entry.monthSpendUnits)) throw ledgerUnreadable();
       await writeSpend(file, entry);
       remembered = entry;
     } catch {
-      blockedDay = balance.day;
+      blockedDays.add(balance.day);
       throw ledgerUnreadable();
     }
-  };
+  }
 
-  async function reserve(day, holdUnits) {
+  function assertAdmission(day) {
     if (closing) throw reviewClosing();
-    if (utcMonth(day) === aboveHoldMonth) throw spendAboveHold();
-    if (day === blockedDay) throw ledgerUnreadable();
+    if (aboveHoldMonths.has(utcMonth(day))) throw spendAboveHold();
+    if (blockedDays.has(day)) throw ledgerUnreadable();
+  }
+
+  async function reserve(holdUnits) {
+    const day = utcDay(now());
+    assertAdmission(day);
     if (dailyCapUsd === 0) throw capReached();
     if (monthlyCapUsd === 0) throw capReached("monthly");
     let disk;
     try {
       disk = await readSupervisorSpendLedger(file, day);
     } catch (error) {
-      blockedDay = day;
+      blockedDays.add(day);
       throw error;
     }
+    // Keep an observed balance as a floor even on refusal, without rolling the ledger forward on a refusal alone.
+    const latestDay = disk && (!remembered || disk.day > remembered.day) ? disk.day : remembered?.day;
+    if (latestDay) remembered = spendForDay(latestDay, disk, remembered);
     const balance = spendForDay(day, disk, remembered);
-    remembered = balance;
-    if ((balance.spendUnits + holdUnits) / UNITS_PER_USD > dailyCapUsd) throw capReached();
-    if ((balance.monthSpendUnits + holdUnits) / UNITS_PER_USD > monthlyCapUsd) throw capReached("monthly");
 
-    await write(balance, holdUnits);
-    return balance;
+    let heldOutsideDay = 0;
+    let heldOutsideMonth = 0;
+    for (const hold of holds) {
+      if (hold.day !== day) heldOutsideDay += hold.units;
+      if (utcMonth(hold.day) !== balance.month) heldOutsideMonth += hold.units;
+    }
+    if ((balance.spendUnits + heldOutsideDay + holdUnits) / UNITS_PER_USD > dailyCapUsd) throw capReached();
+    if ((balance.monthSpendUnits + heldOutsideMonth + holdUnits) / UNITS_PER_USD > monthlyCapUsd) throw capReached("monthly");
+
+    const hold = { day, units: holdUnits };
+    await write(balance, hold, holdUnits);
+    holds.add(hold);
+    return hold;
+  }
+
+  async function settle(hold, units) {
+    holds.delete(hold);
+    // Replace only this hold in the latest balance. A newer reservation may have rolled the ledger forward.
+    if (units !== hold.units || hold.day !== remembered.day) await write(remembered, hold, units - hold.units);
+  }
+
+  async function runRequest(model, body, maxOutputTokens, request) {
+    if (!hasAnthropicPrice(model)) throw new RuntimeError("This model has no supervisor review price.", { code: "NO_PRICE_FOR_MODEL" });
+    const maximumCost = anthropicMaximumCallCostUsd(model, body, maxOutputTokens);
+    if (maximumCost === null) throw capReached();
+    const holdUnits = Math.round(maximumCost * UNITS_PER_USD);
+    let hold;
+    for (;;) {
+      hold = await enqueue(() => reserve(holdUnits));
+      try {
+        assertAdmission(hold.day);
+      } catch (error) {
+        await enqueue(() => settle(hold, 0));
+        throw error;
+      }
+      if (utcDay(now()) === hold.day) break;
+      await enqueue(() => settle(hold, 0));
+    }
+    let receipt;
+    try {
+      return await request((value) => { receipt = value; });
+    } finally {
+      const cost = receipt?.unbilled === true ? 0 : anthropicCallCostUsd(model, receipt?.usage);
+      const units = cost === null ? hold.units : Math.round(cost * UNITS_PER_USD);
+      const aboveHold = units > hold.units;
+      // Block admission as soon as the overage is known, including while settlement waits or fails.
+      if (aboveHold) aboveHoldMonths.add(utcMonth(hold.day));
+      try {
+        await enqueue(() => settle(hold, units));
+      } finally {
+        if (aboveHold) throw spendAboveHold();
+      }
+    }
   }
 
   function requestBudget(model, body, maxOutputTokens, request) {
-    const result = tail.then(async () => {
-      if (!hasAnthropicPrice(model)) throw new RuntimeError("This model has no supervisor review price.", { code: "NO_PRICE_FOR_MODEL" });
-      const maximumCost = anthropicMaximumCallCostUsd(model, body, maxOutputTokens);
-      if (maximumCost === null) throw capReached();
-      const holdUnits = Math.round(maximumCost * UNITS_PER_USD);
-      let balance;
-      for (;;) {
-        const day = utcDay(now());
-        balance = await reserve(day, holdUnits);
-        if (!closing && utcDay(now()) === day) break;
-        // The hold never dispatched. Release it before stopping or reserving against the new UTC day.
-        await write(balance, 0);
-        if (closing) throw reviewClosing();
-      }
-      let receipt;
-      try {
-        return await request((value) => { receipt = value; });
-      } finally {
-        const cost = receipt?.unbilled === true ? 0 : anthropicCallCostUsd(model, receipt?.usage);
-        if (cost !== null) {
-          const units = Math.round(cost * UNITS_PER_USD);
-          const aboveHold = units > holdUnits;
-          // Keep the block in this process even if settling the receipt fails.
-          if (aboveHold) aboveHoldMonth = balance.month;
-          try {
-            if (units !== holdUnits) await write(balance, units);
-          } finally {
-            if (aboveHold) throw spendAboveHold();
-          }
-        }
-      }
-    });
-    tail = result.catch(() => {});
+    const result = runRequest(model, body, maxOutputTokens, request);
+    requests.add(result);
+    const forget = () => requests.delete(result);
+    result.then(forget, forget);
     return result;
   }
 
@@ -190,7 +234,7 @@ export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, 
     },
     close() {
       closing = true;
-      return tail;
+      return Promise.allSettled(requests);
     }
   };
 }

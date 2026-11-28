@@ -302,39 +302,35 @@ for (const [setting, period] of [[CAP_SETTING, "daily"], [MONTHLY_CAP_SETTING, "
   });
 }
 
-test("concurrent case reviews share one cap and a missing usage receipt retains the hold", { timeout: 10_000 }, async (t) => {
+test("concurrent case reviews share one cap and a missing usage receipt retains the hold", { timeout: 30_000 }, async (t) => {
   const { promise: started, resolve: markStarted } = Promise.withResolvers();
   const { promise: held, resolve: release } = Promise.withResolvers();
   t.after(release);
+  let firstAudit = true;
   const rig = await hostedConnector(t, { ...PRICED_API, ANTHROPIC_API_KEY: ANTHROPIC_KEY, [CAP_SETTING]: "1.5", MAX_OUTPUT_TOKENS: "90000" }, {
     usage: null,
-    runnerOptions: { budgetMs: 200 },
-    beforeRequest: () => { markStarted(); return held; }
+    async beforeRequest() {
+      if (!firstAudit) return;
+      firstAudit = false;
+      markStarted();
+      await held;
+    }
   });
   const first = rig.submit({ text: "Synthetic first reply.", idempotency_key: "first" });
-  await started;
-  const second = await rig.submit({ case_id: OTHER_CASE_ID, text: "Synthetic second reply.", idempotency_key: "second" });
-  assert.equal(second.status, "reviewing");
-  assert.deepEqual(rig.services.stages(), ["audit"], "second case is waiting for the first call to settle");
-  release();
-  await first;
-  // The case vault can still be locked by the background review after the submit returns.
-  const finishedStatus = async (case_id, idempotency_key) => {
-    for (let attempt = 0; attempt < 50; attempt += 1) {
-      const result = await rig.call("get_reply_draft_status", { case_id, idempotency_key });
-      if (result.body.error?.data?.code !== "PRIVATE_ROOT_WRITER_ACTIVE" && result.structured?.status !== "reviewing") {
-        assert.equal(result.status, 200, JSON.stringify(result.body));
-        return result;
-      }
-      await delay(25);
-    }
-    assert.fail("the background review did not finish");
-  };
-  const firstStatus = await finishedStatus(CASE_ID, "first");
-  assert.equal(firstStatus.structured.status, "approved");
-  const secondStatus = await finishedStatus(OTHER_CASE_ID, "second");
-  assert.equal(secondStatus.isError, true);
-  assert.equal(secondStatus.structured.code, "SUPERVISOR_DAILY_CAP_REACHED");
+  try {
+    // The second case must be refused while the first Anthropic request is still in flight.
+    await Promise.race([started, first.then(() => assert.fail("the first review never reached Anthropic"))]);
+    const second = await rig.refused("submit_reply_draft", {
+      case_id: OTHER_CASE_ID, source: "external_draft", text: "Synthetic second reply.", idempotency_key: "second"
+    });
+    assert.equal(second.code, "SUPERVISOR_DAILY_CAP_REACHED");
+    const status = await rig.refused("get_reply_draft_status", { case_id: OTHER_CASE_ID, idempotency_key: "second" });
+    assert.equal(status.code, second.code);
+  } finally {
+    release();
+    await Promise.allSettled([first]);
+  }
+  assert.equal((await first).status, "approved");
   assert.deepEqual(rig.services.stages(), ["audit"]);
   const spend = JSON.parse(await fs.readFile(path.join(rig.env.rootDir, "supervisor-spend.json"), "utf8"));
   const [audit] = rig.services.requests;
