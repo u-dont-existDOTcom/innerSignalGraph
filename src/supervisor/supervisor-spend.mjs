@@ -229,7 +229,9 @@ export function createSupervisorSpendLedger({
       const unbilled = receipt?.unbilled === true;
       const cost = unbilled ? 0 : venice ? veniceReportedCostUsd(receipt?.cost) : anthropicCallCostUsd(model, receipt?.usage);
       if (cost !== null) {
-        const units = Math.round(cost * UNITS_PER_USD);
+        const nearestUnits = Math.round(cost * UNITS_PER_USD);
+        // Compare in USD so scaling cannot hide a fractional overage at a unit boundary.
+        const units = venice && nearestUnits / UNITS_PER_USD < cost ? nearestUnits + 1 : nearestUnits;
         const aboveHold = units > hold.units;
         // Block admission as soon as the overage is known, including while settlement waits or fails.
         if (aboveHold) aboveHoldMonths.add(utcMonth(hold.day));

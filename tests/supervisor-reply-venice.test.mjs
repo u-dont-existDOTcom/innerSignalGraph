@@ -268,6 +268,23 @@ test("Venice cost above its hold records the charge and blocks further admission
   assert.equal(fetch.mock.callCount(), 1);
 });
 
+test("Venice cost a quarter unit above its hold rounds up, records, and blocks further admission", async (t) => {
+  const rig = await metered(t);
+  let hold;
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    hold = (await rig.read()).spendUnits;
+    return Response.json(completion("Synthetic reply.", { cost: { usd: hold / 10_000_000, diem: 0.000000025 } }));
+  });
+  const aboveHold = { code: "SUPERVISOR_SPEND_ABOVE_HOLD" };
+  await assert.rejects(rig.provider.generate(PROMPT), aboveHold);
+  assert.ok(hold > 0);
+  const balance = await rig.read();
+  assert.equal(balance.spendUnits, hold + 1);
+  assert.equal(balance.monthSpendUnits, hold + 1);
+  await assert.rejects(rig.provider.generate(PROMPT), aboveHold);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
 test("Venice HTTP 402 survives a failed zero-cost settlement and blocks later calls", async (t) => {
   let now = clock();
   const rig = await metered(t, { now: () => now });
@@ -664,7 +681,6 @@ for (const transport of ["anthropic", "venice"]) {
 test("CLI children use CLI providers and cannot inherit the Venice key", async (t) => {
   const privateRoot = await tempDir(t);
   const command = path.join(privateRoot, "synthetic-cli");
-  const marker = path.join(privateRoot, "child-env.jsonl");
   await fs.writeFile(command, `#!/bin/sh
 probe=false
 for arg in "$@"; do
@@ -679,46 +695,57 @@ else
   exit 9
 fi
 `, { mode: 0o700 });
-  let providers;
-  const built = await buildSupervisorReviewRuntime({
-    environment: { ...VENICE_SETTINGS, INNER_SIGNAL_MODE: "cli", CLAUDE_COMMAND: command, CODEX_COMMAND: command, SYNTHETIC_CHILD_ENV_FILE: marker },
-    privateRoot, source: {},
-    createProvidersFn(config, options) { providers = createProviders(config, options); return providers; }
-  });
-  assert.equal(built.reason, null);
-  assert.ok(providers.anthropic instanceof ClaudeCliProvider);
-  const capabilities = await providers.anthropic.capabilities();
-  assert.ok(capabilities.flags.print, capabilities.helpText);
-  await assert.rejects(providers.anthropic.generate({ ...PROMPT, outputSchema: { type: "object" } }), /Claude CLI exited with status 9/u);
-  await assert.rejects(providers.openai.generate({ ...PROMPT, outputSchema: { type: "object" } }), /Codex CLI exited with status 9/u);
-  const children = (await fs.readFile(marker, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
-  assert.deepEqual(children, [{ probe: true, venice: false }, { probe: false, venice: false }, { probe: true, venice: false }, { probe: false, venice: false }]);
+  for (const transport of ["venice", undefined, "anthropic"]) {
+    await t.test(`transport ${transport ?? "absent"}`, async () => {
+      const marker = path.join(privateRoot, `child-env-${transport ?? "absent"}.jsonl`);
+      const environment = {
+        ...VENICE_SETTINGS, INNER_SIGNAL_MODE: "cli", CLAUDE_COMMAND: command, CODEX_COMMAND: command, SYNTHETIC_CHILD_ENV_FILE: marker
+      };
+      if (transport === undefined) delete environment[TRANSPORT];
+      else environment[TRANSPORT] = transport;
+      let providers;
+      const built = await buildSupervisorReviewRuntime({
+        environment, privateRoot, source: {},
+        createProvidersFn(config, options) { providers = createProviders(config, options); return providers; }
+      });
+      assert.equal(built.reason, null);
+      assert.ok(providers.anthropic instanceof ClaudeCliProvider);
+      const capabilities = await providers.anthropic.capabilities();
+      assert.ok(capabilities.flags.print, capabilities.helpText);
+      await assert.rejects(providers.anthropic.generate({ ...PROMPT, outputSchema: { type: "object" } }), /Claude CLI exited with status 9/u);
+      await assert.rejects(providers.openai.generate({ ...PROMPT, outputSchema: { type: "object" } }), /Codex CLI exited with status 9/u);
+      const children = (await fs.readFile(marker, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+      assert.deepEqual(children, [{ probe: true, venice: false }, { probe: false, venice: false }, { probe: true, venice: false }, { probe: false, venice: false }]);
+    });
+  }
 });
 
-test("Venice renderer uses the Venice endpoint and Claude prompt on realization and retry", async (t) => {
-  const answer = "Synthetic reply.";
+test("Venice renderer uses the Claude prompt on both attempts and parses a malformed retry privately", async (t) => {
   const node = "IC.CREDIBILITY_REPAIR";
   const systems = [];
+  const started = [];
   const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
     assert.equal(url, VENICE_URL);
     assert.equal(options.headers.Authorization, `Bearer ${VENICE_KEY}`);
     const { messages } = JSON.parse(options.body);
     systems.push(messages[0].content);
-    const realized_nodes = systems.length === 1 ? [] : [{ id: node, evidence_quote: answer }];
-    return Response.json(completion(JSON.stringify({ answer, next_question: "", realized_nodes })));
+    const text = systems.length === 1
+      ? JSON.stringify({ answer: "Synthetic reply.", next_question: "", realized_nodes: [] })
+      : MALFORMED_COMPLETION;
+    return Response.json(completion(text));
   });
-  const rendered = await realizeAdjudication({
-    context: { userMessage: "Synthetic client message.", interventionContract: { primaryJob: { id: node } } },
-    adjudication: {}, provider: provider()
+  await assert.rejects(realizeAdjudication({
+    context: { userMessage: "Synthetic client message.", privateModelOutput: true, interventionContract: { primaryJob: { id: node } } },
+    adjudication: {}, provider: provider(),
+    onProgress: ({ stage, status }) => { if (status === "started") started.push(stage); }
+  }), (error) => {
+    assertPrivateParseError(error);
+    return true;
   });
   assert.equal(fetch.mock.callCount(), 2);
   assert.match(systems[0], /^You are the Claude response realizer/u);
   assert.match(systems[1], /^You are the Claude response realizer/u);
-  assert.deepEqual(rendered.timing.attempts.map(({ stage, provider }) => ({ stage, provider })), [
-    { stage: "realization", provider: "venice" }, { stage: "realization_retry", provider: "venice" }
-  ]);
-  assert.equal(rendered.value.answer, answer);
-  assert.equal(rendered.value.responseContract.realizationCoveragePassed, true);
+  assert.deepEqual(started, ["realization:venice", "realization_retry:venice"]);
 });
 
 test("private realization keeps malformed completion text out of its error", async (t) => {
