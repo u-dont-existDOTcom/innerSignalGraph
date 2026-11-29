@@ -1,5 +1,9 @@
 # Inner Signal Codex current state
 
+## Venice transport for connector draft review — 29 November 2026
+
+- Owner Inbox i89 (12:09 UTC) requested his Venice API key for the connector's Claude calls. On `claude/draft-review-venice-20261129` from `8050a665a` (#257), `INNER_SIGNAL_SUPERVISOR_TRANSPORT=venice` selects the Venice route for Claude audit, repair, and backend rendering in API mode. Anthropic remains the default. Both local spending caps still apply. Targeted tests use synthetic model responses. Local handoff is for Claude review. Deployment and hosted inbox readback are pending. [Configuration, retention, and spending limits](../docs/PRIVATE-CASE-CONTINUITY.md#connector-tools-for-reply-drafts-off-by-default).
+
 ## Anthropic spending caps for connector draft review — 28 November 2026
 
 - **Owner decision and baseline.** Answer `i87 1b` approved using the owner's Anthropic API key for connector draft review with a daily cap. The branch `claude/draft-review-daily-cap-20261128` starts at `main` `4ef61443c` (draft PR #257). Fix round 2 added the owner's monthly spending limit. Fix round 8 addressed the sixth review of `197cfe359` in `eae00e3b6`.

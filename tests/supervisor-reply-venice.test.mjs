@@ -237,16 +237,18 @@ test("Venice deadline aborts fetch and keeps the full hold", async (t) => {
   const keepAlive = setInterval(() => {}, 1000);
   t.after(() => clearInterval(keepAlive));
   let hold;
+  let abortReason;
   t.mock.method(globalThis, "fetch", async (_, { signal }) => {
     hold = (await rig.read()).spendUnits;
     await new Promise((resolve) => {
       if (signal.aborted) resolve();
       else signal.addEventListener("abort", resolve, { once: true });
     });
-    assert.equal(signal.reason.name, "TimeoutError");
-    throw signal.reason;
+    abortReason = signal.reason;
+    throw abortReason;
   });
   await assert.rejects(rig.provider.generate(PROMPT), { name: "ProviderError", message: "Venice request failed." });
+  assert.equal(abortReason?.name, "TimeoutError");
   assert.ok(hold > 0);
   assert.equal((await rig.read()).spendUnits, hold);
 });
@@ -261,7 +263,7 @@ test("Venice cost above its hold records the charge and blocks further admission
 });
 
 test("Venice uses a hold to enforce the local cap before any fetch", async (t) => {
-  const rig = await metered(t, { dailyCapUsd: 0 });
+  const rig = await metered(t, { dailyCapUsd: 0.0001 });
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json(completion()));
   await assert.rejects(rig.provider.generate(PROMPT), { code: "SUPERVISOR_DAILY_CAP_REACHED" });
   assert.equal(fetch.mock.callCount(), 0);
@@ -315,8 +317,8 @@ test("Venice review requires its own nonblank key, retention acknowledgment and 
     [{ VENICE_API_KEY: undefined }, "BAD_CONFIG"],
     [{ VENICE_API_KEY: " " }, "BAD_CONFIG"],
     [{ ACKNOWLEDGE_PROVIDER_RETENTION: "false" }, "RETENTION_ACK_REQUIRED"],
-    [{ ANTHROPIC_MODEL: "claude-fable-5-2" }, "NO_PRICE_FOR_MODEL"],
-    [{ ANTHROPIC_MODEL: "llama-3.3-70b" }, "NO_PRICE_FOR_MODEL"],
+    [{ ANTHROPIC_MODEL: "claude-fable-5-2", RESPONSE_RENDERER_MODEL: SONNET }, "NO_PRICE_FOR_MODEL"],
+    [{ ANTHROPIC_MODEL: "llama-3.3-70b", RESPONSE_RENDERER_MODEL: SONNET }, "NO_PRICE_FOR_MODEL"],
     [{ RESPONSE_RENDERER_MODEL: "claude-fable-5-2" }, "NO_PRICE_FOR_MODEL"],
     [{ RESPONSE_RENDERER_MODEL: "llama-3.3-70b" }, "NO_PRICE_FOR_MODEL"]
   ]) {
@@ -420,16 +422,21 @@ for (const source of ["external_draft", "backend_produced"]) {
       assert.deepEqual(status.toolError, refused.toolError);
       assert.equal(fetch.mock.callCount(), 1);
     }
-    assert.ok((await rig.env.reload()).candidate_responses.every((candidate) => candidate.status !== "approved_for_delivery"));
+    const { candidate_responses: candidates } = await rig.env.reload();
+    assert.equal(candidates.length, source === "external_draft" ? 1 : 0);
+    assert.ok(candidates.every((candidate) => candidate.status !== "approved_for_delivery"));
   });
 }
 
 test("Venice IP refusal leaves the draft unapproved", async (t) => {
-  stubVenice(t, () => Response.json({ error: "Synthetic IP not allowed" }, { status: 403 }));
+  const fetch = stubVenice(t, () => Response.json({ error: "Synthetic IP not allowed" }, { status: 403 }));
   const rig = await connector(t);
   const refused = await rig.call("submit_reply_draft", draft);
   assert.deepEqual(refused.toolError, { code: "SUPERVISOR_REVIEW_UNAVAILABLE", message: "InnerSignal cannot review a draft right now. Nothing was approved." });
-  assert.ok((await rig.env.reload()).candidate_responses.every((candidate) => candidate.status !== "approved_for_delivery"));
+  assert.ok(fetch.mock.callCount() > 0);
+  const { candidate_responses: candidates } = await rig.env.reload();
+  assert.equal(candidates.length, 1);
+  assert.notEqual(candidates[0].status, "approved_for_delivery");
 });
 
 test("CLI children use CLI providers and cannot inherit the Venice key", async (t) => {
