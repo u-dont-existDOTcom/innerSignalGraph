@@ -486,6 +486,14 @@ test("Venice renderer receives the same Claude prompt as the Anthropic transport
   assert.equal(calls, 1);
 });
 
+test("deterministic renderer fallback needs no provider", async () => {
+  const rendered = await realizeAdjudication({
+    context: { interventionContract: { protectiveCompatibilityContract: { forceFallback: true } } },
+    adjudication: { next_question: "" }
+  });
+  assert.match(rendered.raw.requestId, /^deterministic-protective-fallback:/u);
+});
+
 test("runtime fingerprint includes the review transport but excludes the Venice key", async (t) => {
   const root = await tempDir(t);
   const write = (transport, key) => fs.writeFile(path.join(root, ".env"), `${TRANSPORT}=${transport}\nVENICE_API_KEY=${key}\n`);

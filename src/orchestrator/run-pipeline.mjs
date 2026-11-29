@@ -25,7 +25,6 @@ async function structuredCall(provider, prompt, metadata, validator, outputSchem
 export async function realizeAdjudication({ context, adjudication, provider, onProgress, fixtureKey = "realization" }) {
   rejectSupervisorRevisionInTherapyPipeline(context);
   const attempts = [];
-  const modelFamily = provider.id === "anthropic" || provider.id === "venice" ? "Claude" : "OpenAI";
   if (context.interventionContract?.protectiveCompatibilityContract?.forceFallback === true) {
     const enforced = enforceResponseContract({ answer: "", next_question: "", realized_nodes: [] }, {
       plan: context.interventionContract,
@@ -38,6 +37,7 @@ export async function realizeAdjudication({ context, adjudication, provider, onP
       timing: { totalMs: 0, attempts: [{ stage: "protective_fallback", durationMs: 0, provider: "deterministic", model: null }] }
     };
   }
+  const modelFamily = provider.id === "anthropic" || provider.id === "venice" ? "Claude" : "OpenAI";
   let rawResult = await structuredCall(
     provider,
     realizationPrompt(context, adjudication, modelFamily),
