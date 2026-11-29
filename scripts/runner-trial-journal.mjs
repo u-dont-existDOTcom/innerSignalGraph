@@ -19,6 +19,7 @@ import { isOutside } from "../src/core/private-path.mjs";
 import { createJournalCopyKeyPair, importJournalCopy, journalCopyRecipientDigest, journalCopySourceDigest, openJournalCopy, readSealedJournalCopy } from "../src/journal-import/journal-copy.mjs";
 import { MAX_SEALED_BYTES } from "../src/journal-import/sealed-copy-format.mjs";
 import { clientJournalFolder, journalConsentState, readRunnerClients, removeColdTestReceipts, writeRunnerClients } from "../src/runner-trial/clients.mjs";
+import { captureJournalConsent } from "../src/runner-trial/journal-consent-epoch.mjs";
 import { folderLockLeftNotice } from "../src/runner-trial/folder-lock.mjs";
 import { COLD_TEST_RULE } from "../src/runner-trial/cold-test-rule.mjs";
 import { COLD_QUESTIONS_TOOL } from "../src/runner-trial/cold-questions.mjs";
@@ -135,8 +136,8 @@ async function clientList(resolved) {
   catch { throw new StartError("The client list can't be read; it was left as it is."); }
 }
 
-async function writeClientList(resolved, list, then) {
-  try { await writeRunnerClients(resolved, list); }
+async function writeClientList(resolved, list, then, check) {
+  try { await writeRunnerClients(resolved, list, { check }); }
   catch (error) { throw new StartError(`The client list couldn't be written (${codeOf(error) ?? "failed"}); ${then}`); }
 }
 
@@ -230,6 +231,7 @@ export async function importClientJournal({ home, number, sealedPath, lockWaitMs
   if (!outsideTrial) throw new StartError("The sealed file must be outside the trial folder; nothing was changed.");
   return withTrialFolderLock(resolved, async () => {
     const { list, client } = await clientByNumber(resolved, number);
+    const epoch = captureJournalConsent({ trialDir: resolved, entry: client });
     const keyPair = await readClientCopyKey(resolved, client, number);
     let bundle;
     try {
@@ -257,10 +259,10 @@ export async function importClientJournal({ home, number, sealedPath, lockWaitMs
     }
     if (reserved === null) {
       client.journal = { ...client.journal, source_sha256: sourceDigest };
-      await writeClientList(resolved, list, "nothing was imported.");
+      await writeClientList(resolved, list, "nothing was imported.", epoch.check);
     }
     try {
-      return await importOpenedCopy({ resolved, list, client, number, bundle });
+      return await importOpenedCopy({ resolved, list, client, number, bundle, epoch });
     } catch (error) {
       throw new StartError(`${error instanceof StartError ? error.message : `The import didn't finish (${codeOf(error) ?? "failed"}).`} Until their Delete, client ${number}'s copies can come only from that server case; the same file can be imported again.`);
     }
@@ -275,7 +277,7 @@ export async function importClientJournal({ home, number, sealedPath, lockWaitMs
 // so one left for later would open the journal on an import that failed, or was killed, half-way. With both gone first, the order of what
 // follows doesn't matter. A removal that fails stops the import before it starts. All of it is under the folder's lock, which a cold test
 // takes to start and to give its receipt, so none comes back meanwhile.
-async function importOpenedCopy({ resolved, list, client, number, bundle }) {
+async function importOpenedCopy({ resolved, list, client, number, bundle, epoch }) {
   const providers = await trialProviders(resolved);
   let writerLock = null;
   try {
@@ -292,11 +294,19 @@ async function importOpenedCopy({ resolved, list, client, number, bundle }) {
     const service = createPrivateCaseAccessService({ rootDir: providers.rootDir, heldRootDir: providers.rootDir, authorizationProvider: grant.authorizationProvider,
       keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true });
     const corpusId = await runnerJournalCopyCorpusId({ trialDir: resolved, caseId: client.case_id, bundle, caseAccessService: service, authContext: grant.authContext });
-    const result = await importJournalCopy({ caseAccessService: service, caseId: client.case_id, corpusId, authContext: grant.authContext, bundle });
+    const guarded = Object.create(service, {
+      createJournalCorpus: { value: (...args) => epoch.commitLocked(() => service.createJournalCorpus(...args)) },
+      publishJournalGeneration: { value: (...args) => epoch.commitLocked(() => service.publishJournalGeneration(...args)) },
+      withJournalCorpus: { value: (caseId, id, options, operation, context) =>
+        service.withJournalCorpus(caseId, id, options, (state) => operation({
+          ...state, corpusStore: epoch.protectStore(state.corpusStore, { locked: true })
+        }), context) }
+    });
+    const result = await importJournalCopy({ caseAccessService: guarded, caseId: client.case_id, corpusId, authContext: grant.authContext, bundle });
     client.journal = { ...client.journal, corpus_id: result.corpus_id };
     delete client.journal.copy_counts;
     delete client.journal.pending_corpus_id;
-    await writeClientList(resolved, list, "the copy is in the client's case, but nothing uses it.");
+    await writeClientList(resolved, list, "the copy is in the client's case, but nothing uses it.", epoch.check);
     return { number, corpus_id: result.corpus_id, passages_verified: result.passages_verified, records_verified: result.records_verified };
   } finally {
     await writerLock?.release();

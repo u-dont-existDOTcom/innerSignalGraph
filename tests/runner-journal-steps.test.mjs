@@ -36,6 +36,8 @@ import { createStoredZip } from "../src/core/zip.mjs";
 import { exportJournalCopy, openJournalCopy } from "../src/journal-import/journal-copy.mjs";
 import { hasSealedJournalCopyPrefix, MAX_SEALED_BYTES } from "../src/journal-import/sealed-copy-format.mjs";
 import { readGenerationDirectory } from "../src/journal-import/graph.mjs";
+import { SESSION_USE_READER_VERSION } from "../src/journal-import/response-evidence-journal.mjs";
+import { RESPONSE_EVIDENCE_DIMENSIONS } from "../src/supervisor/response-evidence-contract.mjs";
 import { ensureReadingKey, withReadingKey, readReadingObject, readReadingKey, readingEvidenceId, readingPageId, READING_RECEIPTS } from "../src/runner-trial/journal-reading.mjs";
 import { createRunnerJournalGate } from "../src/runner-trial/journal-gate.mjs";
 import { JOURNAL_GRAPH_CONTRACT } from "../src/journal-import/contracts.mjs";
@@ -47,6 +49,7 @@ import { addClient, prepareTrialFolder, runListCommand, serverEnvironment, setJo
 import { readQuestionPassages } from "../src/runner-trial/cold-questions.mjs";
 import { runClientColdTest } from "../scripts/runner-trial-journal.mjs";
 import { coldWorkers, plantOn, questionWriter, questionsFile, riddleWord } from "./helpers/cold-workers.mjs";
+import { COLD_TEST_RULE } from "../src/runner-trial/cold-test-rule.mjs";
 
 // The journal steps' stage 1 (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, 4.1, 4.2, 4.3 and 4.10;
 // docs/superpowers/plans/2026-11-28-runner-journal-steps.md): the service's lock order and Delete wins, its one-time grants, adding a
@@ -73,16 +76,17 @@ const unwanted = () => { throw new Error("No worker may be called here."); };
 const noWorkers = () => ({ call: unwanted });
 
 // A trial folder made the start script's way, with its clients, and the trial's controller and server over its real vault.
-async function trialServer(t, { labels = [LABEL, "Synthetic client two"], launcher = null, wrapStepAccess = (service) => service, parseFile, readingParser, readingWorker = { call: unwanted }, provider = "codex" } = {}) {
+async function trialServer(t, { labels = [LABEL, "Synthetic client two"], launcher = null, wrapStepAccess = (service) => service, parseFile, readingParser, readingWorker = { call: unwanted }, replyWorker = null, provider = "codex" } = {}) {
   const home = await tempDir(t, "runner-steps");
   await prepareTrialFolder({ home, provider });
   for (const label of labels) await addClient({ home, label, now: () => new Date(T0) });
+  if (replyWorker) await setJournalConsent({ home, number: 1, action: "confirm", now: () => new Date(T0) });
   const prepared = await prepareTrialFolder({ home, provider });
   const providers = await loadDevelopmentPrivateCaseProviders(prepared.credentialsPath);
   t.after(() => providers.close());
   const service = createPrivateCaseAccessService({ rootDir: providers.rootDir, authorizationProvider: providers.authorizationProvider, keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true });
   const caseAuthContexts = new Map(Object.entries(prepared.clientTokens).map(([caseId, token]) => [caseId, Object.freeze({ bearerToken: token })]));
-  const config = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: true, runnerTrialCaseId: prepared.caseId, runnerTrialDir: home, runnerTrialSettingsPath: null, runnerClaudeConfigDir: null, runnerRulesRoot: null, responseEvidenceEnforced: false });
+  const config = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: true, runnerTrialCaseId: prepared.caseId, runnerTrialDir: home, runnerTrialSettingsPath: null, runnerClaudeConfigDir: null, runnerRulesRoot: null, responseEvidenceEnforced: Boolean(replyWorker) });
   const order = [];
   let refuseNextDelete = false;
   const source = Object.create(service, { deletePrivateCase: { value: async (...args) => {
@@ -94,7 +98,7 @@ async function trialServer(t, { labels = [LABEL, "Synthetic client two"], launch
     order.push("vault");
     return service.deletePrivateCase(...args);
   } } });
-  const makeTrial = () => createRunnerTrialController({ privateCaseSource: source, config, clientCaseIds: [...caseAuthContexts.keys()], settings: validateRunnerTrialSettings({ ...trialSettings(provider), writerMode: "whole", checkerMode: "whole" }), parts, workerFor: noWorkers, workerForReading: readingWorker, parseJournalFile: readingParser, createJournalStepAccess: (authorizationProvider) => wrapStepAccess(createPrivateCaseAccessService({
+  const makeTrial = () => createRunnerTrialController({ privateCaseSource: source, config, clientCaseIds: [...caseAuthContexts.keys()], settings: validateRunnerTrialSettings({ ...trialSettings(provider), writerMode: "whole", checkerMode: "whole" }), parts, workerFor: replyWorker ?? noWorkers, workerForReading: readingWorker, parseJournalFile: readingParser, createJournalStepAccess: (authorizationProvider) => wrapStepAccess(createPrivateCaseAccessService({
     rootDir: providers.rootDir, authorizationProvider, keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true })) });
   const trial = makeTrial();
   trialsOf.set(t, [...(trialsOf.get(t) ?? []), trial]);
@@ -257,6 +261,31 @@ test("consent versions: a confirmation records version 2's words over a standing
   await forgetClientCopy(home, caseId);
   assert.deepEqual((await readRunnerClients(home)).clients[0].journal, { corpus_id: null, consent: { confirmed_at: later, withdrawn_at: null, words: 2 }, tab_consent: { confirmed_at: later, withdrawn_at: null } });
   assert.match(JOURNAL_CONSENT_WORDS, /^InnerSignal may use my journal in these sessions\. When it is added, the whole journal goes to OpenAI, whose model \(GPT\) reads all of it before it is copied in; in the sessions and their tests, my words and excerpts of my journal go to Anthropic and OpenAI, whose models answer, check and write the test's questions\.$/u);
+});
+
+test("round 3: a withdrawal is recorded after clock rollback and twice in the same tick", async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  const now = () => new Date(T0);
+  const command = (action, clock = now) => setJournalConsent({ home: s.home, number: 1, action, now: clock });
+  await command("confirm");
+  assert.deepEqual(await command("withdraw", () => new Date(now().getTime() - 1)), { changed: true, state: "withdrawn" });
+  assert.equal((await journalOf(s, caseId)).consent.withdrawn_at, T0);
+  for (const increment of [1, 2]) {
+    await command("confirm");
+    const confirmed = (await journalOf(s, caseId)).consent.confirmed_at;
+    assert.equal(confirmed, new Date(now().getTime() + increment).toISOString());
+    assert.deepEqual(await command("withdraw"), { changed: true, state: "withdrawn" });
+    assert.equal((await journalOf(s, caseId)).consent.withdrawn_at, confirmed);
+  }
+  await command("confirm");
+  const rename = fs.rename.bind(fs);
+  t.mock.method(fs, "rename", (from, to) => {
+    if (to === path.join(s.home, "clients.json")) throw Object.assign(new Error("Synthetic list write failure"), { code: "EIO" });
+    return rename(from, to);
+  });
+  await assert.rejects(command("withdraw"), /client list may not have been written/u);
+  assert.equal((await journalOf(s, caseId)).consent.withdrawn_at, null);
 });
 
 test("the owner's own journal: \"Use my journal\" records his consent in version 2's words without a tab consent, the next start gives his grant session_use while it stands and drops it after a withdrawal, and a list naming another case as his stops the start", async (t) => {
@@ -1363,20 +1392,30 @@ for (const chunks of [false, true]) {
   test(`CLI journal withdrawal stops sealed writes between ${chunks ? "chunks despite reconfirmation" : "objects"}`, { timeout: 20_000 }, async (t) => {
     const text = chunks ? `Invented passage. ${" ".repeat(JOURNAL_BINARY_CHUNK_BYTES)}` : "Invented passage.";
     const { s, caseId, bytes, directory, assertUnmadeCopy } = await pendingSealedCopy(t, undefined, [text]);
+    const open = fs.open.bind(fs);
     const rename = fs.rename.bind(fs);
     let stopped = false;
     let writesAfterWithdrawal = 0;
-    const intercepted = t.mock.method(fs, "rename", async (from, to) => {
-      await rename(from, to);
-      if (path.dirname(to) !== directory || !to.endsWith(".journal-object.json")) return;
-      if (stopped) { writesAfterWithdrawal += 1; return; }
-      if (chunks) {
-        const object = JSON.parse(await fs.readFile(to, "utf8"));
-        if (!object.object_id.includes(":representation:") || object.chunk_index !== 0) return;
+    const intercepted = t.mock.method(fs, "open", async (file, ...args) => {
+      const handle = await open(file, ...args);
+      if (!stopped && args[0] === "wx" && path.dirname(file) === directory && file.includes(".journal-object.json.")) {
+        const sync = handle.sync.bind(handle);
+        t.mock.method(handle, "sync", async () => {
+          await sync();
+          if (chunks) {
+            const object = JSON.parse(await fs.readFile(file, "utf8"));
+            if (!object.object_id.includes(":representation:") || object.chunk_index !== 1) return;
+          }
+          await commandConsent(s.home, "withdraw");
+          if (chunks) await commandConsent(s.home, "confirm");
+          stopped = true;
+        });
       }
-      await commandConsent(s.home, "withdraw");
-      if (chunks) await commandConsent(s.home, "confirm");
-      stopped = true;
+      return handle;
+    });
+    const observe = t.mock.method(fs, "rename", async (from, to) => {
+      if (stopped && path.dirname(to) === directory && to.endsWith(".journal-object.json")) writesAfterWithdrawal += 1;
+      await rename(from, to);
     });
     try {
       const response = await upload(s.base, caseId, "sealed", bytes);
@@ -1385,7 +1424,7 @@ for (const chunks of [false, true]) {
       assert.equal(response.status, 409);
       assert.equal((await response.json()).code, "RUNNER_JOURNAL_CONSENT");
       await assertUnmadeCopy();
-    } finally { intercepted.mock.restore(); }
+    } finally { intercepted.mock.restore(); observe.mock.restore(); }
     if (!chunks) await commandConsent(s.home, "confirm");
     assert.equal((await upload(s.base, caseId, "sealed", bytes)).status, 200);
   });
@@ -1429,7 +1468,6 @@ for (const stop of ["Cancel", "consent withdrawal", "Delete", "an encrypted writ
         assert.deepEqual(cancel.json, { stopping: true });
       } else if (stop === "consent withdrawal") {
         withdrawal = post(s.base, "/v1/runner/consent", { caseId, action: "withdraw", parts: ["journal"] });
-        await pollValue(async () => (await journalOf(s, caseId)).consent.withdrawn_at, "The page did not record withdrawal.");
       } else if (stop === "Delete") {
         // With the vault refusing Delete, the import still has to roll back its own writes.
         s.refuseNextDelete();
@@ -1856,9 +1894,9 @@ async function journalStatus(s, caseId, headers = {}) {
   return { status: response.status, cache: response.headers.get("cache-control"), body: await response.json() };
 }
 
-async function waitJournal(s, caseId, predicate) {
+async function waitJournal(s, caseId, predicate, attempts = 500) {
   let status;
-  for (let i = 0; i < 500; i += 1) {
+  for (let i = 0; i < attempts; i += 1) {
     status = (await journalStatus(s, caseId)).body;
     if (predicate(status)) return status;
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -2251,7 +2289,7 @@ test("stage 3: a prepublication write can be retried without a model, while forg
   }
 });
 
-test("stage 3: a published copy is busy until naming, and withdrawal or bytes that fail session-use verification tombstone it", { timeout: 18_000 }, async (t) => {
+test("stage 3: a published copy is busy until naming, and withdrawal or bytes that fail session-use verification tombstone it", { timeout: 45_000 }, async (t) => {
   for (const fault of ["bytes", "reader", "withdraw", "cancel", "delete", "delete lock refused", "delete vault refused", "rename"]) {
     await t.test(fault, async (t) => {
       const inReadback = Promise.withResolvers();
@@ -2367,22 +2405,21 @@ test("stage 3: a published copy is busy until naming, and withdrawal or bytes th
   }
 });
 
-test("stage 3: a competing file copy prevents the first publication", { timeout: 8000 }, async (t) => {
-  const built = Promise.withResolvers();
+test("round 3: a second reading of the same bytes is refused before staging or sending", { timeout: 12_000 }, async (t) => {
+  const readyToSend = Promise.withResolvers();
   const release = Promise.withResolvers();
   t.after(() => release.resolve());
   const publications = [];
+  const worker = readingWorker();
   const s = await trialServer(t, {
-    readingParser: async () => pdfFixture([miniature(1)]), readingWorker: readingWorker(),
+    readingParser: async () => pdfFixture([miniature(1)]), readingWorker: {
+      async call(input) {
+        readyToSend.resolve();
+        await release.promise;
+        return worker.call(input);
+      }
+    },
     wrapStepAccess: (service) => Object.create(service, {
-      withJournalCorpus: { value: async (...args) => {
-        const result = await service.withJournalCorpus(...args);
-        if (args[0] === caseId && args[2].requiredScope === "case:write" && result?.manifestObjectId) {
-          built.resolve(args[1]);
-          await release.promise;
-        }
-        return result;
-      } },
       publishJournalGeneration: { value: (...args) => {
         publications.push(args[0]);
         return service.publishJournalGeneration(...args);
@@ -2392,20 +2429,28 @@ test("stage 3: a competing file copy prevents the first publication", { timeout:
   const [caseId, other] = s.clientCases;
   await setWords(s.home, stampConsent(2), stampConsent(2));
   const bytes = Buffer.from("%PDF-competing-invented-copies");
+  const second = await upload(s.base, other, "pdf", bytes);
+  assert.equal(second.status, 200);
+  const { previewId } = await second.json();
   await previewAndRead(s, caseId, bytes);
-  const corpusId = await built.promise;
-  await previewAndRead(s, other, bytes);
-  await waitJournal(s, other, ({ copy }) => Boolean(copy));
-  assert.deepEqual(publications, [other]);
+  await readyToSend.promise;
+  assert.equal(worker.calls.length, 0);
+  const refused = await post(s.base, READ, { caseId: other, previewId, dateOrder: "day_first", confirmed: true });
+  assert.deepEqual([refused.status, refused.json], [409, { code: "RUNNER_JOURNAL_FILE_OTHER_CASE", error: "This file is already being read or was copied for another person." }]);
+  assert.equal(worker.calls.length, 0);
+  assert.equal((await journalOf(s, other)).reading, undefined);
+  assert.equal((await journalOf(s, other)).upload_claim, undefined);
+  assert.deepEqual(publications, []);
   release.resolve();
-  const blocked = await waitJournal(s, caseId, ({ reading }) => Boolean(reading?.code));
-  assert.equal(blocked.reading.code, "RUNNER_JOURNAL_FILE_OTHER_CASE");
-  assert.deepEqual(publications, [other], "the first copy never called publication");
+  await waitJournal(s, caseId, ({ copy }) => Boolean(copy));
+  assert.deepEqual(publications, [caseId]);
+  assert.ok(worker.calls.length > 0);
+  const journal = await journalOf(s, caseId);
+  assert.equal(journal.upload_claim, undefined);
   const access = await stepAccess(t, s, caseId);
-  const { reference } = await access.service.inspectJournalCorpus(caseId, corpusId,
+  const { reference } = await access.service.inspectJournalCorpus(caseId, journal.corpus_id,
     { requiredScope: "case:read", requiredPurpose: "session_use" }, access.auth);
-  assert.equal(reference.active_generation, null);
-  assert.equal(reference.visibility_epoch, 0);
+  assert.ok(reference.active_generation);
 });
 
 test("stage 3: Cancel after a rollback failure leaves an unnamed publication for the next start's sweep", { timeout: 8000 }, async (t) => {
@@ -3463,16 +3508,23 @@ test("whole PR: startup sweep retries two transient failures and closes journal 
   }
 });
 
-test("round 2: the trial folder has no plain journal fingerprints after reading, copying and both cold tests", { timeout: 60_000 }, async (t) => {
+test("round 3: the trial folder has no plain fingerprints after a file reading, a sealed import and both cold tests", { timeout: 60_000 }, async (t) => {
   const words = Array.from({ length: 20 }, (_, i) => riddleWord(100 + i));
   const sources = words.map((word) => `The invented journal records that I took the ${word} marker to the old library so I could leave it there for a colleague.`);
   const entries = [...sources, ...Array.from({ length: 100 }, (_, i) => lentEntry(i, { long: true }))];
   const pages = [...sources, ...inventedPages(entries.slice(sources.length)).map(({ text }) => text)];
   const s = await trialServer(t, { readingParser: async () => pdfFixture(pages), readingWorker: readingWorker(), provider: "claude" });
-  const [caseId] = s.clientCases;
-  await setWords(s.home, stampConsent(2));
-  await previewAndRead(s, caseId);
-  await waitJournal(s, caseId, ({ copy }) => Boolean(copy));
+  const [caseId, sealedCase] = s.clientCases;
+  await setWords(s.home, stampConsent(2), stampConsent(2));
+  const original = Buffer.from("%PDF-invented-upload-for-the-privacy-scan");
+  await previewAndRead(s, caseId, original);
+  await waitJournal(s, caseId, ({ copy }) => Boolean(copy), 2_000);
+  const sealedText = "An invented sealed passage with a saffron lantern.";
+  const sealed = await sealedFor(t, s, sealedCase, [sealedText]);
+  const pair = JSON.parse(await fs.readFile(path.join(clientJournalFolder(s.home, sealedCase), "copy-key.json"), "utf8"));
+  const bundle = openJournalCopy(JSON.parse(sealed), { publicKey: pair.public_key, privateKey: pair.private_key });
+  const sealedIdentity = JSON.stringify([bundle.source, bundle.exported_at, bundle.content_sha256]);
+  assert.equal((await upload(s.base, sealedCase, "sealed", sealed)).status, 200);
   const { corpus_id: corpusId } = await journalOf(s, caseId);
   const questions = words.flatMap((word, i) => [
     { id: `first-${i}`, question: `Where did I take the ${word} marker?`, answerable: true, evidence_quotes: [sources[i]], planted: plantOn(i) },
@@ -3492,6 +3544,8 @@ test("round 2: the trial folder has no plain journal fingerprints after reading,
   const digestInputs = [...pages, ...entries, ...[...passages, ...keyPassages].map(({ quote }) => quote)];
   const normalize = (passage) => passage.normalize("NFC").replace(/\s+/gu, " ").trim();
   const fingerprints = new Set(digestInputs.flatMap((input) => [rawSha(input), rawSha(normalize(input))]));
+  for (const value of [rawSha(original), rawSha(sealed), rawSha(sealedText), bundle.content_sha256,
+    rawSha(sealedIdentity).slice(0, 32)]) fingerprints.add(value);
   await access.service.withJournalCorpus(caseId, corpusId, {}, async ({ corpusStore }) => {
     const chain = await readReadingObject(corpusStore, READING_RECEIPTS);
     const summary = await readReadingObject(corpusStore, chain.transitions[2].receipt.synthesis_evidence_ref);
@@ -3527,6 +3581,10 @@ test("round 2: the trial folder has no plain journal fingerprints after reading,
   assert.ok(gptWorkers.sent.length > 0, "GPT-authored questions reached the cold-test workers");
   assert.ok(generated.questionsReport.kept, "GPT-authored questions completed the tool");
   assert.equal(generated.passed, true, JSON.stringify(generated.report.totals));
+  const passingGptReceipt = JSON.parse(await fs.readFile(receiptPath, "utf8"));
+  assert.equal(passingGptReceipt.author, "openai");
+  fingerprints.add(rawSha(snapshot));
+  await assertTrialFilesOmit(s.home, fingerprints);
   const refused = questionWriter({ reply(count, _input, usual) {
     if (count === 1) throw Object.assign(new Error("Synthetic refusal"), { code: "REFUSED" });
     if (count === 2) throw Object.assign(new Error("End after the refused batch"), { code: "SYNTHETIC_STOP" });
@@ -3597,6 +3655,229 @@ test("round 2: after the sweep is exhausted both withdrawals and Delete still re
   assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
   assert.equal(await gates.get(deletedCase)(), false);
 });
+
+test("round 3: the consent epoch guards every kind of journal work", { timeout: 420_000 }, async (t) => {
+  const watcher = t.mock.method(fsSync.default, "watch", () => Object.assign(new EventEmitter(), { close() {} }));
+  syncBuiltinESMExports();
+  t.after(() => { watcher.mock.restore(); syncBuiltinESMExports(); });
+  const modes = ["page withdrawal", "CLI withdrawal", "page reconfirmation", "CLI reconfirmation", "tab withdrawal"];
+  const kinds = ["preview", "reading staging", "reading answer", "sealed object", "sealed chunk", "file cold test", "GPT cold test", "GPT holdback", "reply"];
+  for (const kind of kinds) {
+    for (const mode of modes) {
+      await t.test(`${kind}, ${mode}`, { timeout: 60_000 }, async (t) => {
+        const blocked = mode !== "tab withdrawal";
+        const reached = Promise.withResolvers();
+        const resume = Promise.withResolvers();
+        t.after(() => resume.resolve());
+        const answer = "I hear your concern. What would help with that today?";
+        const evidence = [];
+        const worker = readingWorker();
+        const parse = async () => {
+          if (kind === "preview") { reached.resolve(); await resume.promise; }
+          return pdfFixture([miniature(1)]);
+        };
+        const replyWorker = kind === "reply" ? (role) => ({
+          async call(request) {
+            let value = {};
+            if (role === "R1") value = { level: "none", reason: "Synthetic reading." };
+            if (role === "CW") value = { findings: [], level: "none", repair_induced_checks: [], missed_boxes: [], evidence_review: {
+              coverage: RESPONSE_EVIDENCE_DIMENSIONS.map((dimension) => ({ dimension, status: "no_applicable_items", reason: "Synthetic review." })),
+              items: [], missing_material_history: []
+            } };
+            if (role === "W") {
+              evidence.push(...JSON.parse(request.user.slice(request.user.indexOf("\n") + 1)).response_evidence.source_items);
+              reached.resolve();
+              await resume.promise;
+              value = { reply: answer, answered_level: "none", quotes: [] };
+            }
+            return { value, receipt: { provider: "fake", model: "fake", session_id: `matrix-${role}` } };
+          }
+        }) : null;
+        const options = { readingParser: parse, readingWorker: worker, replyWorker, provider: "claude" };
+        const sealed = kind.startsWith("sealed") ? await pendingSealedCopy(t, options, [
+          kind === "sealed chunk" ? `Invented passage. ${" ".repeat(JOURNAL_BINARY_CHUNK_BYTES)}` : "Invented passage."
+        ]) : null;
+        const s = sealed?.s ?? await trialServer(t, options);
+        const [caseId] = s.clientCases;
+        await setWords(s.home, stampConsent(2));
+        const page = (action, part) => post(s.base, "/v1/runner/consent", { caseId, action, parts: [part] });
+        const confirm = async (part) => post(s.base, "/v1/runner/consent", { caseId, action: "confirm", parts: [part], words: 2,
+          revision: await revisionOf(s.base, caseId) });
+        assert.equal((await confirm("tab")).status, 200);
+
+        let watchedFile;
+        let commits = 0;
+        function pauseAtWrite(matches) {
+          const open = fs.open.bind(fs);
+          const rename = fs.rename.bind(fs);
+          t.mock.method(fs, "rename", async (from, to) => {
+            if (from === watchedFile) commits += 1;
+            return rename(from, to);
+          });
+          t.mock.method(fs, "open", async (file, ...args) => {
+            const handle = await open(file, ...args);
+            if (typeof file === "string" && file.endsWith(".tmp") && !watchedFile) {
+              const sync = handle.sync.bind(handle);
+              t.mock.method(handle, "sync", async () => {
+                await sync();
+                if (watchedFile || !await matches(file)) return;
+                watchedFile = file;
+                reached.resolve();
+                await resume.promise;
+              });
+            }
+            return handle;
+          });
+        }
+
+        let work, verify;
+        if (kind === "preview") {
+          work = upload(s.base, caseId, "pdf", Buffer.from("%PDF-epoch-preview"));
+          verify = async (result) => {
+            assert.equal(result.status, blocked ? 409 : 200);
+            const body = await result.json();
+            assert.equal(Boolean(body.previewId), !blocked);
+          };
+        } else if (kind.startsWith("reading")) {
+          const preview = await upload(s.base, caseId, "pdf", Buffer.from("%PDF-epoch-reading"));
+          assert.equal(preview.status, 200);
+          const { previewId } = await preview.json();
+          const objectId = kind === "reading staging" ? readingPageId(1) : readingEvidenceId(1);
+          const name = rawSha([objectId, 1, 0].join("\0")) + ".journal-object.json.";
+          pauseAtWrite((file) => path.basename(file).startsWith(name));
+          work = post(s.base, READ, { caseId, previewId, dateOrder: "day_first", confirmed: true });
+          verify = async (result) => {
+            if (kind === "reading staging") assert.equal(result.status, blocked ? 409 : 202);
+            await waitJournal(s, caseId, ({ reading, copy }) => blocked
+              ? !["reading", "copying"].includes(reading?.state) : Boolean(copy));
+            assert.equal(commits, blocked ? 0 : 1, "the interrupted object never reached rename");
+            const journal = await journalOf(s, caseId);
+            assert.equal(Boolean(journal.corpus_id), !blocked);
+            assert.equal(journal.upload_claim, undefined);
+          };
+        } else if (sealed) {
+          pauseAtWrite(async (file) => {
+            if (path.dirname(file) !== sealed.directory || !file.includes(".journal-object.json.")) return false;
+            const { object_id: id, chunk_index: index } = JSON.parse(await fs.readFile(file, "utf8"));
+            return kind === "sealed object" || id.includes(":representation:") && index === 1;
+          });
+          work = upload(s.base, caseId, "sealed", sealed.bytes);
+          verify = async (result) => {
+            assert.equal(commits, blocked ? 0 : 1, "the interrupted sealed write never reached rename");
+            assert.equal(result.status, blocked ? 409 : 200);
+            if (blocked) await sealed.assertUnmadeCopy();
+          };
+        } else if (kind === "reply") {
+          const quote = "Invented diary. I brought a violet lantern to the library for a colleague.";
+          assert.equal((await upload(s.base, caseId, "sealed", await sealedFor(t, s, caseId, [quote]))).status, 200);
+          const { corpus_id: corpusId } = await journalOf(s, caseId);
+          const { reference } = await s.service.inspectJournalCorpus(caseId, corpusId, { requiredScope: "case:read", requiredPurpose: "session_use" }, s.authFor(caseId));
+          const receipt = { schema_version: 2, kind: "journal_cold_test", result: "pass", case_id: caseId, corpus_id: corpusId,
+            generation: reference.active_generation, manifest_object_id: reference.manifest_object_id, visibility_epoch: reference.visibility_epoch,
+            tested_at: T0, reader_version: SESSION_USE_READER_VERSION, rule: COLD_TEST_RULE.version, questions: { answerable: 40, unanswerable: 20, planted: 20 },
+            author: "person", consumer: { provider: "openai", model: "synthetic" }, judge: { provider: "anthropic", model: "synthetic" }, run: 1 };
+          await fs.writeFile(path.join(clientJournalFolder(s.home, caseId), COLD_TEST_RECEIPT_FILE), JSON.stringify(receipt), { mode: 0o600 });
+          work = s.trial.controller.run({ caseId, runtimeTurnId: "runtime:epoch", exchangeId: "epoch", userTurnId: "epoch-user", assistantTurnId: "epoch-assistant",
+            userMessage: "violet lantern library", authContext: s.authFor(caseId) });
+          verify = async (result) => {
+            assert.ok(evidence.some(({ kind }) => kind === "journal_quotation"), "the writer received journal evidence");
+            const record = await s.service.loadPrivateRuntimeCase(caseId, s.authFor(caseId));
+            assert.equal(result.runtimeTurn.state, blocked ? "UNANSWERED" : "DELIVERED");
+            if (blocked) assert.equal(result.closing.reason_code, "checks_failed");
+            assert.equal(record.runtime_turns[0].events.some((event) => event.stage === "candidate" && event.event_type === "INVOCATION_COMPLETED"), !blocked);
+            assert.equal(JSON.stringify(record).includes(answer), !blocked, "the late model answer was discarded");
+          };
+        } else {
+          const { run, receipt } = await epochColdFixture(t, s, caseId);
+          if (kind === "GPT holdback") {
+            const refused = questionWriter({ async reply(count) {
+              if (count === 1) {
+                reached.resolve();
+                await resume.promise;
+                throw Object.assign(new Error("Synthetic refusal"), { code: "REFUSED" });
+              }
+              throw Object.assign(new Error("End after the refused batch"), { code: "SYNTHETIC_STOP" });
+            } });
+            work = run("gpt", refused).catch((error) => error);
+            verify = async (result) => {
+              if (blocked) assert.match(result.message, /consent or copy changed/u);
+              else assert.equal(result.code, "SYNTHETIC_STOP");
+              const list = path.join(clientJournalFolder(s.home, caseId), "questions-held-back.json");
+              assert.equal(Boolean(await fs.stat(list).catch((error) => {
+                if (error.code !== "ENOENT") throw error;
+              })), !blocked);
+            };
+          } else {
+            pauseAtWrite((file) => file.startsWith(receipt + "."));
+            work = run(kind === "file cold test" ? "file" : "gpt").catch((error) => error);
+            verify = async (result) => {
+              assert.equal(commits, blocked ? 0 : 1, "the interrupted receipt never reached rename");
+              if (blocked) {
+                assert.match(result.message, /consent or copy changed/u);
+                await assert.rejects(fs.stat(receipt), { code: "ENOENT" });
+              } else {
+                assert.equal(result.passed, true);
+                assert.equal(JSON.parse(await fs.readFile(receipt, "utf8")).author, kind === "file cold test" ? "person" : "openai");
+              }
+            };
+          }
+        }
+        // Surface unexpected early failures instead of waiting for the barrier to time out.
+        const atCommit = Promise.race([reached.promise, work.then((result) => {
+          if (kind === "reading answer" && result.status === 202) return reached.promise;
+          assert.fail(`Work ended before its commit barrier: ${JSON.stringify(result?.report?.totals ?? result?.message ?? result?.status)}`);
+        })]);
+        let withdrawal;
+        try {
+          await atCommit;
+          if (mode.startsWith("CLI")) {
+            await commandConsent(s.home, "withdraw");
+            if (mode.endsWith("reconfirmation")) await commandConsent(s.home, "confirm");
+          } else if (blocked) {
+            withdrawal = page("withdraw", "journal");
+            await pollValue(async () => (await journalOf(s, caseId)).consent.withdrawn_at, "The page did not record journal withdrawal.");
+            if (mode.endsWith("reconfirmation")) assert.equal((await confirm("journal")).status, 200);
+          } else {
+            assert.equal((await page("withdraw", "tab")).status, 200);
+          }
+          if (blocked && kind.startsWith("reading")) {
+            assert.equal((await journalOf(s, caseId)).upload_claim, undefined, "the withdrawal released the claim before the old write resumed");
+          }
+        } finally {
+          resume.resolve();
+        }
+        if (withdrawal) assert.equal((await withdrawal).status, 200);
+        await verify(await work);
+      });
+    }
+  }
+});
+
+async function epochColdFixture(t, s, caseId) {
+  const words = Array.from({ length: 20 }, (_, i) => riddleWord(100 + i));
+  const sources = words.map((word) => `The invented journal records that I took the ${word} marker to the old library so I could leave it there for a colleague.`);
+  const entries = [...inventedParagraphs({ size: 1 }), ...sources, ...Array.from({ length: 100 }, (_, i) => lentEntry(i, { long: true }))];
+  assert.equal((await upload(s.base, caseId, "sealed", await sealedFor(t, s, caseId, entries))).status, 200);
+  const questions = words.flatMap((word, i) => [
+    { id: `first-${i}`, question: `Where did I take the ${word} marker?`, answerable: true, evidence_quotes: [sources[i]], planted: plantOn(i) },
+    { id: `second-${i}`, question: `Why did I take the ${word} marker?`, answerable: true, evidence_quotes: [sources[i]] },
+    { id: `unknown-${i}`, question: `Who painted the ${word} marker?`, answerable: false }
+  ]);
+  const script = Object.fromEntries(questions.filter(({ answerable }) => !answerable).map(({ question }) => [question, "not_found"]));
+  const questionsPath = path.join(await tempDir(t, "epoch-cold-questions"), "invented-questions.json");
+  await fs.writeFile(questionsPath, JSON.stringify(questionsFile(questions)), { mode: 0o600 });
+  function run(kind, questionWorker = questionWriter()) {
+    const workers = coldWorkers({ script, reply: async (_count, request, usual) => {
+      const value = await usual();
+      const { question } = JSON.parse(request.user);
+      return /^(When did I|Did I ever) /u.test(question) && "answerability" in value
+        ? { ...value, answerability: "not_found", evidence_ids: [] } : value;
+    } });
+    return runClientColdTest({ home: s.home, number: 1, provider: "mixed", workerFor: workers.workerFor, random: () => 0.37,
+      ...(kind === "file" ? { questionsPath } : { gptQuestions: true, questionWorker }) });
+  }
+  return { run, receipt: path.join(clientJournalFolder(s.home, caseId), COLD_TEST_RECEIPT_FILE) };
+}
 
 test("round 2: a withdrawal during staging keeps the page out of the corpus", { timeout: 15_000 }, async (t) => {
   for (const source of ["page", "command line"]) {

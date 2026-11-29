@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { SealedCodexWorker } from "./sealed-codex.mjs";
 import { createSubprocessRegistry } from "../core/subprocess.mjs";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
@@ -12,7 +13,7 @@ import { DEFAULT_RUNNER_SETTINGS, createRunnerTrialRuntime } from "./runtime.mjs
 import { JOURNAL_SEARCH_TIMEOUT_MS, createRunnerJournalGate } from "./journal-gate.mjs";
 import { RUNNER_TRIAL_SETTING, createRunnerWorkerFactory, loadRunnerTrialSettings, runnerArrangement } from "./settings.mjs";
 import { createRunnerWorkGate } from "./work-gate.mjs";
-import { createRunnerJournalSteps } from "./journal-steps.mjs";
+const require = createRequire(import.meta.url);
 
 // What the server builds when INNER_SIGNAL_RUNNER_TRIAL is on (docs/superpowers/specs/2026-11-21-runner-trial-design.md, sections
 // 8 and 11): the turn controller over the trial's runtime, and the hub that carries the runtime's events to the page's stream.
@@ -181,9 +182,9 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   // One gate for the controller, so both of the server's listeners (src/server/listen-loopback.mjs) count into it.
   const workGate = createRunnerWorkGate();
   const subprocesses = createSubprocessRegistry();
-  // The journal steps' service (src/runner-trial/journal-steps.mjs; design of 26 Nov 2026, 4.1): only with the trial's folder, over the
-  // case's queue of this controller.
-  const journalSteps = trialDirectory ? createRunnerJournalSteps({ trialDir: trialDirectory, ownCaseId: config.runnerTrialCaseId ?? null, grantedCaseIds: [...clientCases],
+  // Load the journal steps only when this runner has a trial folder.
+  // The server factory is synchronous, including callers that embed the runner.
+  const journalSteps = trialDirectory ? require("./journal-steps.mjs").createRunnerJournalSteps({ trialDir: trialDirectory, ownCaseId: config.runnerTrialCaseId ?? null, grantedCaseIds: [...clientCases],
     inCaseQueue: controller.inCaseQueue, parseFile: parseJournalFile, createStepAccess: createJournalStepAccess, startupSweep, subprocesses,
     workerForReading: workerForReading ?? new SealedCodexWorker({ command: config.codexCommand ?? "codex", effort: "medium" }),
     runReading: (operation) => workGate.run("reading", operation), runCopy: (operation) => workGate.run("copy", operation) }) : null;

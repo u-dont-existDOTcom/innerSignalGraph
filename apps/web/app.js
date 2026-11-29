@@ -985,7 +985,7 @@ const RUNNER_READING_FAILURES = Object.freeze({
   PRIVATE_INFERENCE_ISOLATION_UNAVAILABLE: "The runner couldn't make a sealed Codex call.",
   INVALID_STRUCTURED_OUTPUT: "GPT didn't answer the summary in the form the reading needs.",
   RUNNER_JOURNAL_CONSENT_WORDS: "This person's journal consent changed. The reading stopped.",
-  RUNNER_JOURNAL_FILE_OTHER_CASE: "This file was already copied for another person.",
+  RUNNER_JOURNAL_FILE_OTHER_CASE: "This file is already being read or was copied for another person.",
   RUNNER_JOURNAL_BASE_CHANGED: "This person's journal changed meanwhile. Add the journal again.",
   RUNNER_JOURNAL_READING_NO_RETRY: "Go on reading the remaining pages before asking GPT to read a page again.",
   ENOSPC: "The disk ran out of space."

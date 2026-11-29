@@ -2,13 +2,14 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
-import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, addQuestionsHeldBack, clientJournalFolder, coldTestReceiptFile, consentRevision, journalConsentCurrent, readColdTestAttempt, readColdTestMarker,
+import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, addQuestionsHeldBack, clientJournalFolder, coldTestReceiptFile, journalConsentCurrent, readColdTestAttempt, readColdTestMarker,
   readColdTestReceipt, UPLOAD_CORPUS_ID,
   readQuestionsHeldBack, protectFileCopyReceipt, syncFolder } from "./clients.mjs";
 import { inventedJournalOpening, readQuestionPassages, writeColdQuestions } from "./cold-questions.mjs";
 import { createSealedColdTestPort, runJournalColdTest } from "./journal-cold-test.mjs";
 import { openSessionUseReader } from "./journal-gate.mjs";
 import { ensureReadingKey, withReadingKey, questionsHoldFingerprint } from "./journal-reading.mjs";
+import { captureJournalConsent } from "./journal-consent-epoch.mjs";
 
 // The journal's cold-test job, one implementation for the command (scripts/runner-trial-journal.mjs, --cold-test) and, from pull request 4,
 // the runner's page (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, section 4.9). It was the command's own
@@ -64,11 +65,13 @@ export async function runColdTestJob({ trialDir, findClient, readClients, underL
   questions = null, writeQuestions = null, now = () => new Date() }) {
   if ((questions === null) === (writeQuestions === null)) throw new RuntimeError("The cold test needs its questions, or a writer of them.", { code: "COLD_TEST_JOB_INVALID" });
   const attempt = randomUUID();
-  const { caseId, corpusId, run, startedRevision, receiptFile } = await underLock(async () => {
+  const { caseId, corpusId, run, epoch, receiptFile } = await underLock(async () => {
     const client = await findClient();
     if (!journalConsentCurrent(client)) refuse("COLD_TEST_NO_CONSENT", COLD_TEST_JOB_WORDS.COLD_TEST_NO_CONSENT);
     if (writeQuestions && !journalConsentCurrent(client, { words: 2 })) refuse("COLD_QUESTIONS_CONSENT_WORDS", COLD_TEST_JOB_WORDS.COLD_QUESTIONS_CONSENT_WORDS);
     if (!client.journal.corpus_id) refuse("COLD_TEST_NO_COPY", COLD_TEST_JOB_WORDS.COLD_TEST_NO_COPY);
+    const epoch = captureJournalConsent({ trialDir, entry: client, readList: readClients, underLock,
+      changed: () => new ColdTestJobError("COLD_TEST_CHANGED", COLD_TEST_JOB_WORDS.COLD_TEST_CHANGED) });
     const folder = clientJournalFolder(trialDir, client.case_id);
     await ensureFolder(folder, "The client's journal folder");
     // Which of the tests started on this copy it is: an import begins a new count (it removes the marker).
@@ -80,8 +83,8 @@ export async function runColdTestJob({ trialDir, findClient, readClients, underL
       await removeJournalFile(trialDir, client.case_id, COLD_TEST_RECEIPT_FILE);
     }
     await removeJournalFile(trialDir, client.case_id, receiptFile);
-    await writeFile(path.join(folder, COLD_TEST_ATTEMPT_FILE), `${JSON.stringify({ schema_version: 1, attempt, started_at: now().toISOString(), corpus_id: client.journal.corpus_id, run: started }, null, 2)}\n`);
-    return { caseId: client.case_id, corpusId: client.journal.corpus_id, run: started, startedRevision: consentRevision(client), receiptFile };
+    await writeFile(path.join(folder, COLD_TEST_ATTEMPT_FILE), `${JSON.stringify({ schema_version: 1, attempt, started_at: now().toISOString(), corpus_id: client.journal.corpus_id, run: started }, null, 2)}\n`, { check: epoch.check });
+    return { caseId: client.case_id, corpusId: client.journal.corpus_id, run: started, epoch, receiptFile };
   });
   // A test that doesn't pass leaves no receipt, unless a newer one has started: that one decides. Returns whether one has.
   const leaveNone = () => underLock(async () => {
@@ -110,10 +113,8 @@ export async function runColdTestJob({ trialDir, findClient, readClients, underL
       };
       const tested = await published();
       const stillSo = async () => {
-        const listed = (await readClients()).clients.find((entry) => entry.case_id === caseId);
-        const consented = journalConsentCurrent(listed, { words: writeQuestions ? 2 : 1 }) && listed.journal.corpus_id === corpusId
-          && consentRevision(listed) === startedRevision;
-        const there = consented ? await published() : null;
+        const listed = await epoch.check();
+        const there = listed.journal.corpus_id === corpusId ? await published() : null;
         if (!there || ["active_generation", "manifest_object_id", "visibility_epoch"].some((name) => there[name] !== tested?.[name])) {
           refuse("COLD_TEST_CHANGED", COLD_TEST_JOB_WORDS.COLD_TEST_CHANGED);
         }
@@ -122,18 +123,20 @@ export async function runColdTestJob({ trialDir, findClient, readClients, underL
       let file = questions;
       if (writeQuestions) {
         // The writer gets the check unlocked (`check`) too, to run it in the one hold of the lock in which it reads the held-back list.
-        const written = await writeQuestions({ service, auth, caseId, corpusId, tested, beforeSend, check: stillSo, checkAttempt, underLock });
+        const written = await writeQuestions({ service, auth, caseId, corpusId, tested, beforeSend, check: stillSo, checkAttempt, epoch, underLock });
         file = written.questions;
         questionsReport = written.report;
       }
       const port = createSealedColdTestPort({ consumer, judge, beforeSend });
       result = await runJournalColdTest({ service, auth, caseId, corpusId, questions: file, port, run, now });
       if (result.passed) {
-        await underLock(async () => {
-          await stillSo();
-          await checkAttempt();
-          const receipt = UPLOAD_CORPUS_ID.test(corpusId) ? await protectFileCopyReceipt(trialDir, result.receipt) : result.receipt;
-          await writeFile(path.join(clientJournalFolder(trialDir, caseId), receiptFile), `${JSON.stringify(receipt, null, 2)}\n`);
+        const receipt = UPLOAD_CORPUS_ID.test(corpusId) ? await protectFileCopyReceipt(trialDir, result.receipt) : result.receipt;
+        await writeFile(path.join(clientJournalFolder(trialDir, caseId), receiptFile), `${JSON.stringify(receipt, null, 2)}\n`, {
+          commit: (rename) => epoch.commit(async () => {
+            await stillSo();
+            await checkAttempt();
+            await rename();
+          })
         });
       }
     } finally {
@@ -159,7 +162,7 @@ export async function runColdTestJob({ trialDir, findClient, readClients, underL
  */
 export function createGptQuestionsWriter({ trialDir, worker, inventedOnly = true, readerFor = openSessionUseReader, readHeld = readQuestionsHeldBack, random = undefined,
   timeoutMs = undefined }) {
-  return async ({ service, auth, caseId, corpusId, tested, beforeSend = null, check = null, checkAttempt = null, underLock }) => {
+  return async ({ service, auth, caseId, corpusId, tested, beforeSend = null, check = null, checkAttempt = null, epoch = null, underLock }) => {
     if (!tested?.active_generation) throw new RuntimeError("The copy isn't published.", { code: "COLD_TEST_NOT_PUBLISHED" });
     const { passages, keyPassages, wordList, openingId } = await readQuestionPassages({ service, auth, caseId, corpusId, before: tested });
     const opening = inventedJournalOpening({ passages, openingId });
@@ -190,7 +193,7 @@ export function createGptQuestionsWriter({ trialDir, worker, inventedOnly = true
       holdBack: (digests) => underLock(async () => {
         await check?.();
         await checkAttempt?.();
-        await addQuestionsHeldBack(trialDir, caseId, digests);
+        await addQuestionsHeldBack(trialDir, caseId, digests, { check: epoch?.check });
       }), readHeldBack,
       exclude: new Set(opening ? [opening.id] : []), ...(random ? { random } : {}), ...(timeoutMs ? { timeoutMs } : {}) }));
   };

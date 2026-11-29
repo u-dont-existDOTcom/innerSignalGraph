@@ -102,6 +102,16 @@ export function createPrivateTherapyTurnController({
 
   const call = (method, args, authContext) => {
     requiredFunction(privateCaseSource[method], `privateCaseSource.${method}`);
+    const commitReply = modelRuntime.commitReply;
+    if (commitReply && method === "recordPrivateRuntimeInvocationEvent" && args[2].eventType === "INVOCATION_COMPLETED") {
+      const [caseId, turnId, event] = args;
+      return commitReply(caseId, (revision) => privateCaseSource[method](caseId, turnId, revision
+        ? { ...event, details: { ...event.details, journal_consent_revision: revision } } : event, authContext));
+    }
+    if (commitReply && ["freezeResponseEvidence", "commitPrivateRuntimeCandidate", "commitPrivateRuntimeAudit"].includes(method)) {
+      const usesJournal = method === "freezeResponseEvidence" && args[1].journal?.source_items?.some(({ kind }) => kind === "journal_quotation");
+      return commitReply(args[0], () => privateCaseSource[method](...args, authContext), usesJournal);
+    }
     return privateCaseSource[method](...args, authContext);
   };
   const loadCase = (caseId, authContext) => typeof privateCaseSource.loadPrivateRuntimeCase === "function"
@@ -691,6 +701,7 @@ export function createPrivateTherapyTurnController({
       }
 
       try {
+        if (runtimeTurn.state !== "APPROVED") await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn);
         await advance(runtimeTurn);
       } catch (error) {
         // A call whose response-evidence input changed under it is retried from the stored state.
@@ -708,7 +719,9 @@ export function createPrivateTherapyTurnController({
 
   return Object.freeze({
     async run(input) {
-      return queued(input?.caseId, () => executeRun(input));
+      const caseId = input?.caseId;
+      const run = () => executeRun(input);
+      return queued(caseId, () => modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, run) : run());
     },
     // Only the runner trial's controller offers these: the turn's authorization, for the page's stream before it listens (it needs
     // no queue: it reads nothing of the case); its page's reconcile and "Delete this case", which wait for the case's queue; and the

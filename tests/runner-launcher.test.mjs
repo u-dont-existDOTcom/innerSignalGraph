@@ -433,9 +433,33 @@ test("a message that is neither a restart nor a stop is ignored; a stop signal t
   });
   await until(() => stuck.opened.length === 1, { what: "the page" });
   stuck.handles[0].child.emit("message", launcherMessage("stop"));
-  assert.equal(await stuck.run, 0);
+  assert.equal(await stuck.run, 1);
   assert.deepEqual(stuck.handles[0].child.killed, ["SIGTERM", "SIGKILL"]);
   assert.match(stuck.text(), /The server didn't stop within 0 seconds of being asked: it was ended\./u);
+});
+
+test("round 3: Stop and Restart report a failed drain after the server exits 1", { timeout: 10_000 }, async (t) => {
+  for (const action of ["stop", "restart"]) {
+    await t.test(action, async (t) => {
+      const run = await launcherRun(t, {
+        launch: async ({ startLock, onSpawn }, number) => {
+          const server = fakeServer();
+          onSpawn(server.child);
+          server.child.kill = () => { server.child.end(1); return true; };
+          await startLock.release();
+          if (number > 1) setImmediate(() => server.child.emit("message", launcherMessage("stop")));
+          return { ...server, released: SYNTHETIC_RULES, ready: { health: { ok: true } } };
+        }
+      });
+      await until(() => run.opened.length === 1, { what: "the page" });
+      run.handles[0].child.emit("message", launcherMessage(action));
+      assert.equal(await run.run, 1);
+      assert.equal(run.launched.length, 1, "the launcher never started a replacement");
+      assert.match(run.told[0], /^The runner could not confirm that its workers stopped\. A worker may still be running\./u);
+      assert.match(run.text(), /The server exited \(exit code 1\)\. The runner could not confirm that its workers stopped\. A worker may still be running\./u);
+      assert.doesNotMatch(run.text(), /Restarted\.|Stopped \(exit code 1\)/u);
+    });
+  }
 });
 
 test("a second click while another start holds the trial folder waits for it, then only opens the page", { timeout: 10_000 }, async (t) => {

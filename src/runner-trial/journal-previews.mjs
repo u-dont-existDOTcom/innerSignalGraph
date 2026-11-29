@@ -4,11 +4,13 @@ import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
 import { hasSealedJournalCopyPrefix } from "../journal-import/sealed-copy-format.mjs";
-import { clientJournalFolder, journalConsentRevision, journalConsentCurrent, removeColdTestReceipts,
-  readReadingHeldBack, readRunnerClients, RUNNER_CLIENTS_FILE, runnerListEntry, syncFolder, writeRunnerClients } from "./clients.mjs";
+import { clientJournalFolder, journalConsentCurrent, removeColdTestReceipts,
+  readReadingHeldBack, readRunnerClients, RUNNER_CLIENTS_FILE, runnerListEntry, updateRunnerJournal } from "./clients.mjs";
+import { captureJournalConsent } from "./journal-consent-epoch.mjs";
+import { JOURNAL_UPLOAD_LIMIT, JOURNAL_UPLOAD_STATUS } from "./journal-work-status.mjs";
 import { ensureJournalCopyKeyLocked, readJournalCopyKey, runnerJournalCopyCorpusId } from "./journal-server-copy.mjs";
 
-export const JOURNAL_UPLOAD_LIMIT = 64 * 1024 * 1024;
+export { JOURNAL_UPLOAD_LIMIT } from "./journal-work-status.mjs";
 export const JOURNAL_PREVIEW_TTL_MS = 15 * 60 * 1000;
 const MAX_PREVIEWS = 3;
 const UPLOAD_KINDS = new Set(["pdf", "text", "docx", "sealed"]);
@@ -28,31 +30,6 @@ const FILE_ERRORS = Object.freeze({
   SOURCE_REPRESENTATION_LIMIT_EXCEEDED: "This file expands to too much text to preview.",
   PARSER_TIMEOUT_EXCEEDED: "The file took longer than 30 seconds to read.",
   PARSER_PROCESS_FAILED: "The file reader stopped or ran out of memory."
-});
-
-export const JOURNAL_UPLOAD_STATUS = Object.freeze({
-  RUNNER_JOURNAL_KIND: 400,
-  RUNNER_JOURNAL_MISMATCH: 400,
-  RUNNER_JOURNAL_FILE_INVALID: 400,
-  RUNNER_JOURNAL_PREVIEW_GONE: 404,
-  RUNNER_JOURNAL_NOT_READY: 409,
-  RUNNER_JOURNAL_CONSENT: 409,
-  RUNNER_JOURNAL_CONSENT_WORDS: 409,
-  RUNNER_JOURNAL_PREVIEWS_FULL: 409,
-  RUNNER_JOURNAL_UPLOAD_BUSY: 409,
-  RUNNER_JOURNAL_READING_BUSY: 409,
-  RUNNER_JOURNAL_UPLOAD_CANCELLED: 409,
-  RUNNER_JOURNAL_FILE_OTHER_CASE: 409,
-  RUNNER_JOURNAL_BASE_CHANGED: 409,
-  RUNNER_JOURNAL_BASE_SERVER: 409,
-  RUNNER_JOURNAL_BASE_RESTRICTED: 409,
-  RUNNER_COPY_OTHER_RECIPIENT: 400,
-  RUNNER_COPY_INVALID: 400,
-  RUNNER_COPY_SOURCE_IN_USE: 409,
-  RUNNER_COPY_SOURCE_CHANGED: 409,
-  RUNNER_COPY_IMPORT_FAILED: 409,
-  RUNNER_COPY_CLEANUP_FAILED: 409,
-  RUNNER_JOURNAL_KEY_INVALID: 409
 });
 
 const error = (code, words) => new RuntimeError(words, { code });
@@ -80,7 +57,7 @@ const newest = (entry) => entry.journal.pending_corpus_id ?? entry.journal.corpu
 
 export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, track, inQueue, inRollback, check, grantFor,
   createStepAccess, parseFile = async (input) => (await import("../journal-import/parsers/index.mjs")).parseSourceFile(input),
-  runCopy = (operation) => operation(), readingBusy = () => false, now = Date.now }) {
+  underLock, runCopy = (operation) => operation(), readingBusy = () => false, now = Date.now }) {
   const slots = new Map();
   const active = new Set();
   const requests = new Map();
@@ -105,7 +82,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     }
   }
 
-  async function permitted(ticket, kind, guard = () => check(ticket), revision) {
+  async function permitted(ticket, kind, guard = () => check(ticket)) {
     guard();
     const list = await readRunnerClients(trialDir);
     guard();
@@ -117,18 +94,10 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
       throw error("RUNNER_JOURNAL_NOT_READY", "This person is ready after a restart.");
     }
     if (!journalConsentCurrent(found.entry)) throw error("RUNNER_JOURNAL_CONSENT", "Record this person's journal consent first.");
-    if (revision !== undefined && journalConsentRevision(found.entry) !== revision) throw consentChanged();
     if (kind === "file" && !journalConsentCurrent(found.entry, { words: 2 })) {
       throw error("RUNNER_JOURNAL_CONSENT_WORDS", "Ask again in the new words before adding a file.");
     }
     return { list, found };
-  }
-
-  function updateJournal(list, found, journal, guard = () => {}, onRenamed) {
-    if (found.kind === "own") list.own_journal = { case_id: found.entry.case_id, ...journal };
-    else found.entry.journal = journal;
-    guard();
-    return writeRunnerClients(trialDir, list, { check: guard, onRenamed });
   }
 
   function access(ticket, step, guard) {
@@ -138,7 +107,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     return { caseAccessService: createStepAccess(grant.authorizationProvider), authContext: grant.authContext };
   }
 
-  async function importSealed(ticket, bytes, guard, rereadConsent) {
+  async function importSealed(ticket, bytes, guard, rereadConsent, epoch, signal) {
     const { importJournalCopy, journalCopySourceDigest, openJournalCopy, parseSealedJournalCopy } =
       await import("../journal-import/journal-copy.mjs");
     let sealed;
@@ -161,6 +130,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
       const state = await rereadConsent();
       return operation(state);
     }, { lock: true });
+    const checkCommit = async () => { await epoch.check(); guard(); };
     function checkSource({ list, found }) {
       if (readingBusy(ticket.caseId) || found.entry.journal.reading) throw error("RUNNER_JOURNAL_READING_BUSY", "Cancel the reading before importing a server copy.");
       if (entries(list).some((person) => person.case_id !== ticket.caseId && person.journal.source_sha256 === source)) {
@@ -190,7 +160,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
           checkSource(state);
           guard();
           creating = true;
-          return caseAccessService.createJournalCorpus(...args);
+          return epoch.commitLocked(() => caseAccessService.createJournalCorpus(...args));
         });
       },
       publishJournalGeneration(...args) {
@@ -198,27 +168,14 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
           checkSource(state);
           guard();
           publication = args[1];
-          return caseAccessService.publishJournalGeneration(...args);
+          return epoch.commitLocked(() => caseAccessService.publishJournalGeneration(...args));
         });
       },
       withJournalCorpus(caseId, id, options, operation, context) {
         guard();
         return caseAccessService.withJournalCorpus(caseId, id, options, (state) => {
           guard();
-          return operation({ ...state, corpusStore: {
-            ...state.corpusStore,
-            async writeJsonObject(input) {
-              await rereadConsent();
-              guard();
-              return state.corpusStore.writeJsonObject(input);
-            },
-            writeChunkedOriginal(input) {
-              return state.corpusStore.writeChunkedOriginal({ ...input, check: async () => {
-                await rereadConsent();
-                guard();
-              } });
-            }
-          } });
+          return operation({ ...state, corpusStore: epoch.protectStore(state.corpusStore, { signal, beforeCommit: guard }) });
         }, context);
       }
     };
@@ -231,7 +188,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
         corpusId = await runnerJournalCopyCorpusId({ trialDir, caseId: ticket.caseId, bundle, caseAccessService, authContext });
         if (!journal.source_sha256) {
           reserved = { corpusId: journal.corpus_id, pendingId: journal.pending_corpus_id };
-          await updateJournal(list, found, { ...journal, source_sha256: source }, guard);
+          await updateRunnerJournal(trialDir, list, found, { ...journal, source_sha256: source }, { check: checkCommit });
         }
         await clearColdTest();
       });
@@ -246,7 +203,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
         const journal = { ...found.entry.journal, source_sha256: source, corpus_id: imported.corpus_id };
         delete journal.copy_counts;
         delete journal.pending_corpus_id;
-        await updateJournal(list, found, journal, guard, () => { kept = result; });
+        await updateRunnerJournal(trialDir, list, found, journal, { check: checkCommit, onRenamed: () => { kept = result; } });
         listSynced = true;
       });
       return result;
@@ -282,7 +239,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
               && journal.corpus_id === reserved.corpusId && journal.pending_corpus_id === reserved.pendingId) {
               const restored = { ...journal };
               delete restored.source_sha256;
-              await updateJournal(list, found, restored);
+              await updateRunnerJournal(trialDir, list, found, restored);
             }
           });
         } catch {
@@ -309,8 +266,11 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
       const result = await track(ticket, async () => {
         const expected = kind === "sealed" ? "sealed" : "file";
         const { found } = await inQueue(ticket, () => permitted(ticket, expected, guard));
-        const revision = journalConsentRevision(found.entry);
-        const rereadConsent = () => permitted(ticket, expected, guard, revision);
+        const epoch = captureJournalConsent({ trialDir, entry: found.entry, underLock, changed: consentChanged });
+        const rereadConsent = async () => {
+          await epoch.check();
+          return permitted(ticket, expected, guard);
+        };
         expire();
         guard();
         const previous = slots.get(caseId);
@@ -343,7 +303,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
         if (kind === "sealed") {
           try {
             await rereadConsent();
-            return await runCopy(() => importSealed(ticket, bytes, guard, rereadConsent));
+            return await runCopy(() => importSealed(ticket, bytes, guard, rereadConsent, epoch, uploadSignal));
           } catch (failure) {
             if (failure?.code === "RUNNER_CLOSING" || Object.hasOwn(JOURNAL_UPLOAD_STATUS, failure?.code) || /^RUNNER_(FOLDER|JOURNAL_CASE)_/u.test(failure?.code ?? "")) throw failure;
             throw error("RUNNER_COPY_IMPORT_FAILED", "The server copy couldn't be imported. Try the same copy again or export a new one.");
@@ -400,9 +360,12 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
             if (latest.reference?.manifest_object_id !== base.reference.manifest_object_id || latest.reference?.visibility_epoch !== base.reference.visibility_epoch) throw baseChanged();
             await rereadConsent();
           }
+          // A preview lives only in memory. Its consent is checked again when
+          // a reading claims it under the folder lock.
+          await epoch.check();
           guard();
           const previewId = randomBytes(32).toString("hex");
-          slot.preview = { previewId, revision: journalConsentRevision(current.found.entry), sourceSha256, mediaType: parsed.source.mime_type, base: base?.reference ?? null, readings: inventory.readings, summary: inventory.summary };
+          slot.preview = { previewId, revision: epoch.revision, sourceSha256, mediaType: parsed.source.mime_type, base: base?.reference ?? null, readings: inventory.readings, summary: inventory.summary };
           slot.expires = now() + JOURNAL_PREVIEW_TTL_MS;
           slot.timer = expireAfterDelay(caseId, slot);
           return { previewId, ...inventory.summary };

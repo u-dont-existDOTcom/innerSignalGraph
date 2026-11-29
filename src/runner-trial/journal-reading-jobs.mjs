@@ -1,30 +1,19 @@
 import { watch } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
-import { runnerSynthesisCallUpperBound } from "../journal-import/reading-first-port-adapter.mjs";
 import { coldTestReceiptMatchesAt, journalConsentRevision, journalConsentCurrent, journalConsentState, journalConsentWords, readColdTestReceipt, readReadingHeldBack,
   readRunnerClients, RUNNER_CLIENTS_FILE, runnerListEntry, UPLOAD_CORPUS_ID, updateRunnerJournal } from "./clients.mjs";
+import { captureJournalConsent } from "./journal-consent-epoch.mjs";
+import { JOURNAL_READING_STATUS, JOURNAL_WORKER_STILL_RUNNING_WORDS } from "./journal-work-status.mjs";
 
 const fail = (code, message) => new RuntimeError(message, { code });
 const changed = () => fail("RUNNER_JOURNAL_BASE_CHANGED", "This person's journal changed meanwhile. Add the journal again.");
 const busy = () => fail("RUNNER_JOURNAL_READING_BUSY", "This person already has a reading or copy in progress.");
 const stopped = () => fail("RUNNER_JOURNAL_READING_STOPPED", "The reading is stopped.");
-export const JOURNAL_WORKER_STILL_RUNNING_WORDS = "The reading's worker may still be running. Try again in a moment.";
 const workerStillRunning = () => fail("SUBPROCESS_GROUP_STILL_RUNNING", JOURNAL_WORKER_STILL_RUNNING_WORDS);
 const missing = () => fail("RUNNER_JOURNAL_READING_GONE", "There is no reading for this person.");
 const consent = () => fail("RUNNER_JOURNAL_CONSENT_WORDS", "Ask again in the new words before reading a file.");
 const badPage = "JOURNAL_READING_FIRST_PAGE_BINDING_INVALID";
-
-export const JOURNAL_READING_STATUS = Object.freeze({
-  SUBPROCESS_GROUP_STILL_RUNNING: 409,
-  RUNNER_JOURNAL_READING_BUSY: 409,
-  RUNNER_JOURNAL_READING_GONE: 404,
-  RUNNER_JOURNAL_READING_STOPPED: 409,
-  RUNNER_JOURNAL_READING_UNAVAILABLE: 409,
-  RUNNER_JOURNAL_READING_KEEP_FAILED: 409,
-  RUNNER_JOURNAL_READING_NOT_COMPLETE: 409,
-  RUNNER_JOURNAL_ADD_MORE_LATER: 409
-});
 
 const attemptCodes = new Set(["PLAN_LIMIT", "SIGN_IN_NEEDED", "TIMEOUT", "PROVIDER_FAILED", "CODEX_ACTION_TAKEN",
   "PRIVATE_INFERENCE_ISOLATION_UNAVAILABLE", "INVALID_STRUCTURED_OUTPUT", "JOURNAL_SOURCE_TOOL_REFUSED", "INFERENCE_RETRY_LIMIT",
@@ -117,7 +106,9 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       signal.throwIfAborted();
     };
     const { promise: accepted, resolve: accept, reject } = Promise.withResolvers();
-    let reading, revision, consentWatch;
+    let reading, epoch, consentWatch;
+    let staged = false;
+    let claim;
     const heldKeys = new Map();
     let admitted = false;
 
@@ -126,9 +117,10 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       const state = await person(caseId);
       guard();
       if (!state.ready) throw fail("RUNNER_JOURNAL_NOT_READY", "This person is ready after a restart.");
-      if (!journalConsentCurrent(state.found.entry, { words: 2 }) || revision !== undefined && journalConsentRevision(state.found.entry) !== revision) throw consent();
+      if (!journalConsentCurrent(state.found.entry, { words: 2 })) throw consent();
+      await epoch?.check();
       const journal = state.found.entry.journal;
-      if (named && journal.reading?.token !== reading.token) throw missing();
+      if (named && (journal.reading?.token !== reading.token || journal.upload_claim?.token !== reading.token)) throw missing();
       expectFirstCopy(journal);
       return state;
     }
@@ -136,8 +128,27 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
     // The case queue orders list and corpus reference changes with turns. Immutable
     // object writes use the folder lock only for the guarded commit and never take the queue.
     const readLocked = (fn) => underLock(async () => fn(await permitted()));
-    const commit = (operation) => readLocked(() => { guard(); return operation(guard); });
+    const checkCommit = async () => { await epoch.check(); guard(); };
+    const commit = (operation) => epoch.commit(() => operation(checkCommit));
     const queued = (operation) => inQueue(ticket, operation, { lock: true });
+
+    async function claimUpload(list, found, digest) {
+      await readingModule.assertUniqueUpload(trialDir, list, caseId, digest);
+      claim = { token: reading.token,
+        fingerprint: await readingModule.withReadingKey(trialDir, caseId, (key) => readingModule.uploadFingerprint(key, digest)) };
+      await updateRunnerJournal(trialDir, list, found, { ...found.entry.journal, upload_claim: claim }, { check: checkCommit });
+    }
+
+    async function releaseClaim() {
+      if (!claim) return;
+      await inRollback(caseId, async () => {
+        const { list, found } = await person(caseId);
+        const journal = { ...found.entry.journal };
+        if (journal.upload_claim?.token !== claim.token) return;
+        delete journal.upload_claim;
+        await updateRunnerJournal(trialDir, list, found, journal);
+      });
+    }
 
     async function tombstonePublication(candidate, access) {
       if (!candidate) return;
@@ -170,10 +181,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
             shortenedPages = shortened;
             await readLocked(() => guard());
             const { buildJournalUploadCopy } = await import("../journal-import/journal-upload.mjs");
-            const store = {
-              writeJsonObject: (input) => commit(() => corpusStore.writeJsonObject(input)),
-              writeChunkedOriginal: (input) => corpusStore.writeChunkedOriginal({ ...input, check: () => readLocked(() => guard()) })
-            };
+            const store = epoch.protectStore(corpusStore, { signal, beforeCommit: guard });
             return buildJournalUploadCopy({ store, caseId, reading, pages, observations });
           }, auth);
         } finally { signingKey.fill(0); }
@@ -182,9 +190,9 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
           await readingModule.assertUniqueUpload(trialDir, list, caseId, uploadDigest);
           guard();
           candidate = { generation: built.generation, manifestObjectId: built.manifestObjectId };
-          const publication = await service.publishJournalGeneration(caseId, {
+          const publication = await epoch.commitLocked(() => service.publishJournalGeneration(caseId, {
             corpusId: reading.corpus_id, ...candidate, expectedVisibilityEpoch: 0
-          }, auth);
+          }, auth));
           candidate.epoch = publication.visibility_epoch;
         });
         const { verifyJournalCopy } = await import("../journal-import/journal-copy.mjs");
@@ -194,15 +202,18 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
         await queued(async () => {
           const { list, found } = await permitted();
           await readingModule.assertUniqueUpload(trialDir, list, caseId, uploadDigest);
-          const fingerprint = await readingModule.withReadingKey(trialDir, caseId, (key) => readingModule.uploadFingerprint(key, uploadDigest));
           const { reference } = await service.inspectJournalCorpus(caseId, reading.corpus_id, readingModule.READING_READBACK, auth);
           if (reference?.active_generation !== candidate.generation || reference.manifest_object_id !== candidate.manifestObjectId
             || reference.visibility_epoch !== candidate.epoch) throw changed();
           const journal = { ...found.entry.journal, corpus_id: reading.corpus_id,
-            uploads: [...new Set([...(found.entry.journal.uploads ?? []), fingerprint])],
+            uploads: [...new Set([...(found.entry.journal.uploads ?? []), claim.fingerprint])],
             copy_counts: { pages: reading.pages, passages: verified.passages_verified, ...(shortenedPages ? { shortenedPages } : {}) } };
           delete journal.reading;
-          await updateRunnerJournal(trialDir, list, found, journal, { check: guard, onRenamed: () => { named = true; } });
+          delete journal.upload_claim;
+          await updateRunnerJournal(trialDir, list, found, journal, { check: checkCommit, onRenamed: () => {
+            named = true;
+            claim = null;
+          } });
         });
       } catch (error) {
         if (!named) {
@@ -221,16 +232,18 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       let claimed, pages;
       await queued(async () => {
         const { found, list } = await permitted({ named: false });
-        revision = journalConsentRevision(found.entry);
+        epoch = captureJournalConsent({ trialDir, entry: found.entry, underLock, changed: consent });
         if (!fresh) {
           reading = found.entry.journal.reading;
           if (!reading) throw missing();
+          const digest = await access.caseAccessService.withJournalCorpus(caseId, reading.corpus_id, readingModule.READING_READBACK,
+            ({ corpusStore }) => readingModule.readReadingUploadDigest(corpusStore, reading), access.authContext);
+          await claimUpload(list, found, digest);
           return;
         }
         if (found.entry.journal.reading) throw busy();
         claimed = previews.getPreview(ticket, previewId, journalConsentRevision(found.entry));
         if (claimed.base) throw fail("RUNNER_JOURNAL_ADD_MORE_LATER", "Add more comes with the next build.");
-        await readingModule.assertUniqueUpload(trialDir, list, caseId, claimed.sourceSha256);
         const selected = claimed.readings[dateOrder];
         if (!selected?.length) throw fail("VALIDATION_ERROR", "Choose a date order with pages to read.");
         const heldBack = await readReadingHeldBack(trialDir, caseId);
@@ -242,36 +255,34 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
           });
           reading = readingModule.newReading(claimed, pages, dateOrder, key);
         });
-        guard();
-        await readingModule.createReadingCorpus(access, caseId, reading);
+        await claimUpload(list, found, claimed.sourceSha256);
+        staged = true;
+        await epoch.commitLocked(() => readingModule.createReadingCorpus(access, caseId, reading));
       });
       // The page withdraws in this process. The command atomically replaces the list from another process.
-      const refreshConsent = async () => {
-        const { found } = await person(caseId);
-        if (!journalConsentCurrent(found.entry, { words: 2 }) || journalConsentRevision(found.entry) !== revision) throw consent();
-      };
       consentWatch = watch(trialDir, { persistent: false }, (_event, filename) => {
-        if (filename === null || filename === RUNNER_CLIENTS_FILE) void refreshConsent().catch(() => endAttempt(attempt, consent()));
+        if (filename === null || filename === RUNNER_CLIENTS_FILE) void epoch.check().catch(() => endAttempt(attempt, consent()));
       });
       consentWatch.on("error", () => endAttempt(attempt, consent()));
-      await refreshConsent();
+      await epoch.check();
       const { caseAccessService: service, authContext: auth } = access;
       if (claimed) {
-        const commitStagingWrite = (rename) => underLock(async () => {
-          const { found } = await permitted({ named: false });
-          if (found.entry.journal.reading || previews.getPreview(ticket, previewId, journalConsentRevision(found.entry)) !== claimed) throw changed();
+        const beforeCommit = () => {
           guard();
-          await rename();
-        });
+          if (previews.getPreview(ticket, previewId, epoch.revision) !== claimed) throw changed();
+        };
         await service.withJournalCorpus(caseId, reading.corpus_id, readingModule.READING_STORAGE,
           ({ corpusStore }) => readingModule.withReadingKey(trialDir, caseId, (key) =>
-            readingModule.storeReadingPages(corpusStore, reading, pages, claimed.sourceSha256, guard, key, signal, commitStagingWrite)), auth);
+            readingModule.storeReadingPages(epoch.protectStore(corpusStore, { signal, beforeCommit }), reading, pages, claimed.sourceSha256, guard, key, signal)), auth);
         await queued(async () => {
           const { list, found } = await permitted({ named: false });
           if (found.entry.journal.reading || previews.getPreview(ticket, previewId, journalConsentRevision(found.entry)) !== claimed) throw changed();
           await readingModule.assertUniqueUpload(trialDir, list, caseId, claimed.sourceSha256);
           await updateRunnerJournal(trialDir, list, found, { ...found.entry.journal, reading }, {
-            check: guard, onRenamed: () => previews.discardPreview({ caseId, previewId })
+            check: checkCommit, onRenamed: () => {
+              staged = false;
+              previews.discardPreview({ caseId, previewId });
+            }
           });
         });
         claimed = null;
@@ -292,7 +303,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       accept({ accepted: true });
       const complete = copyOnly || await service.withJournalCorpus(caseId, reading.corpus_id, readingModule.READING_STORAGE, ({ corpusStore }) =>
         readingModule.runJournalReading({
-          store: corpusStore, trialDir, caseId, reading, worker: workerForReading, mode, signal, check: guard,
+          store: epoch.protectStore(corpusStore, { signal, beforeCommit: guard }), trialDir, caseId, reading, worker: workerForReading, mode, signal, check: guard,
           withSend: (page, send) => readLocked(async () => {
             if (page) {
               const heldBack = await readReadingHeldBack(trialDir, caseId);
@@ -326,19 +337,36 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       else outcomes.set(caseId, { token: reading.token, pending: true, progress: attempt.progress, calls: attempt.calls, elapsed: now() - attempt.started });
     }
 
-    attempt.settled = track(ticket, () => runReading(work), {
-      stop: () => endAttempt(attempt, stopped())
-    }).catch((error) => {
+    let refused;
+    const monitored = () => runReading(work).catch((error) => {
       if (attempts.get(caseId) === attempt && current(ticket)) {
         outcomes.set(caseId, { token: reading?.token, code: safeFailure(error), progress: attempt.progress, calls: attempt.calls, elapsed: now() - attempt.started });
       }
-      if (!admitted) reject(Object.hasOwn(JOURNAL_READING_STATUS, error?.code) || String(error?.code).startsWith("RUNNER_")
-        || error?.code === "VALIDATION_ERROR" ? error : fail("RUNNER_JOURNAL_READING_KEEP_FAILED", "The runner couldn't keep the reading."));
-    }).finally(() => {
+      if (!admitted) refused = Object.hasOwn(JOURNAL_READING_STATUS, error?.code) || String(error?.code).startsWith("RUNNER_")
+        || error?.code === "VALIDATION_ERROR" ? error : fail("RUNNER_JOURNAL_READING_KEEP_FAILED", "The runner couldn't keep the reading.");
+    }).finally(async () => {
       consentWatch?.close();
-      if (attempts.get(caseId) === attempt) attempts.delete(caseId);
-      liveReads.delete(attempt);
+      try {
+        await releaseClaim();
+        if (staged) await inRollback(caseId, async () => {
+          const erase = accessFor(caseId, "tombstone");
+          const { reference } = await erase.caseAccessService.inspectJournalCorpus(caseId, reading.corpus_id,
+            { requiredScope: "case:write", requiredPurpose: "delete" }, erase.authContext);
+          if (reference?.active_generation === null && reference.visibility_epoch === 0) {
+            await erase.caseAccessService.discardUnnamedJournalCopy(caseId, {
+              corpusId: reading.corpus_id, expectedGeneration: null, expectedEpoch: 0, expectedManifest: reference.manifest_object_id
+            }, erase.authContext);
+          }
+        });
+      } catch {
+        outcomes.set(caseId, { token: reading?.token, code: "RUNNER_JOURNAL_READING_KEEP_FAILED" });
+      } finally {
+        if (attempts.get(caseId) === attempt) attempts.delete(caseId);
+        liveReads.delete(attempt);
+      }
     });
+    attempt.settled = track(ticket, monitored, { stop: () => endAttempt(attempt, stopped()) });
+    void attempt.settled.then(() => { if (refused) reject(refused); }, reject);
     return accepted;
   }
 
@@ -351,9 +379,10 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       if (!reading && !attempt) throw missing();
       if (!cancel && attempt?.kind === "copy") throw busy();
       endAttempt(attempt, stopped());
-      if (cancel && reading) {
+      if (cancel && (reading || found.entry.journal.upload_claim)) {
         const journal = { ...found.entry.journal };
         delete journal.reading;
+        delete journal.upload_claim;
         await updateRunnerJournal(trialDir, list, found, journal, { check: () => check(ticket) });
       }
       if (cancel) forget(caseId);
@@ -424,7 +453,8 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
     const running = attempt && !attempt.controller.signal.aborted;
     const elapsed = attempt ? now() - attempt.started : outcome?.elapsed ?? 0;
     const remaining = progress?.toRead ?? (reading?.pages ?? 0);
-    const remainingCalls = remaining + Math.max(0, runnerSynthesisCallUpperBound(reading?.pages ?? 0) - (attempt?.summaryCalls ?? 0));
+    const remainingCalls = running && attempt.completedCalls >= 3
+      ? remaining + Math.max(0, (await import("../journal-import/reading-first-port-adapter.mjs")).runnerSynthesisCallUpperBound(reading?.pages ?? 0) - attempt.summaryCalls) : null;
     const estimate = running && attempt.completedCalls >= 3
       ? remainingCalls && Math.max(1, Math.ceil(remainingCalls * attempt.callMs / attempt.completedCalls / 60000)) : null;
     view.reading = {
@@ -444,7 +474,12 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       const ticket = admitSweep(caseId);
       await inQueue(ticket, async () => {
         signal?.throwIfAborted();
-        const { found } = await person(caseId);
+        const { found, list } = await person(caseId);
+        if (found.entry.journal.upload_claim && !attempts.has(caseId)) {
+          const journal = { ...found.entry.journal };
+          delete journal.upload_claim;
+          await updateRunnerJournal(trialDir, list, found, journal);
+        }
         const keep = [found.entry.journal.corpus_id, found.entry.journal.pending_corpus_id];
         const read = accessFor(caseId, "copy");
         const record = await read.caseAccessService.loadPrivateRuntimeCase(caseId, read.authContext).catch((error) => {

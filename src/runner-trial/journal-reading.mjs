@@ -137,10 +137,15 @@ export const uploadFingerprint = (key, digest) => journalContentFingerprint(key,
 export async function assertUniqueUpload(trialDir, list, caseId, digest) {
   const people = [...list.clients, ...(list.own_journal ? [{ case_id: list.own_journal.case_id, journal: list.own_journal }] : [])];
   for (const person of people) {
-    const uploads = person.journal.uploads;
-    if (person.case_id === caseId || !uploads?.length) continue;
-    if (uploads.includes(digest) || await withReadingKey(trialDir, person.case_id, (key) => uploads.includes(uploadFingerprint(key, digest)))) {
-      throw new RuntimeError("This file was already copied for another person.", { code: "RUNNER_JOURNAL_FILE_OTHER_CASE" });
+    if (person.case_id === caseId) continue;
+    const uploads = person.journal.uploads ?? [];
+    const claim = person.journal.upload_claim?.fingerprint;
+    if (!uploads.length && !claim) continue;
+    if (uploads.includes(digest) || await withReadingKey(trialDir, person.case_id, (key) => {
+      const fingerprint = uploadFingerprint(key, digest);
+      return fingerprint === claim || uploads.includes(fingerprint);
+    })) {
+      throw new RuntimeError("This file is already being read or was copied for another person.", { code: "RUNNER_JOURNAL_FILE_OTHER_CASE" });
     }
   }
 }
@@ -155,14 +160,14 @@ export function pageHoldDigests(page, numericOrder) {
   return readingPageHoldDigests(page.text, units.map(({ text }) => text));
 }
 
-async function holdPage(trialDir, caseId, page, reason, dateOrder, key) {
+async function holdPage(trialDir, caseId, page, reason, dateOrder, key, check) {
   const digests = await readReadingHeldBack(trialDir, caseId);
   for (const digest of pageHoldDigests(page, dateOrder)) {
     if (!readingHoldCandidates(key, digest).some((candidate) => digests.has(candidate))) digests.set(readingHoldFingerprint(key, digest), reason);
   }
   invariant(digests.size <= 100_000, "JOURNAL_READING_HELD_BACK_FULL");
   await writePrivateTrialFile(path.join(clientJournalFolder(trialDir, caseId), READING_HELD_BACK_FILE),
-    JSON.stringify({ schema_version: 1, kind: "runner_reading_held_back", digests: Object.fromEntries(digests) }) + "\n");
+    JSON.stringify({ schema_version: 1, kind: "runner_reading_held_back", digests: Object.fromEntries(digests) }) + "\n", { check });
 }
 
 const markInstruction = "Return the source-reading-result as reading. In dying_mark list the zero-based indices of its exact_source_anchors that are words about dying, death, suicide, self-harm or not wanting to live. Use an empty list if none, or null if you could not make the mark. The mark is separate from the reading.";
@@ -273,11 +278,10 @@ export async function runJournalReading({ store, trialDir, caseId, reading, work
     async function rememberPending(page, reason, { alreadyHeld = false } = {}) {
       const item = ledger.get(page.pageNumber);
       if (item.reason === reason) return;
-      await commit(async (guard) => {
-        if (REFUSALS.has(reason) && !alreadyHeld) await holdPage(trialDir, caseId, page, reason, reading.date_order, signingKey);
-        guard();
-        await store.writeJsonObject({ objectId: pendingId(page.pageNumber, item.entries + 1), value: { sha256: page.sha256, reason }, signal });
-      });
+      if (REFUSALS.has(reason) && !alreadyHeld) {
+        await commit((guard) => holdPage(trialDir, caseId, page, reason, reading.date_order, signingKey, guard));
+      }
+      await store.writeJsonObject({ objectId: pendingId(page.pageNumber, item.entries + 1), value: { sha256: page.sha256, reason }, signal });
       item.reason = reason;
       item.entries += 1;
       report();
@@ -394,7 +398,7 @@ export async function runJournalReading({ store, trialDir, caseId, reading, work
         const id = n ? readingEvidenceId(n) : `reading-first:summary:${journalContentFingerprint(signingKey, "summary", JSON.stringify(value))}`;
         const kept = n ? { ...value, dying_mark: spansFor(last.mark, value.observation, last.page.text),
           model_anchors: last.modelAnchors, worker_receipt: last.receipt } : value;
-        await commit((guard) => writeReadingObject(store, id, kept, guard, signingKey, signal));
+        await writeReadingObject(store, id, kept, check, signingKey, signal);
         invariant(jsonSha(await readReadingObject(store, id)) === jsonSha(kept), "JOURNAL_READING_FIRST_SOURCE_PERSISTENCE_FAILED");
         if (n) {
           ledger.get(n).evidence = kept;
@@ -412,7 +416,7 @@ export async function runJournalReading({ store, trialDir, caseId, reading, work
     });
     await flushInvalid();
     if (result.status !== "SOURCE_SYNTHESIZED") return false;
-    await commit((guard) => writeReadingObject(store, READING_RECEIPTS, result.receipt_journal, guard, signingKey, signal));
+    await writeReadingObject(store, READING_RECEIPTS, result.receipt_journal, check, signingKey, signal);
     return true;
   });
 }
@@ -442,10 +446,15 @@ export async function verifyStoredReading(store, reading, key, check) {
       && dispositions[n - 1]?.read_result_sha256 === jsonSha(evidence.observation), "JOURNAL_READING_FIRST_SOURCE_PERSISTENCE_FAILED");
     observations.push({ ...evidence, private_reference });
   }
+  const uploadDigest = await readReadingUploadDigest(store, reading);
+  const shortenedPages = observations.filter((evidence) => observationWasShortened(evidence, evidence.private_reference)).length;
+  return { pages, observations, shortenedPages, uploadDigest };
+}
+
+export async function readReadingUploadDigest(store, reading) {
   const upload = await readReadingObject(store, READING_UPLOAD);
   invariant(upload?.token === reading.token && upload.source_sha256 === reading.source_sha256
     && typeof upload.upload_sha256 === "string" && /^[0-9a-f]{64}$/u.test(upload.upload_sha256),
   "JOURNAL_READING_FIRST_PAGE_BINDING_INVALID");
-  const shortenedPages = observations.filter((evidence) => observationWasShortened(evidence, evidence.private_reference)).length;
-  return { pages, observations, shortenedPages, uploadDigest: upload.upload_sha256 };
+  return upload.upload_sha256;
 }

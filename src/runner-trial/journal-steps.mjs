@@ -5,7 +5,8 @@ import { RuntimeError, ValidationError } from "../core/errors.mjs";
 import { PRIVATE_CASE_SCOPES, PRIVATE_JOURNAL_PURPOSES } from "../storage/private-case-access.mjs";
 import { readRunnerClients, runnerPeopleView } from "./clients.mjs";
 import { withTrialFolderLock } from "./folder-lock.mjs";
-import { createJournalReadingJobs, JOURNAL_WORKER_STILL_RUNNING_WORDS } from "./journal-reading-jobs.mjs";
+import { createJournalReadingJobs } from "./journal-reading-jobs.mjs";
+import { JOURNAL_SHUTDOWN_INCOMPLETE_WORDS, JOURNAL_WORKER_STILL_RUNNING_WORDS } from "./journal-work-status.mjs";
 import { createJournalPreviews } from "./journal-previews.mjs";
 import { addRunnerClientLocked, recordRunnerConsentLocked } from "./people.mjs";
 
@@ -23,8 +24,6 @@ import { addRunnerClientLocked, recordRunnerConsentLocked } from "./people.mjs";
 
 export const JOURNAL_STEP_LOCK_WAIT_MS = 10_000;
 const SWEEP_BACKOFF_MS = [125, 250, 500];
-
-export const JOURNAL_SHUTDOWN_INCOMPLETE_WORDS = "The runner stopped waiting for journal work to finish.";
 
 // A grant made in this process for one step and one case alone, with a random token only this process knows. Nothing of it is written.
 // The command's import and cold test use it as well (scripts/runner-trial-journal.mjs).
@@ -184,7 +183,7 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     return { caseAccessService: createStepAccess(grant.authorizationProvider), authContext: grant.authContext };
   };
   const previews = createJournalPreviews({ trialDir, ownCaseId, granted, admit, track, inQueue, inRollback, check, grantFor: journalStepGrant,
-    createStepAccess, parseFile, runCopy, readingBusy: (caseId) => readings.running(caseId), now: () => now().getTime() });
+    createStepAccess, parseFile, underLock, runCopy, readingBusy: (caseId) => readings.running(caseId), now: () => now().getTime() });
 
   const readings = createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, admitSweep, current, check, track, inQueue, inRollback, underLock,
     previews, accessFor, runReading, runCopy, workerForReading, subprocesses, now: () => now().getTime() });
@@ -265,11 +264,9 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
       let drained;
       const result = await underLock(async () => {
         const updated = await recordRunnerConsentLocked({ trialDir, ownCaseId, caseId, action, parts, words, revision: action === "confirm" ? revision : null, now });
-        if (action === "withdraw" && updated.changed) {
+        if (action === "withdraw" && parts.includes("journal") && updated.changed) {
           readings.withdraw(caseId);
-          if (parts.includes("journal")) {
-            previews.dropPreview(caseId, new RuntimeError("This person's journal consent was withdrawn.", { code: "RUNNER_JOURNAL_CONSENT" }));
-          }
+          previews.dropPreview(caseId, new RuntimeError("This person's journal consent was withdrawn.", { code: "RUNNER_JOURNAL_CONSENT" }));
           // Start the stop under the lock. Let cleanup take the folder lock
           // again before waiting for the stopped work.
           drained = stopAndDrain([...of(caseId).work], { caseId, kinds: ["journal", "preview"] });

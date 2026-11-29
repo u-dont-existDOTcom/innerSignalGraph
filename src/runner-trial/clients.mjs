@@ -78,11 +78,16 @@ function validateConsent(value, name, { words = false } = {}) {
 // touched the vault, the server case its copies come from.
 function validateJournalFields(journal, name, { version, tab }) {
   const fields = ["corpus_id", "consent", ...(version === 2 && tab ? ["tab_consent"] : [])];
-  const optional = ["source_sha256", ...(version === 2 ? ["uploads", "reading", "pending_corpus_id", "copy_counts"] : [])].filter((field) => Object.hasOwn(journal ?? {}, field));
+  const optional = ["source_sha256", ...(version === 2 ? ["uploads", "upload_claim", "reading", "pending_corpus_id", "copy_counts"] : [])].filter((field) => Object.hasOwn(journal ?? {}, field));
   exactKeys(journal, [...fields, ...optional], `${name}.journal`);
   if (Object.hasOwn(journal, "uploads") && (!Array.isArray(journal.uploads)
     || journal.uploads.some((digest) => typeof digest !== "string" || !DIGEST.test(digest))
     || new Set(journal.uploads).size !== journal.uploads.length)) invalid(`${name}'s journal upload digests are invalid.`);
+  if (Object.hasOwn(journal, "upload_claim")) {
+    const claim = journal.upload_claim;
+    exactKeys(claim, ["token", "fingerprint"], "The journal upload claim");
+    if (!READING_TOKEN.test(claim.token) || !DIGEST.test(claim.fingerprint)) invalid("The journal upload claim is invalid.");
+  }
   if (Object.hasOwn(journal, "source_sha256") && !/^[0-9a-f]{64}$/u.test(journal.source_sha256 ?? "")) invalid(`${name}'s journal source is invalid.`);
   if (journal.corpus_id !== null && (typeof journal.corpus_id !== "string" || !CORPUS_ID.test(journal.corpus_id))) invalid(`${name}'s journal corpus id is invalid.`);
   if (Object.hasOwn(journal, "pending_corpus_id") && (!UPLOAD_CORPUS_ID.test(journal.pending_corpus_id)
@@ -264,7 +269,7 @@ export async function writeRunnerClients(trialDir, value, { check = () => {}, on
     throw error;
   }
   await handle.close();
-  try { check(); await fs.rename(temporary, file); } catch (error) {
+  try { await check(); await fs.rename(temporary, file); } catch (error) {
     await fs.rm(temporary, { force: true });
     throw error;
   }
@@ -289,7 +294,7 @@ export async function forgetClientCopy(trialDir, caseId, { keepSource = false } 
   if (!found) return syncFolder(trialDir);
   const { journal } = found.entry;
   const tied = Object.hasOwn(journal, "source_sha256");
-  if (journal.corpus_id === null && !["uploads", "reading", "pending_corpus_id", "copy_counts"].some((field) => Object.hasOwn(journal, field)) && (keepSource || !tied)) return syncFolder(trialDir);
+  if (journal.corpus_id === null && !["uploads", "upload_claim", "reading", "pending_corpus_id", "copy_counts"].some((field) => Object.hasOwn(journal, field)) && (keepSource || !tied)) return syncFolder(trialDir);
   const cleared = { corpus_id: null, consent: journal.consent, ...(keepSource && tied ? { source_sha256: journal.source_sha256 } : {}) };
   if (found.kind === "own") list.own_journal = { case_id: caseId, ...cleared };
   else found.entry.journal = { ...cleared, tab_consent: journal.tab_consent };
@@ -453,7 +458,7 @@ export async function readQuestionsHeldBack(trialDir, caseId) {
 
 // Adds digests to a client's held-back passages, written whole or not at all (mode 0600) and made durable. The caller holds the folder's
 // lock, and the client's journal folder exists.
-export async function addQuestionsHeldBack(trialDir, caseId, digests) {
+export async function addQuestionsHeldBack(trialDir, caseId, digests, { check } = {}) {
   if (!Array.isArray(digests) || !digests.every((digest) => typeof digest === "string" && DIGEST.test(digest))) invalid("Held-back passages are digests.");
   const previous = await readQuestionsHeldBack(trialDir, caseId);
   const { ensureReadingKey, withReadingKey, questionsHoldFingerprint } = await import("./journal-reading.mjs");
@@ -474,7 +479,10 @@ export async function addQuestionsHeldBack(trialDir, caseId, digests) {
     throw error;
   }
   await handle.close();
-  try { await fs.rename(temporary, file); } catch (error) {
+  try {
+    await check?.();
+    await fs.rename(temporary, file);
+  } catch (error) {
     await fs.rm(temporary, { force: true });
     throw error;
   }

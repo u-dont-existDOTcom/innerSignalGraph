@@ -1,5 +1,4 @@
-import { JOURNAL_WORKER_STILL_RUNNING_WORDS } from "../runner-trial/journal-reading-jobs.mjs";
-import { JOURNAL_SHUTDOWN_INCOMPLETE_WORDS } from "../runner-trial/journal-steps.mjs";
+import { JOURNAL_SHUTDOWN_INCOMPLETE_WORDS, JOURNAL_WORKER_STILL_RUNNING_WORDS } from "../runner-trial/journal-work-status.mjs";
 import { loadConfig } from "../core/config.mjs";
 import { createProviders } from "../providers/factory.mjs";
 import { listenInnerSignalLoopback } from "../server/listen-loopback.mjs";

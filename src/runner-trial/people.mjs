@@ -34,7 +34,7 @@ export const validCaseKeys = (keys) => Boolean(keys) && typeof keys === "object"
 
 // Writes a file only its owner can read (mode 0600) whole or not at all: a new file beside it, synced, then renamed over it, and the
 // folder synced, so a power cut can't keep a newer client list beside older credentials.
-export async function writePrivateTrialFile(file, text) {
+export async function writePrivateTrialFile(file, text, { check, commit = (operation) => operation() } = {}) {
   const temporary = `${file}.${randomUUID()}.tmp`;
   const handle = await fsp.open(temporary, "wx", 0o600);
   try {
@@ -46,7 +46,12 @@ export async function writePrivateTrialFile(file, text) {
     throw error;
   }
   await handle.close();
-  try { await fsp.rename(temporary, file); } catch (error) {
+  try {
+    await commit(async () => {
+      await check?.();
+      await fsp.rename(temporary, file);
+    });
+  } catch (error) {
     await fsp.rm(temporary, { force: true });
     throw error;
   }
@@ -146,7 +151,9 @@ export async function recordRunnerConsentLocked({ trialDir, ownCaseId = null, ca
     const stands = record !== null && record.withdrawn_at === null;
     if (action === "withdraw") {
       if (!stands) continue;
-      journal[field] = { ...record, withdrawn_at: at };
+      const withdrawnAt = Date.parse(at) < Date.parse(record.confirmed_at) ? record.confirmed_at : at;
+      journal[field] = { ...record, withdrawn_at: withdrawnAt };
+      if (part === "journal") delete journal.upload_claim;
     } else if (part === "journal") {
       if (journalConsentCurrent({ journal }, { words: JOURNAL_CONSENT_WORDS_VERSION })) continue;
       journal.consent = { confirmed_at: nextConfirmation(record), withdrawn_at: null, words: JOURNAL_CONSENT_WORDS_VERSION };

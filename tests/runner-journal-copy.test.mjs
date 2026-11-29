@@ -1034,7 +1034,7 @@ test("once the vault has deleted a client's case, Delete is done: what can't be 
     await importClientJournal({ home, number: 1, sealedPath: await sealedFor(1) });
     assert.equal((await trial.coldTest(using())).passed, true);
     await fs.writeFile(logOf(clientOne), "{}\n", { mode: 0o600 });
-    assert.deepEqual((await fs.readdir(folder)).sort(), [COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, CLIENT_COPY_KEY_FILE].sort());
+    assert.deepEqual((await fs.readdir(folder)).sort(), [COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, CLIENT_COPY_KEY_FILE, "reading-key.json"].sort());
     const listed = await journalOf();
     assert.deepEqual(Object.keys(listed).sort(), ["consent", "corpus_id", "source_sha256", "tab_consent"]);
     return listed;
@@ -1566,6 +1566,7 @@ test("the cold test's workers are the trial's writer's for the consumer and its 
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 if (args.includes("--help")) { process.stdout.write("--print --model --effort --output-format --json-schema --tools --max-turns --no-session-persistence --permission-mode --no-chrome --safe-mode --strict-mcp-config --system-prompt-file --ephemeral --json --sandbox --skip-git-repo-check --config --output-schema --ignore-user-config --ignore-rules\\n"); process.exit(0); }
+if (args.join(" ") === "login status") { process.stderr.write("Logged in using ChatGPT\\n"); process.exit(0); }
 const packet = JSON.parse(fs.readFileSync(0, "utf8"));
 const after = (flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : null);
 const judge = Object.hasOwn(packet, "answerable");
