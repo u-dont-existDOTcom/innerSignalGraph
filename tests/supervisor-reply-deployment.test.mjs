@@ -357,9 +357,16 @@ test("Venice connector startup adds only the transport name to readiness and the
 
 test("an invalid supervisor transport stops connector startup in fixed words even with review off", async (t) => {
   const environment = await setup(t);
+  const journalRoot = "INNER_SIGNAL_JOURNAL_WORK_EXCHANGE_ROOT";
+  const originalJournalRoot = process.env[journalRoot];
+  process.env[journalRoot] = "synthetic-inherited-journal-root";
+  t.after(() => {
+    if (originalJournalRoot === undefined) delete process.env[journalRoot];
+    else process.env[journalRoot] = originalJournalRoot;
+  });
   const child = spawn(process.execPath, [path.join(repositoryRoot, "src/cli/private-case-mcp.mjs"), "--credentials", environment.credentialsPath, "--port", "0"], {
     cwd: repositoryRoot,
-    env: { ...process.env, [SETTING]: "false", [TRANSPORT_SETTING]: "synthetic-invalid-private-setting" },
+    env: { [SETTING]: "false", [TRANSPORT_SETTING]: "synthetic-invalid-private-setting" },
     timeout: 5_000,
     stdio: ["ignore", "pipe", "pipe"]
   });

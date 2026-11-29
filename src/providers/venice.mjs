@@ -12,18 +12,6 @@ function extractText(content) {
     .trim();
 }
 
-// An upstream error can echo request fields, including a string as it appeared in JSON.
-function redactRequestFields(text, fields) {
-  if (typeof text !== "string") return undefined;
-  const spellings = fields.filter((field) => typeof field === "string" && field)
-    .flatMap((field) => [field, JSON.stringify(field).slice(1, -1)])
-    .sort((a, b) => b.length - a.length);
-  for (const spelling of spellings) {
-    text = text.replaceAll(spelling, "[redacted]");
-  }
-  return text;
-}
-
 export class VeniceProvider {
   constructor({ apiKey, model, timeoutMs = 180000, maxOutputTokens = 12000, cacheSystemPrompt = false, requestBudget } = {}) {
     this.id = "venice";
@@ -54,14 +42,13 @@ export class VeniceProvider {
         enable_x_search: false
       }
     });
-    const fields = [this.apiKey, user, system];
     if (this.requestBudget) {
-      return this.requestBudget(this.model, body, this.maxOutputTokens, (recordReceipt) => this.#generate(body, fields, recordReceipt));
+      return this.requestBudget(this.model, body, this.maxOutputTokens, (recordReceipt) => this.#generate(body, recordReceipt));
     }
-    return this.#generate(body, fields);
+    return this.#generate(body);
   }
 
-  async #generate(body, fields, recordReceipt) {
+  async #generate(body, recordReceipt) {
     const response = await fetch("https://api.venice.ai/api/v1/chat/completions", {
       method: "POST",
       headers: {
@@ -75,29 +62,24 @@ export class VeniceProvider {
       throw new ProviderError("Venice request failed.");
     });
 
-    const requestId = response.headers.get("request-id") ?? response.headers.get("x-request-id") ?? undefined;
     const payload = await response.json().catch(() => null);
-    if (recordReceipt && response.status === 200) recordReceipt({ usage: payload?.usage, cost: payload?.cost });
     if (!response.ok) {
-      const error = payload?.error;
-      if (recordReceipt && UNBILLED_STATUSES.has(response.status) && typeof error === "string") recordReceipt({ unbilled: true });
+      if (recordReceipt && UNBILLED_STATUSES.has(response.status) && typeof payload?.error === "string") recordReceipt({ unbilled: true });
       throw new ProviderError(`Venice returned HTTP ${response.status}.`, {
-        ...(response.status === 402 ? { code: "VENICE_BALANCE_EXHAUSTED" } : {}),
-        details: { requestId: redactRequestFields(requestId, fields), status: response.status, error: redactRequestFields(error, fields) }
+        code: response.status === 402 ? "VENICE_BALANCE_EXHAUSTED" : "VENICE_HTTP_ERROR",
+        details: { status: response.status }
       });
     }
+    if (recordReceipt && response.status === 200) recordReceipt({ usage: payload?.usage, cost: payload?.cost });
     const choice = payload?.choices?.[0];
     if (choice?.finish_reason === "content_filter") {
-      throw new ProviderError("Venice refused the request.", {
-        details: { requestId: redactRequestFields(requestId, fields), responseId: redactRequestFields(payload.id, fields), stopReason: choice.finish_reason }
-      });
+      throw new ProviderError("Venice refused the request.");
     }
     const text = extractText(choice?.message?.content);
     if (!text) {
-      throw new ProviderError("Venice returned no text.", {
-        details: { requestId: redactRequestFields(requestId, fields), responseId: redactRequestFields(payload?.id, fields) }
-      });
+      throw new ProviderError("Venice returned no text.");
     }
+    const requestId = response.headers.get("request-id") ?? response.headers.get("x-request-id") ?? undefined;
     return { provider: this.id, model: this.model, text, requestId, responseId: payload.id, usage: payload.usage };
   }
 }

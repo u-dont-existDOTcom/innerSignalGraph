@@ -15,7 +15,7 @@ export function veniceMaximumCallCostUsd(model, body, maxOutputTokens) {
 }
 
 function veniceUsageCostUsd(model, usage) {
-  const { prompt_tokens: prompt, completion_tokens: completion, prompt_tokens_details: details } = usage ?? {};
+  const { prompt_tokens: prompt, completion_tokens: completion, total_tokens: total, prompt_tokens_details: details } = usage ?? {};
   if (details != null && (typeof details !== "object" || Array.isArray(details))) return null;
   const {
     cached_tokens: cached = 0,
@@ -23,8 +23,10 @@ function veniceUsageCostUsd(model, usage) {
     cache_creation_1h_input_tokens: write1hTokens = 0
   } = details ?? {};
   const split = write5mTokens + write1hTokens;
-  const { cache_write_tokens: alias = split, cache_creation_input_tokens: written = alias } = details ?? {};
+  const { cache_write_tokens: alias, cache_creation_input_tokens: written = alias === undefined ? split : alias } = details ?? {};
   if (![prompt, completion, cached, written, write5mTokens, write1hTokens].every(isTokenCount)) return null;
+  if (alias !== undefined && alias !== written) return null;
+  if (total !== undefined && total !== prompt + completion) return null;
   if (written < split || prompt - cached < written) return null;
 
   // Tokens outside the reported TTL split are charged at the highest write rate.

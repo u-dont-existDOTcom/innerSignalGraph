@@ -32,6 +32,7 @@ const ANTHROPIC_ONLY = Object.freeze(["anthropic"]);
 const VENICE_PRICING = Object.freeze({ hasPrice: hasVenicePrice, maximumCallCostUsd: veniceMaximumCallCostUsd, callCostUsd: veniceCallCostUsd });
 const DEFAULT_INVOCATION_ATTEMPTS = 2;
 const hasKey = (value) => typeof value === "string" && value.trim() !== "";
+const hasVeniceKey = (value) => hasKey(value) && value === value.trim() && !/\p{Cc}/u.test(value);
 
 export function supervisorRepliesEnabled(environment = process.env) {
   const reading = readOnOffSetting(environment[SUPERVISOR_REPLY_SETTING]);
@@ -47,17 +48,14 @@ export async function buildSupervisorReviewRuntime({ environment = process.env, 
   if (!REAL_MODES.includes(environment.INNER_SIGNAL_MODE)) return unavailable("NO_PROVIDER_MODE");
   const api = environment.INNER_SIGNAL_MODE === "api";
   const venice = api && transport === "venice";
-  if (api && !hasKey(venice ? environment.VENICE_API_KEY : environment.ANTHROPIC_API_KEY)) return unavailable("BAD_CONFIG");
+  if (api && !(venice ? hasVeniceKey(environment.VENICE_API_KEY) : hasKey(environment.ANTHROPIC_API_KEY))) return unavailable("BAD_CONFIG");
   const anthropicOnly = api && !hasKey(environment.OPENAI_API_KEY);
   try {
     const loadConfig = loadConfigFn ?? (await import("../core/config.mjs")).loadConfig;
     const createProviders = createProvidersFn ?? (await import("../providers/factory.mjs")).createProviders;
     const { createPrivateTherapyModelRuntime } = await import("../supervisor/private-therapy-model-runtime.mjs");
-    const config = loadConfig({}, {
-      environment,
-      ...(anthropicOnly ? { providers: ANTHROPIC_ONLY } : {}),
-      ...(venice ? { supervisorReview: true } : {})
-    });
+    const configProviders = venice ? (anthropicOnly ? [] : ["openai"]) : (anthropicOnly ? ANTHROPIC_ONLY : undefined);
+    const config = loadConfig({}, { environment, providers: configProviders });
     let file;
     let spendLedger;
     let providerOptions;

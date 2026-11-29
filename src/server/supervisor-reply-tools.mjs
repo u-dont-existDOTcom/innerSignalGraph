@@ -143,9 +143,9 @@ const REFUSALS = Object.freeze({
 });
 const REASON_WORD = /^[a-z_]{1,60}$/u;
 
-// The default description and refusal keep their Anthropic wording.
+// Use the chosen transport in the fixed tool descriptions and refusals.
 function withReviewTransport(text, transport) {
-  return transport === "venice" ? text.replace("an Anthropic one", "a Venice one").replace("the Anthropic key", "the Venice key") : text;
+  return transport === "venice" ? text.replace("an Anthropic", "a Venice").replace("the Anthropic", "the Venice") : text;
 }
 
 const BACKEND_DRAFTS_NEED_OPENAI_KEY = Object.freeze({
@@ -153,13 +153,13 @@ const BACKEND_DRAFTS_NEED_OPENAI_KEY = Object.freeze({
   reasons: Object.freeze(["backend_drafts_need_openai_key"])
 });
 
-function refusalFor(error) {
+function refusalFor(error, transport) {
   const message = Object.hasOwn(REFUSALS, error?.code) ? REFUSALS[error.code] : null;
   if (message === null) return null;
   const reasons = Array.isArray(error.details?.reasons) && error.details.reasons.every((reason) => typeof reason === "string" && REASON_WORD.test(reason))
     ? { reasons: [...error.details.reasons] }
     : undefined;
-  return toolError(error.code === "VALIDATION_ERROR" ? "REPLY_DRAFT_REQUEST_INVALID" : error.code, message, reasons);
+  return toolError(error.code === "VALIDATION_ERROR" ? "REPLY_DRAFT_REQUEST_INVALID" : error.code, withReviewTransport(message, transport), reasons);
 }
 
 // Property segments are fixed tokens, never names the caller supplied; only array positions are kept.
@@ -212,10 +212,11 @@ export function createSupervisorReplyTools({ draftAccess, drafts, runner, isClos
       return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", "InnerSignal cannot review a draft because an Anthropic model used for review has no price. Nothing was approved.", { reasons: ["NO_PRICE_FOR_MODEL"] });
     }
     if (reviewUnavailableReason === "SUPERVISOR_SPEND_LEDGER_BUSY") {
-      return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", "InnerSignal cannot review a draft because another process holds the spending ledger. Nothing was approved.", { reasons: ["SUPERVISOR_SPEND_LEDGER_BUSY"] });
+      const ledger = reviewTransport === "venice" ? "Venice spending ledger" : "spending ledger";
+      return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", `InnerSignal cannot review a draft because another process holds the ${ledger}. Nothing was approved.`, { reasons: ["SUPERVISOR_SPEND_LEDGER_BUSY"] });
     }
     if (reviewUnavailableReason === "SUPERVISOR_SPEND_LEDGER_UNREADABLE") {
-      return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", REFUSALS[reviewUnavailableReason], { reasons: [reviewUnavailableReason] });
+      return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", withReviewTransport(REFUSALS[reviewUnavailableReason], reviewTransport), { reasons: [reviewUnavailableReason] });
     }
     return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", REFUSALS.SUPERVISOR_REVIEW_UNAVAILABLE);
   };
@@ -401,7 +402,7 @@ export function createSupervisorReplyTools({ draftAccess, drafts, runner, isClos
       try {
         return await handlers[name](args, authContext);
       } catch (error) {
-        const refusal = refusalFor(error);
+        const refusal = refusalFor(error, reviewTransport);
         if (refusal) return refusal;
         throw error;
       }
