@@ -20,6 +20,7 @@ const SETTING = "INNER_SIGNAL_MCP_SUPERVISOR_DRAFTS";
 const CAP_SETTING = "INNER_SIGNAL_SUPERVISOR_DAILY_CAP_USD";
 const MONTHLY_CAP_SETTING = "INNER_SIGNAL_SUPERVISOR_MONTHLY_CAP_USD";
 const SPEND_SETTING = "INNER_SIGNAL_SUPERVISOR_SPEND_FILE";
+const TRANSPORT_SETTING = "INNER_SIGNAL_SUPERVISOR_TRANSPORT";
 const API_SETTINGS = Object.freeze({
   INNER_SIGNAL_MODE: "api",
   OPENAI_API_KEY: "synthetic-openai-key-not-real",
@@ -29,7 +30,7 @@ const API_SETTINGS = Object.freeze({
 });
 // Settings the tests control; anything else in the developer's shell is passed through untouched.
 const CONTROLLED = ["INNER_SIGNAL_MODE", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ACKNOWLEDGE_PROVIDER_RETENTION", "PRIVATE_RUNTIME_INVOCATION_ATTEMPTS", SETTING,
-  "ANTHROPIC_MODEL", "RESPONSE_RENDERER_MODEL", CAP_SETTING, MONTHLY_CAP_SETTING, SPEND_SETTING,
+  "ANTHROPIC_MODEL", "RESPONSE_RENDERER_MODEL", CAP_SETTING, MONTHLY_CAP_SETTING, SPEND_SETTING, TRANSPORT_SETTING, "VENICE_API_KEY",
   "INNER_SIGNAL_JOURNAL_WORK_EXCHANGE_ROOT", "INNER_SIGNAL_JOURNAL_WORK_EXCHANGE_SECRET_BASE64", "INNER_SIGNAL_JOURNAL_WORK_EXCHANGE_SECRET_FILE", "INNER_SIGNAL_JOURNAL_WORK_CASE_ID"];
 const sha256Hex = (value) => createHash("sha256").update(value).digest("hex");
 const INITIALIZE = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "synthetic", version: "1" } };
@@ -337,6 +338,39 @@ test("with the setting on and the model configured the review is available, and 
   await run.stop();
   assert.equal(run.stdout(), `${JSON.stringify(run.ready)}\n`);
   for (const secret of [API_SETTINGS.OPENAI_API_KEY, API_SETTINGS.ANTHROPIC_API_KEY]) assert.ok(!run.stderr().includes(secret), "no provider key reaches the log");
+});
+
+test("Venice connector startup adds only the transport name to readiness and the review event", async (t) => {
+  const environment = await setup(t);
+  const settings = { [SETTING]: "true", ...API_SETTINGS };
+  const baseline = await start(t, environment, { settings });
+  await baseline.stop();
+  const key = "synthetic-venice-key-not-real";
+  const run = await start(t, environment, { settings: {
+    ...settings, ANTHROPIC_API_KEY: "", [TRANSPORT_SETTING]: "venice", VENICE_API_KEY: key
+  } });
+  assert.deepEqual(run.ready, { ...baseline.ready, mcpUrl: run.url, supervisorTransport: "venice" });
+  assert.deepEqual(reviewEvents(run), [{ ...reviewEvents(baseline)[0], transport: "venice" }]);
+  await run.stop();
+  assert.doesNotMatch(run.stdout() + run.stderr(), /synthetic-venice-key-not-real/u);
+});
+
+test("an invalid supervisor transport stops connector startup in fixed words even with review off", async (t) => {
+  const environment = await setup(t);
+  const child = spawn(process.execPath, [path.join(repositoryRoot, "src/cli/private-case-mcp.mjs"), "--credentials", environment.credentialsPath, "--port", "0"], {
+    cwd: repositoryRoot,
+    env: { ...process.env, [SETTING]: "false", [TRANSPORT_SETTING]: "synthetic-invalid-private-setting" },
+    timeout: 5_000,
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  t.after(() => child.kill("SIGTERM"));
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  assert.equal(await new Promise((resolve) => child.once("close", resolve)), 1);
+  assert.equal(stdout, "");
+  assert.equal(stderr, `${TRANSPORT_SETTING} must be anthropic or venice.\n`);
 });
 
 test("with the setting on and only an Anthropic key, the connector reviews a draft someone else wrote and says it cannot write one itself", async (t) => {

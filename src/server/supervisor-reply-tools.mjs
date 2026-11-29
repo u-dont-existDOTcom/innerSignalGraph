@@ -137,12 +137,17 @@ const REFUSALS = Object.freeze({
   SUPERVISOR_DAILY_CAP_REACHED: "InnerSignal cannot review a draft right now because the Anthropic daily spending cap was reached. Nothing was approved.",
   SUPERVISOR_SPEND_LEDGER_UNREADABLE: "InnerSignal cannot review a draft right now because the Anthropic spending ledger is unusable. Nothing was approved.",
   SUPERVISOR_SPEND_ABOVE_HOLD: "InnerSignal cannot review a draft right now because an Anthropic receipt exceeded its spending hold. Nothing was approved.",
+  VENICE_BALANCE_EXHAUSTED: "InnerSignal cannot review a draft right now because the review's daily Venice credit is used up. Nothing was approved.",
   SUPERVISOR_REVIEW_BUSY: "InnerSignal is reviewing other drafts right now. Nothing was approved; try again shortly.",
   VALIDATION_ERROR: "The request was rejected as invalid, for example because a text is blank."
 });
 const REASON_WORD = /^[a-z_]{1,60}$/u;
 
-// Said when a deployment can review a draft but cannot write one: it has the Anthropic key (the reviewer's) and not the OpenAI key.
+// The default description and refusal keep their Anthropic wording.
+function withReviewTransport(text, transport) {
+  return transport === "venice" ? text.replace("an Anthropic one", "a Venice one").replace("the Anthropic key", "the Venice key") : text;
+}
+
 const BACKEND_DRAFTS_NEED_OPENAI_KEY = Object.freeze({
   message: "InnerSignal can write a draft itself only on a deployment that has an OpenAI key as well as an Anthropic one, and this deployment does not. Nothing was stored or approved. Submit the draft you wrote with source external_draft and InnerSignal will review it.",
   reasons: Object.freeze(["backend_drafts_need_openai_key"])
@@ -198,7 +203,7 @@ function exportText(exported) {
 // submitting says plainly that review is unavailable and stores nothing. `backendDraftsAvailable` is whether InnerSignal can also
 // write a draft itself (it follows `reviewAvailable` unless a host says otherwise); without it a `backend_produced` request is
 // refused the same way, before anything is stored, and a draft someone else wrote is still reviewed.
-export function createSupervisorReplyTools({ draftAccess, drafts, runner, isClosing = () => false, reviewAvailable = false, backendDraftsAvailable = reviewAvailable, reviewUnavailableReason } = {}) {
+export function createSupervisorReplyTools({ draftAccess, drafts, runner, isClosing = () => false, reviewAvailable = false, backendDraftsAvailable = reviewAvailable, reviewUnavailableReason, reviewTransport } = {}) {
   if (!draftAccess || typeof draftAccess.authorize !== "function") throw new TypeError("draftAccess from the access service is required.");
   if (!drafts || typeof drafts.submitCandidateForReview !== "function" || typeof drafts.getReviewStatus !== "function") throw new TypeError("A supervisor draft service is required.");
   if (!runner || typeof runner.run !== "function" || typeof runner.watch !== "function") throw new TypeError("A supervisor review runner is required.");
@@ -286,7 +291,8 @@ export function createSupervisorReplyTools({ draftAccess, drafts, runner, isClos
       const ticket = await draftAccess.authorize(caseId, authContext);
       if (!reviewAvailable) return unavailable();
       if (args.source === "backend_produced" && !backendDraftsAvailable) {
-        return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", BACKEND_DRAFTS_NEED_OPENAI_KEY.message, { reasons: [...BACKEND_DRAFTS_NEED_OPENAI_KEY.reasons] });
+        const message = withReviewTransport(BACKEND_DRAFTS_NEED_OPENAI_KEY.message, reviewTransport);
+        return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", message, { reasons: [...BACKEND_DRAFTS_NEED_OPENAI_KEY.reasons] });
       }
       const operationKey = supervisorOperationKeyForIdempotencyKey(caseId, args.idempotency_key);
       // An identical request that arrives while its review runs joins it. Any difference makes a separate job, which the draft
@@ -379,7 +385,11 @@ export function createSupervisorReplyTools({ draftAccess, drafts, runner, isClos
 
   return Object.freeze({
     names: new Set(SUPERVISOR_REPLY_TOOL_DEFINITIONS.map((tool) => tool.name)),
-    definitions: SUPERVISOR_REPLY_TOOL_DEFINITIONS,
+    definitions: reviewTransport === "venice"
+      ? Object.freeze(SUPERVISOR_REPLY_TOOL_DEFINITIONS.map((tool) => tool.name === "submit_reply_draft"
+        ? Object.freeze({ ...tool, description: withReviewTransport(tool.description, reviewTransport) })
+        : tool))
+      : SUPERVISOR_REPLY_TOOL_DEFINITIONS,
     scopes: (name) => (Object.hasOwn(handlers, name) ? [PRIVATE_CASE_SCOPES.SUPERVISOR_DRAFT] : []),
     instructions: SUPERVISOR_REPLY_INSTRUCTIONS,
     reviewAvailable: reviewAvailable === true,

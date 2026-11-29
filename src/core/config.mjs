@@ -45,9 +45,18 @@ function nonBlankEnv(environment, name, fallback) {
   return value == null || value.trim() === "" ? fallback : value.trim();
 }
 
+export function readSupervisorTransport(environment = process.env) {
+  const transport = environment.INNER_SIGNAL_SUPERVISOR_TRANSPORT ?? "anthropic";
+  if (transport !== "anthropic" && transport !== "venice") {
+    throw new RuntimeError("INNER_SIGNAL_SUPERVISOR_TRANSPORT must be anthropic or venice.", { code: "BAD_SUPERVISOR_TRANSPORT" });
+  }
+  return transport;
+}
+
 // `providers` names the model providers the caller will use (both by default): API mode needs only their keys, and the
 // Fable gate applies only when Claude is among them, so a run that uses one provider isn't stopped by the other's setup.
-export function loadConfig(overrides = {}, { providers = ["openai", "anthropic"], environment = process.env } = {}) {
+export function loadConfig(overrides = {}, { providers = ["openai", "anthropic"], environment = process.env, supervisorReview = false } = {}) {
+  const supervisorTransport = readSupervisorTransport(environment);
   const resolvedMode = overrides.mode ?? environment.INNER_SIGNAL_MODE ?? "mock";
   const config = {
     mode: resolvedMode,
@@ -196,7 +205,13 @@ export function loadConfig(overrides = {}, { providers = ["openai", "anthropic"]
   }
   if (config.mode === "api") {
     if (providers.includes("openai") && !config.openaiApiKey) throw new RuntimeError("OPENAI_API_KEY is required in api mode.", { code: "BAD_CONFIG" });
-    if (providers.includes("anthropic") && !config.anthropicApiKey) throw new RuntimeError("ANTHROPIC_API_KEY is required in api mode.", { code: "BAD_CONFIG" });
+    if (providers.includes("anthropic")) {
+      if (supervisorReview && supervisorTransport === "venice") {
+        if (!nonBlankEnv(environment, "VENICE_API_KEY", null)) throw new RuntimeError("VENICE_API_KEY is required in api mode.", { code: "BAD_CONFIG" });
+      } else if (!config.anthropicApiKey) {
+        throw new RuntimeError("ANTHROPIC_API_KEY is required in api mode.", { code: "BAD_CONFIG" });
+      }
+    }
     if (!config.acknowledgeProviderRetention) {
       throw new RuntimeError(
         "API mode requires ACKNOWLEDGE_PROVIDER_RETENTION=true after reviewing both providers’ current retention terms.",

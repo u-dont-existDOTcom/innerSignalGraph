@@ -1,6 +1,7 @@
 import path from "node:path";
 import { OpenAIProvider } from "./openai.mjs";
 import { AnthropicProvider } from "./anthropic.mjs";
+import { VeniceProvider } from "./venice.mjs";
 import { CodexCliProvider } from "./codex-cli.mjs";
 import { ClaudeCliProvider } from "./claude-cli.mjs";
 import { MockProvider } from "./mock.mjs";
@@ -10,7 +11,7 @@ import { projectRoot } from "../core/config.mjs";
 // one provider, so a deployment that holds only Anthropic's key builds only the Anthropic providers: no provider is ever made
 // with a key it was not given, and the one that was not built is missing from the result rather than present and unusable.
 // `mock` and `cli` hold no keys, so they build both whatever is named.
-export function createProviders(config, { fixturePath, providers = ["openai", "anthropic"], anthropicOptions, cliEnvironment } = {}) {
+export function createProviders(config, { fixturePath, providers = ["openai", "anthropic"], anthropicOptions, veniceOptions, cliEnvironment } = {}) {
   if (config.mode === "mock") {
     const resolvedFixture = fixturePath ?? path.join(projectRoot, "fixtures/mock-responses/A001.json");
     return {
@@ -62,15 +63,18 @@ export function createProviders(config, { fixturePath, providers = ["openai", "a
     });
   }
   if (providers.includes("anthropic")) {
+    // The reply-draft connector can explicitly route the Claude slots through Venice.
+    const Provider = veniceOptions ? VeniceProvider : AnthropicProvider;
+    const routeOptions = veniceOptions ?? anthropicOptions;
     const options = {
-      apiKey: config.anthropicApiKey,
+      apiKey: veniceOptions ? veniceOptions.apiKey : config.anthropicApiKey,
       timeoutMs: config.requestTimeoutMs,
       maxOutputTokens: config.maxOutputTokens,
-      cacheSystemPrompt: anthropicOptions?.cacheSystemPrompt,
-      requestBudget: anthropicOptions?.requestBudget
+      cacheSystemPrompt: routeOptions?.cacheSystemPrompt,
+      requestBudget: routeOptions?.requestBudget
     };
-    built.anthropic = new AnthropicProvider({ ...options, model: config.anthropicModel });
-    built.renderer = new AnthropicProvider({
+    built.anthropic = new Provider({ ...options, model: config.anthropicModel });
+    built.renderer = new Provider({
       ...options,
       model: config.responseRendererModel || config.anthropicModel
     });

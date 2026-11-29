@@ -21,7 +21,7 @@ import { RuntimeError, ValidationError } from "../core/errors.mjs";
 // The work a job does is whatever the caller passes; this module takes no part in what a review decides.
 
 export const SUPERVISOR_REVIEW_BUSY = "SUPERVISOR_REVIEW_BUSY";
-const COOLDOWN_CODES = Object.freeze(["SUPERVISOR_REVIEW_UNAVAILABLE", "PRIVATE_INFERENCE_ISOLATION_UNAVAILABLE"]);
+const COOLDOWN_CODES = Object.freeze(["SUPERVISOR_REVIEW_UNAVAILABLE", "PRIVATE_INFERENCE_ISOLATION_UNAVAILABLE", "VENICE_BALANCE_EXHAUSTED"]);
 
 export function createSupervisorReviewRunner({
   concurrency = 2,

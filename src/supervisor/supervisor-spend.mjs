@@ -112,7 +112,10 @@ function spendForDay(day, disk, remembered) {
   };
 }
 
-export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, now = Date.now }) {
+export function createSupervisorSpendLedger({
+  file, dailyCapUsd, monthlyCapUsd, now = Date.now,
+  hasPrice = hasAnthropicPrice, maximumCallCostUsd = anthropicMaximumCallCostUsd, callCostUsd = anthropicCallCostUsd
+}) {
   let tail = Promise.resolve();
   let closing = false;
   const blockedDays = new Set();
@@ -193,8 +196,8 @@ export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, 
   }
 
   async function runRequest(model, body, maxOutputTokens, request) {
-    if (!hasAnthropicPrice(model)) throw new RuntimeError("This model has no supervisor review price.", { code: "NO_PRICE_FOR_MODEL" });
-    const maximumCost = anthropicMaximumCallCostUsd(model, body, maxOutputTokens);
+    if (!hasPrice(model)) throw new RuntimeError("This model has no supervisor review price.", { code: "NO_PRICE_FOR_MODEL" });
+    const maximumCost = maximumCallCostUsd(model, body, maxOutputTokens);
     if (maximumCost === null) throw capReached();
     const holdUnits = Math.round(maximumCost * UNITS_PER_USD);
     let hold;
@@ -213,7 +216,7 @@ export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, 
     try {
       return await request((value) => { receipt = value; });
     } finally {
-      const cost = receipt?.unbilled === true ? 0 : anthropicCallCostUsd(model, receipt?.usage);
+      const cost = receipt?.unbilled === true ? 0 : callCostUsd(model, receipt?.usage, receipt?.cost);
       if (cost !== null) {
         const units = Math.round(cost * UNITS_PER_USD);
         const aboveHold = units > hold.units;

@@ -239,6 +239,7 @@ export async function makeReplyEnvironment(t, {
   rootDir: existingRoot = null,
   accounts = ACCOUNTS,
   cases = [CASE_ID, OTHER_CASE_ID],
+  startListener = true,
   ...connectorOptions
 } = {}) {
   const rootDir = existingRoot ?? await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-reply-"));
@@ -276,7 +277,7 @@ export async function makeReplyEnvironment(t, {
   });
   t.after(() => store.close());
   if (!existingRoot) for (const caseId of cases) await seedReplyCase(store, caseId);
-  const connector = await buildReplyConnector(t, { access, ...connectorOptions });
+  const connector = startListener ? await buildReplyConnector(t, { access, ...connectorOptions }) : {};
   return {
     rootDir,
     access,

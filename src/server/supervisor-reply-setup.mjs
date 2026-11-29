@@ -1,7 +1,9 @@
 import path from "node:path";
+import { readSupervisorTransport } from "../core/config.mjs";
 import { readOnOffSetting } from "../core/on-off-setting.mjs";
 import { acquireFileWriterLock } from "../storage/shared-case-coordinator.mjs";
 import { hasAnthropicPrice } from "../providers/anthropic-prices.mjs";
+import { hasVenicePrice, veniceCallCostUsd, veniceMaximumCallCostUsd } from "../providers/venice-prices.mjs";
 import { createPrivateSupervisorDraftService } from "../supervisor/private-supervisor-draft.mjs";
 import { createSupervisorReviewRunner } from "../supervisor/private-supervisor-review-runner.mjs";
 import { assertRegularSpendFile, createSupervisorSpendLedger, readSupervisorDailyCap, readSupervisorMonthlyCap, SUPERVISOR_SPEND_FILENAME } from "../supervisor/supervisor-spend.mjs";
@@ -18,17 +20,16 @@ import { createSupervisorReplyTools } from "./supervisor-reply-tools.mjs";
 // draft elsewhere could take its place without a change to the tools.
 //
 // Which keys a review needs. The independent reviewer, and the repair of a draft that fails its review, are Anthropic's models, so
-// a draft someone else wrote is reviewed with an Anthropic key alone. A draft that InnerSignal writes itself (`backend_produced`)
-// also runs the therapy pipeline, whose reviewed and deeper tiers call OpenAI, so it needs the OpenAI key too. In `api` mode with
-// only an Anthropic key, only the Anthropic providers are built and writing a draft is refused up front; with only an OpenAI key
-// there is no reviewer and the review stays unavailable; with both keys nothing differs. No OpenAI provider is ever built from a
-// key that was not given.
+// a draft someone else wrote needs only the key for the chosen Claude transport. A draft that InnerSignal writes itself
+// (`backend_produced`) also runs the therapy pipeline, whose reviewed and deeper tiers call OpenAI. It requires the OpenAI key
+// up front, and the factory only builds an OpenAI provider when that key is present.
 //
 // The model runtime, provider factory and model configuration load only when the tools are on and a real mode is set.
 
 export const SUPERVISOR_REPLY_SETTING = "INNER_SIGNAL_MCP_SUPERVISOR_DRAFTS";
 const REAL_MODES = Object.freeze(["api", "cli"]);
 const ANTHROPIC_ONLY = Object.freeze(["anthropic"]);
+const VENICE_PRICING = Object.freeze({ hasPrice: hasVenicePrice, maximumCallCostUsd: veniceMaximumCallCostUsd, callCostUsd: veniceCallCostUsd });
 const DEFAULT_INVOCATION_ATTEMPTS = 2;
 const hasKey = (value) => typeof value === "string" && value.trim() !== "";
 
@@ -42,30 +43,39 @@ export function supervisorRepliesEnabled(environment = process.env) {
 // says whether InnerSignal can also write a draft itself, which needs the OpenAI providers as well.
 export async function buildSupervisorReviewRuntime({ environment = process.env, source, privateRoot, dailyCapUsd = readSupervisorDailyCap(environment), monthlyCapUsd = readSupervisorMonthlyCap(environment), loadConfigFn = null, createProvidersFn = null } = {}) {
   const unavailable = (reason) => ({ runtime: null, reason, backendDrafts: false, maximumInvocationAttempts: DEFAULT_INVOCATION_ATTEMPTS });
+  const transport = readSupervisorTransport(environment);
   if (!REAL_MODES.includes(environment.INNER_SIGNAL_MODE)) return unavailable("NO_PROVIDER_MODE");
   const api = environment.INNER_SIGNAL_MODE === "api";
-  if (api && !hasKey(environment.ANTHROPIC_API_KEY)) return unavailable("BAD_CONFIG");
+  const venice = api && transport === "venice";
+  if (api && !hasKey(venice ? environment.VENICE_API_KEY : environment.ANTHROPIC_API_KEY)) return unavailable("BAD_CONFIG");
   const anthropicOnly = api && !hasKey(environment.OPENAI_API_KEY);
   try {
     const loadConfig = loadConfigFn ?? (await import("../core/config.mjs")).loadConfig;
     const createProviders = createProvidersFn ?? (await import("../providers/factory.mjs")).createProviders;
     const { createPrivateTherapyModelRuntime } = await import("../supervisor/private-therapy-model-runtime.mjs");
-    const config = loadConfig({}, { environment, ...(anthropicOnly ? { providers: ANTHROPIC_ONLY } : {}) });
+    const config = loadConfig({}, {
+      environment,
+      ...(anthropicOnly ? { providers: ANTHROPIC_ONLY } : {}),
+      ...(venice ? { supervisorReview: true } : {})
+    });
     let file;
     let spendLedger;
     let providerOptions;
     if (api) {
-      if (![config.anthropicModel, config.responseRendererModel || config.anthropicModel].every(hasAnthropicPrice)) return unavailable("NO_PRICE_FOR_MODEL");
+      const hasPrice = venice ? hasVenicePrice : hasAnthropicPrice;
+      if (![config.anthropicModel, config.responseRendererModel || config.anthropicModel].every(hasPrice)) return unavailable("NO_PRICE_FOR_MODEL");
       file = path.resolve(environment.INNER_SIGNAL_SUPERVISOR_SPEND_FILE ?? path.join(privateRoot, SUPERVISOR_SPEND_FILENAME));
-      spendLedger = createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd });
+      spendLedger = createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, ...(venice ? VENICE_PRICING : {}) });
+      const routeOptions = { cacheSystemPrompt: true, requestBudget: spendLedger.requestBudget };
       providerOptions = {
         ...(anthropicOnly ? { providers: ANTHROPIC_ONLY } : {}),
-        anthropicOptions: { cacheSystemPrompt: true, requestBudget: spendLedger.requestBudget }
+        ...(venice ? { veniceOptions: { ...routeOptions, apiKey: environment.VENICE_API_KEY } } : { anthropicOptions: routeOptions })
       };
     } else {
       const cliEnvironment = { ...environment };
       delete cliEnvironment.ANTHROPIC_API_KEY;
       delete cliEnvironment.ANTHROPIC_AUTH_TOKEN;
+      delete cliEnvironment.VENICE_API_KEY;
       providerOptions = { cliEnvironment };
     }
     const providers = createProviders(config, providerOptions);
@@ -112,7 +122,9 @@ export async function createSupervisorReplyConnector({
   createProvidersFn = null,
   log = () => {}
 } = {}) {
+  const transport = readSupervisorTransport(environment);
   if (!supervisorRepliesEnabled(environment)) return null;
+  const venice = modelRuntime === undefined && environment.INNER_SIGNAL_MODE === "api" && transport === "venice";
   const dailyCapUsd = readSupervisorDailyCap(environment);
   const monthlyCapUsd = readSupervisorMonthlyCap(environment);
   const draftAccess = access?.supervisorDraftAccess;
@@ -123,7 +135,7 @@ export async function createSupervisorReplyConnector({
     : { runtime: modelRuntime, reason: modelRuntime ? null : "NO_PROVIDER_MODE", backendDrafts: modelRuntime !== null, maximumInvocationAttempts: DEFAULT_INVOCATION_ATTEMPTS };
   const reviewAvailable = built.runtime !== null;
   const backendDraftsAvailable = reviewAvailable && built.backendDrafts === true;
-  try { log({ event: "supervisor_review", available: reviewAvailable, reason: built.reason, backend_drafts: backendDraftsAvailable }); } catch { /* a log sink never breaks startup */ }
+  try { log({ event: "supervisor_review", available: reviewAvailable, reason: built.reason, backend_drafts: backendDraftsAvailable, ...(venice ? { transport } : {}) }); } catch { /* a log sink never breaks startup */ }
   const drafts = createPrivateSupervisorDraftService({
     privateCaseSource: draftAccess.source,
     modelRuntime: built.runtime,
@@ -137,10 +149,12 @@ export async function createSupervisorReplyConnector({
     isClosing: () => closing,
     reviewAvailable,
     backendDraftsAvailable,
-    reviewUnavailableReason: built.reason
+    reviewUnavailableReason: built.reason,
+    ...(venice ? { reviewTransport: transport } : {})
   });
   return Object.freeze({
     ...tools,
+    ...(venice ? { transport } : {}),
     dailyCapUsd,
     monthlyCapUsd,
     async close() {
