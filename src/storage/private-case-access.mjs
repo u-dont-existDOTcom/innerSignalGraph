@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
 import { withOpenedRegularFile } from "../core/opened-regular-file.mjs";
-import { withPrivateRootWriterLock } from "./shared-case-coordinator.mjs";
+import { createCaseMutationCoordinator, withPrivateRootWriterLock } from "./shared-case-coordinator.mjs";
 import { createEncryptedPrivateCaseStore } from "./private-case-store.mjs";
 import { createPrivateJournalCorpusStore } from "./private-journal-corpus.mjs";
 import { assessContinuationSafety, CaseNotContinuationSafeError } from "./private-case-continuity.mjs";
@@ -78,6 +78,7 @@ const isWithin = (parent, candidate) => !isOutside(parent, candidate);
 const supervisorChannel = (options) => (options?.ownerChannel === true ? "owner_ui" : "authenticated_agent");
 // Everything that arrives through the reply-draft connector is an authenticated agent's.
 const SUPERVISOR_CONNECTOR_CHANNEL = "authenticated_agent";
+const supervisorWrites = createCaseMutationCoordinator();
 
 function assertProvider(provider, method, name) {
   if (!provider || typeof provider[method] !== "function") throw new ValidationError(`${name} must implement ${method}().`);
@@ -230,8 +231,10 @@ export function createPrivateCaseAccessService({
     }
     return runWithStore(caseId, authContext, authorization, operation);
   };
+  // Reviews can overlap across cases. Queue this process's short writes for the root-wide lock.
   const supervisorWrite = (caseId, authContext, accept, operation) => supervisorRun(caseId, authContext, accept,
-    (store, authorization) => withPrivateRootWriterLock({ rootDir, heldRootDir }, () => operation(store, authorization)));
+    (store, authorization) => supervisorWrites.run(path.resolve(rootDir), () =>
+      withPrivateRootWriterLock({ rootDir, heldRootDir }, () => operation(store, authorization))));
   const supervisorDraftSource = Object.freeze({
     responseEvidencePolicy,
     freezeResponseEvidence: (caseId, input, authContext) => supervisorWrite(caseId, authContext, "ticket", (store) => store.freezeResponseEvidence(caseId, input)),
