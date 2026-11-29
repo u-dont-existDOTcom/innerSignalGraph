@@ -16,6 +16,7 @@ export class ClaudeCliProvider {
     cwd = process.cwd(),
     isolateConfig = true,
     detectCapabilities = true,
+    environment,
     maxTurns = 1
   } = {}) {
     this.id = "anthropic";
@@ -25,6 +26,7 @@ export class ClaudeCliProvider {
     this.effort = effort;
     this.timeoutMs = timeoutMs;
     this.cwd = cwd;
+    this.environment = environment;
     this.isolateConfig = isolateConfig;
     this.detectCapabilities = detectCapabilities;
     // The turn cap passed when the CLI has --max-turns; null leaves it out (a caller whose agent has no tools and wants the
@@ -36,7 +38,7 @@ export class ClaudeCliProvider {
 
   async capabilities() {
     if (!this.detectCapabilities) return null;
-    this.capabilitiesPromise ??= detectClaudeCapabilities(this.command, this.baseArgs);
+    this.capabilitiesPromise ??= detectClaudeCapabilities(this.command, this.baseArgs, this.environment);
     return await this.capabilitiesPromise;
   }
 
@@ -95,7 +97,7 @@ export class ClaudeCliProvider {
         args,
         stdin,
         cwd: sealed ? tempDir : this.cwd,
-        env: sealed ? sealedInferenceEnvironment() : process.env,
+        env: sealed ? sealedInferenceEnvironment(this.environment) : this.environment,
         timeoutMs: this.timeoutMs,
         label: `Claude CLI ${metadata.stage ?? "generation"}`
       });

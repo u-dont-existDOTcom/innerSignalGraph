@@ -65,7 +65,7 @@ export class SealedCodexWorker {
     // A journal's first probe belongs to its attempt, including when it stops
     // before sending a packet. Share only the completed result of that probe.
     if (signal && !capabilityCache.has(this.command)) {
-      const capabilities = await detectCodexCapabilities(this.command, [], { signal });
+      const capabilities = await detectCodexCapabilities(this.command, [], undefined, { signal });
       if (!capabilityCache.has(this.command)) capabilityCache.set(this.command, Promise.resolve(capabilities));
     }
     if (!capabilityCache.has(this.command)) capabilityCache.set(this.command, detectCodexCapabilities(this.command).catch((error) => { capabilityCache.delete(this.command); throw error; }));

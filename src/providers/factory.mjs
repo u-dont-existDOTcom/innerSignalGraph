@@ -10,7 +10,7 @@ import { projectRoot } from "../core/config.mjs";
 // one provider, so a deployment that holds only Anthropic's key builds only the Anthropic providers: no provider is ever made
 // with a key it was not given, and the one that was not built is missing from the result rather than present and unusable.
 // `mock` and `cli` hold no keys, so they build both whatever is named.
-export function createProviders(config, { fixturePath, providers = ["openai", "anthropic"] } = {}) {
+export function createProviders(config, { fixturePath, providers = ["openai", "anthropic"], anthropicOptions, cliEnvironment } = {}) {
   if (config.mode === "mock") {
     const resolvedFixture = fixturePath ?? path.join(projectRoot, "fixtures/mock-responses/A001.json");
     return {
@@ -28,7 +28,8 @@ export function createProviders(config, { fixturePath, providers = ["openai", "a
         reasoningEffort: config.codexReasoningEffort,
         timeoutMs: config.requestTimeoutMs,
         cwd: config.cliWorkingDirectory,
-        isolateConfig: config.cliIsolateConfig
+        isolateConfig: config.cliIsolateConfig,
+        environment: cliEnvironment
       }),
       anthropic: new ClaudeCliProvider({
         command: config.claudeCommand,
@@ -36,7 +37,8 @@ export function createProviders(config, { fixturePath, providers = ["openai", "a
         effort: config.claudeEffort,
         timeoutMs: config.requestTimeoutMs,
         cwd: config.cliWorkingDirectory,
-        isolateConfig: config.cliIsolateConfig
+        isolateConfig: config.cliIsolateConfig,
+        environment: cliEnvironment
       }),
       renderer: new ClaudeCliProvider({
         command: config.claudeCommand,
@@ -44,7 +46,8 @@ export function createProviders(config, { fixturePath, providers = ["openai", "a
         effort: config.claudeEffort,
         timeoutMs: config.requestTimeoutMs,
         cwd: config.cliWorkingDirectory,
-        isolateConfig: config.cliIsolateConfig
+        isolateConfig: config.cliIsolateConfig,
+        environment: cliEnvironment
       })
     };
   }
@@ -59,17 +62,17 @@ export function createProviders(config, { fixturePath, providers = ["openai", "a
     });
   }
   if (providers.includes("anthropic")) {
-    built.anthropic = new AnthropicProvider({
+    const options = {
       apiKey: config.anthropicApiKey,
-      model: config.anthropicModel,
       timeoutMs: config.requestTimeoutMs,
-      maxOutputTokens: config.maxOutputTokens
-    });
+      maxOutputTokens: config.maxOutputTokens,
+      cacheSystemPrompt: anthropicOptions?.cacheSystemPrompt,
+      requestBudget: anthropicOptions?.requestBudget
+    };
+    built.anthropic = new AnthropicProvider({ ...options, model: config.anthropicModel });
     built.renderer = new AnthropicProvider({
-      apiKey: config.anthropicApiKey,
-      model: config.responseRendererModel || config.anthropicModel,
-      timeoutMs: config.requestTimeoutMs,
-      maxOutputTokens: config.maxOutputTokens
+      ...options,
+      model: config.responseRendererModel || config.anthropicModel
     });
   }
   return built;

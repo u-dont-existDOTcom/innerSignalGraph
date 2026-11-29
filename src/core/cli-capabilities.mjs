@@ -10,13 +10,13 @@ function hasFlag(helpText, flag) {
   return new RegExp(`(^|\\s)${escapeRegExp(flag)}(?:[=\\s,]|$)`, "m").test(helpText);
 }
 
-async function help(command, args, label, signal) {
-  const run = await runSubprocess({ command, args, timeoutMs: 30000, label, signal });
+async function help(command, args, label, environment, { signal } = {}) {
+  const run = await runSubprocess({ command, args, env: environment, timeoutMs: 30000, label, signal });
   return `${run.stdout}\n${run.stderr}`;
 }
 
-export async function detectCodexCapabilities(command, baseArgs = [], { signal } = {}) {
-  const text = await help(command, [...baseArgs, "exec", "--help"], "Codex CLI help check", signal);
+export async function detectCodexCapabilities(command, baseArgs = [], environment, options) {
+  const text = await help(command, [...baseArgs, "exec", "--help"], "Codex CLI help check", environment, options);
   return {
     helpText: text,
     flags: {
@@ -35,8 +35,8 @@ export async function detectCodexCapabilities(command, baseArgs = [], { signal }
   };
 }
 
-export async function detectClaudeCapabilities(command, baseArgs = []) {
-  const text = await help(command, [...baseArgs, "--help"], "Claude CLI help check");
+export async function detectClaudeCapabilities(command, baseArgs = [], environment, options) {
+  const text = await help(command, [...baseArgs, "--help"], "Claude CLI help check", environment, options);
   // Claude Code 2.1.323 and 2.1.330 give --system-prompt-file no option line of its own: the help names it only inside the --bare
   // option's text, as "--system-prompt[-file]", the CLI's short form for both --system-prompt and --system-prompt-file. The flag
   // itself works, so that form counts for both. (--append-system-prompt[-file] is another flag and doesn't count.)
