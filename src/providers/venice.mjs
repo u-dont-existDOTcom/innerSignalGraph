@@ -36,6 +36,7 @@ export class VeniceProvider {
       stream: false,
       venice_parameters: {
         include_venice_system_prompt: false,
+        // Venice swagger.yaml lines 1672–1684 list the strings auto, off, and on, with off as the default.
         enable_web_search: "off",
         enable_web_scraping: false,
         enable_web_citations: false,
