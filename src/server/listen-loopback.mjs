@@ -20,9 +20,12 @@ function listen(server, port, host) {
   });
 }
 
-function closeServer(server) {
+function closeServer(server, disconnect = false) {
   if (!server?.listening) return Promise.resolve();
-  return new Promise((resolve) => server.close(() => resolve()));
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+    if (disconnect) server.closeAllConnections();
+  });
 }
 
 /**
@@ -53,7 +56,7 @@ export async function listenInnerSignalLoopback({
   // still taken one at a time and each page's stream hears its own turn whichever address it used. It stops startup when the
   // trial can't be built (no vault, or settings that don't pass their checks), before anything listens.
   const runnerTrial = config.runnerTrialEnabled === true && !privateTherapyController
-    ? createRunnerTrialController({ privateCaseSource, config, clientCaseIds: [...privateCaseAuthContexts.keys()], createJournalStepAccess })
+    ? createRunnerTrialController({ privateCaseSource, config, clientCaseIds: [...privateCaseAuthContexts.keys()], createJournalStepAccess, startupSweep: true })
     : null;
   const sharedPrivateTherapyController = privateTherapyController ?? runnerTrial?.controller ?? (privateCaseSource
     ? createPrivateTherapyTurnController({
@@ -86,7 +89,6 @@ export async function listenInnerSignalLoopback({
     runnerTrialSettings: runnerTrial?.settings ?? null,
     runnerLauncher
   };
-  await runnerTrial?.journalSteps?.sweep();
   const ipv4 = createInnerSignalServer(serverOptions);
   await listen(ipv4, port, "127.0.0.1");
   const actualPort = ipv4.address().port;
@@ -104,6 +106,13 @@ export async function listenInnerSignalLoopback({
     }
   }
 
+  const journalSteps = sharedPrivateTherapyController?.journalSteps;
+  // The launcher releases the folder lock after /health answers. Journal admissions
+  // stay closed while the sweep waits for that lock and reconciles publication.
+  void runnerTrial?.journalSteps?.sweep().catch(() => {
+    console.error("The runner journal steps are busy: the startup check for unfinished copies could not finish.");
+  });
+
   return {
     port: actualPort,
     url: `http://localhost:${actualPort}`,
@@ -111,7 +120,7 @@ export async function listenInnerSignalLoopback({
     ipv6Available: Boolean(ipv6),
     servers: [ipv4, ...(ipv6 ? [ipv6] : [])],
     async close() {
-      await Promise.all([closeServer(ipv4), closeServer(ipv6)]);
+      await Promise.all([journalSteps?.shutdown(), closeServer(ipv4, Boolean(journalSteps)), closeServer(ipv6, Boolean(journalSteps))]);
     }
   };
 }

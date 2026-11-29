@@ -435,17 +435,18 @@ live and under a journal consent in version 2's words, read again under the tria
   on the second page's quote-generation representation and source record. Add more rejoins that cut before comparing normalized entries.
 - **Stored before anything is sent.** The press makes the copy's corpus in the person's case (`journal-upload-` and 32 random
   hexadecimal characters, unpublished) and stores the reading pages' texts in it, encrypted, under the step's grant; inside the
-  case's queue and then under the folder's lock, the list names it as the person's reading (`journal.reading`: the corpus, the file's
-  digest, the date order chosen, the number of pages, when it started), so nothing is stored that the list doesn't name, and the
-  preview leaves memory. Nothing of it is published until the copy is built (4.7), and nothing reads it but the reading.
+  case's queue and then under the folder's lock, the list names it as the person's reading (`journal.reading`: the corpus, the reading
+  token, the ordered-page digest, the date order chosen, the number of pages, and when it started). The uploaded file's byte digest
+  stays in the encrypted corpus until the list names the copy and records that digest in `journal.uploads`. The preview leaves memory
+  and the corpus stays unpublished until the copy is built (4.7).
 - **Who reads, and how.** GPT, through the trial's own signed-in Codex worker, sealed as for the questions (an empty folder, no
   session kept, and a call that takes an action refused), on the owner's ChatGPT plan, at the trial writer's effort (medium); one
   fresh call a page, one page at a time. GPT whatever the arrangement, since the import's reader is GPT (its two roles run on the
   standard tier alone); under `--provider claude` the page says so once more before the reading starts. The route is pinned: no
   setting sends the reading to another model or company. It is the import's own reading,
   `produceReadingFirstJournal` with `createReadingFirstPortAdapter`, over a port of the runner's (`src/runner-trial/journal-reading.mjs`)
-  that hands each packet to the worker with the role's own instruction and checks each answer against the role's schema; the
-  import's files are unchanged. A page's packet holds what the adapter puts in the import's: the page's number, its digest, its exact
+  that hands each packet to the worker with the role's own instruction and checks each answer against the role's schema.
+  A page's packet holds what the adapter puts in the import's: the page's number, its digest, its exact
   text and that it is text, with the adapter's own routing fields (a protocol version, the schema's name, an opaque work id, the
   page's locator in the reading, the reading's token as its `expected_generation`, and the grant's purpose); never a case, corpus id,
   label or file name. A summary packet has one of the adapter's two shapes: a batch's, with up to twelve pages' overviews and
@@ -471,9 +472,11 @@ live and under a journal consent in version 2's words, read again under the tria
   the case's queue and the folder's lock, kept in the server's memory with the reading; a copy tried again after a restart sends no
   page, since every page's reading is kept. Stop, Cancel, a withdrawal, a Delete and a pause end the attempt first, then the call under way: the sealed worker gets an
   abort signal that ends its process (pull request 3 adds it to `SealedCodexWorker.call` and the subprocess helper under it). Right
+  before each send, the final consent check and the handoff through closing the worker's stdin share one hold of the folder's
+  lock. The worker waits for its answer with the lock released. Right
   before keeping anything, the reading reads, under the folder's lock, that its attempt is still the current one, that the list still
-  names this reading, that the deletion count hasn't moved and that the consent stands; otherwise it keeps nothing. So a late answer
-  of an ended attempt is dropped, also when the same reading has gone on meanwhile.
+  names this reading, that the deletion count hasn't moved and that the consent stands. The encrypted write checks the abort signal
+  again just before renaming its temporary file into place. An ended attempt that reaches that check discards the temporary file.
 - **The mark, for i83 1a.** Each page's call asks for an envelope of the runner's own: the import's `source-reading-result`, unchanged,
   and beside it a list of which of its quotations are words about dying, death, suicide, self-harm or not wanting to live. The
   reading result alone goes through the import's checks, and whether the page is read depends on those alone. The mark is checked
@@ -481,8 +484,11 @@ live and under a journal consent in version 2's words, read again under the tria
   reading as spans of the page. A missing or malformed mark is kept as "no mark for this page" and never fails the page. The mark
   costs no other call and sends nothing more. It decides nothing about the page, the copy, the questions or the test; only the
   Journal tab reads it (i83 1a; 5.4, where a page without a valid mark shows no passage). Every reading writes it.
-- **The summary.** Once every page is read, the import's summary calls run over the kept readings (about one for every twelve pages, then the levels above), and the receipts are signed. A summary answer still outside its
-  schema after two more asks stops the reading with its code, every page kept, and "Go on reading" asks again.
+- **The summary.** Once every page is read, the import's summary calls run over the kept readings (up to twelve pages a batch, then the
+  levels above), and the receipts are signed. Each page contributes at most 20,000 UTF-8 bytes as a serialized JSON observation,
+  including its metadata, full overview and as many complete findings with their qualifiers as fit in order. The full page answer
+  stays encrypted. A summary answer still outside its schema after two more asks stops the reading with its code, every page kept,
+  and "Go on reading" asks again.
 - **What he sees.** The status route gives numbers only: the pages read, not read and to read, the page it is on, the minutes so
   far, the time left at the mean of its own calls (shown from the third), the calls made, and each page not read by its number and
   reason. The row shows it; nothing in it is a word of the journal.
@@ -552,11 +558,12 @@ reading the list names (the same token) and its attempt (still the current one),
 the newest, at the same publication) are read again: if all stand, the list names the copy (`journal.corpus_id` for a first copy,
 `journal.pending_corpus_id` for Add more, i81 3a), takes off `journal.reading`, and keeps a digest of the file's bytes
 (`journal.uploads`, so the same file is refused for another person). Whatever fails or
-stops after the publication (the check, the consent, the copy it was built on, the list's write) tombstones the new corpus, with the
-generation and epoch its publication returned, so no published copy is left that the list doesn't name; on a changed deletion count
-it writes nothing more, since the Delete removes the case with it. And since the server may stop in between, the service's start
-tombstones any published upload corpus of a trial case that the list doesn't name. A copy that fails before its publication leaves the
-reading as it was, still named on the list: the copy can be tried again ("Copy it in"), or the reading cancelled.
+stops after publication and before naming tombstones the new corpus. Under the case queue and folder lock, the rollback checks
+that the generation and manifest still match and tombstones against the current epoch. It still runs when Delete is pending, before
+Delete takes the queue. After an abrupt stop, the
+startup sweep tombstones any published upload corpus of a trial case that the list doesn't name. The server answers `/health` while
+the launcher holds the folder lock. Journal steps report busy until the sweep acquires the lock and finishes. A copy that fails before
+publication leaves the reading named on the list, so the copy can be tried again ("Copy it in") or the reading cancelled.
 
 As built (stage 3). The first file copy keeps progress timings per attempt, records separate receipts for file copies and reads matching legacy sealed-copy receipts. A page over the reader's size limit stays unread. Add more, promotion and the page's cold test are in pull request 4.
 
@@ -888,6 +895,7 @@ was asked as i84 and answered `1c` (see "What the owner decided"). No choice of 
 
 ## 12. Limits
 
+- The Codex command runs in its read-only sandbox with command and fetch tools turned off for the model, and the runner refuses any tool event that represents an action, while the Codex process retains the network access it needs to reach OpenAI without runner-enforced model-only egress at the operating-system level.
 - The copy is protected like the rest of the trial, by its development key file: whoever can read the owner's files can open the
   vault (and the digests of hidden passages, beside it).
 - A preview's text stays in the server's memory until it is dropped (minutes); text in memory can't be wiped.

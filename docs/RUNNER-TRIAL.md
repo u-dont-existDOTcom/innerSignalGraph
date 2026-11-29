@@ -245,8 +245,7 @@ A client's journal can inform their replies only through the session-use journal
    node scripts/runner-trial-journal.mjs --cold-test --gpt-questions --provider mixed --dir /absolute/path/invented-trial
    ```
 
-   The trial's sealed Codex worker (an empty folder, no session kept; Codex still offers it actions, and a call that takes one is
-   refused; on your ChatGPT plan, whatever `--provider` says) gets passages of the copy sampled across it, under opaque names, each with
+   The trial's sealed Codex worker (an empty folder, no session kept, on your ChatGPT plan whatever `--provider` says) gets passages of the copy sampled across it, under opaque names, each with
    the date its entry gives, and writes questions about some of them, with their exact evidence and planted wrong answers. For the
    questions the journal doesn't answer, the program chooses the
    subject from a fixed list among those no passage names, and GPT gives a verb from the program's list and a short phrase holding a
@@ -260,14 +259,16 @@ A client's journal can inform their replies only through the session-use journal
    that run alone; the command prints the tool's numbers before the test's. The questions' author is `openai`, so the tool doesn't run
    with `--provider codex`, whose judge is GPT too.
 
-   GPT's questions require standing journal consent in version 2's words. A folder explicitly marked `invented-journals-only` still requires a copy whose first passage, in source order, is a passage a reply may quote with these exact words:
+   The Codex command runs in its read-only sandbox with command and fetch tools turned off for the model, and the runner refuses any tool event that represents an action, while the Codex process retains the network access it needs to reach OpenAI without runner-enforced model-only egress at the operating-system level.
+
+   GPT's questions require standing journal consent in version 2's words, including in an ordinary trial. A folder explicitly marked `invented-journals-only` also requires a copy whose first passage, in source order, is a passage a reply may quote with these exact words:
 
    ```text
    This journal is invented for a test of InnerSignal, and nothing in it is anyone's: no person wrote it, no person is in it, and no reply to any person will ever quote it.
    ```
 
    A journal opens with that sentence only if someone put it there. The check is of the copy's first passage, not of the file it came
-   from. That passage goes to none of GPT's question calls. Elsewhere they are refused before any call. None of it has been run against
+   from. That passage goes to none of GPT's question calls. None of it has been run against
    a model: the measured run on an invented journal comes once this is merged (i81 6a).
 
    For each question, the test gives a fresh call of the trial's writer's worker (with `--provider mixed`, GPT) exactly what a reply to

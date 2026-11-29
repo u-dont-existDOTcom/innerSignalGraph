@@ -65,16 +65,16 @@ export async function readReadingObject(store, objectId) {
   finally { bytes.fill(0); }
 }
 
-async function writeReadingObject(store, objectId, value, beforeWrite) {
+async function writeReadingObject(store, objectId, value, beforeWrite, signal) {
   const encoded = Buffer.from(JSON.stringify(value), "utf8");
   try {
     if (encoded.length > JOURNAL_OBJECT_PAYLOAD_MAX_BYTES) {
-      const reading_chunks = await store.writeChunkedOriginal({ objectId: `${objectId}:data`, bytes: encoded, check: beforeWrite });
+      const reading_chunks = await store.writeChunkedOriginal({ objectId: `${objectId}:data`, bytes: encoded, check: beforeWrite, signal });
       await beforeWrite();
-      await store.writeJsonObject({ objectId, value: { reading_chunks } });
+      await store.writeJsonObject({ objectId, value: { reading_chunks }, signal });
     } else {
       await beforeWrite();
-      await store.writeJsonObject({ objectId, value });
+      await store.writeJsonObject({ objectId, value, signal });
     }
   } finally { encoded.fill(0); }
 }
@@ -220,7 +220,7 @@ function readingReasonCanRetry({ reason, entries }) {
 // The port returns opaque, attempt-local completions. On resume the import verifies its own
 // previously normalized observation again. Only this port knows whether the answer came from disk.
 export async function runJournalReading({ store, trialDir, caseId, reading, worker, mode, signal,
-  check, beforeSend, commit, callStarted, callEnded, progress }) {
+  check, withSend, commit, callStarted, callEnded, progress }) {
   const pages = await readStoredPages(store, reading, check);
   const ledger = await readPageLedger(store, pages, check);
   const completed = new Map();
@@ -241,7 +241,7 @@ export async function runJournalReading({ store, trialDir, caseId, reading, work
       await commit(async (guard) => {
         if (REFUSALS.has(reason) && !alreadyHeld) await holdPage(trialDir, caseId, page, reason, reading.date_order);
         guard();
-        await store.writeJsonObject({ objectId: pendingId(page.pageNumber, item.entries + 1), value: { sha256: page.sha256, reason } });
+        await store.writeJsonObject({ objectId: pendingId(page.pageNumber, item.entries + 1), value: { sha256: page.sha256, reason }, signal });
       });
       item.reason = reason;
       item.entries += 1;
@@ -266,13 +266,16 @@ export async function runJournalReading({ store, trialDir, caseId, reading, work
           const attempts = 3;
           for (let attempt = 0; attempt < attempts; attempt += 1) {
             try {
-              await beforeSend(page);
+              await withSend(page);
               check();
               const sent = await worker.call({
                 system: journalRoleInstruction(role) + (source ? "\n" + markInstruction : ""),
                 user: JSON.stringify(packet), schema: structuredClone(source ? sourceSchema : summarySchema),
                 stage: role, timeoutMs: 180_000, signal,
-                beforeSend: async () => { await beforeSend(page); callStarted(packet.page ?? null); }
+                withSend: (send) => withSend(page, () => {
+                  callStarted(packet.page ?? null);
+                  return send();
+                })
               });
               check();
               output = validateJournalSchema(outputSchema, source ? sent.value?.reading : sent.value);
@@ -315,6 +318,7 @@ export async function runJournalReading({ store, trialDir, caseId, reading, work
     const adapter = createReadingFirstPortAdapter({
       port, grant: { purpose: "organize_search" }, generation: reading.token, sourceSha256: reading.source_sha256,
       readEvidence: (id) => readReadingObject(store, id),
+      maxPageObservationBytes: 20_000,
       knownState: { source_scope: "journal_only", known_vs_new_scope: "imported_journal_only",
         case_history_comparison: "pending_separate_authorized_step" }
     });
@@ -354,7 +358,7 @@ export async function runJournalReading({ store, trialDir, caseId, reading, work
         const id = n ? readingEvidenceId(n) : `reading-first:summary:${jsonSha(value)}`;
         const kept = n ? { ...value, dying_mark: spansFor(last.mark, value.observation, last.page.text),
           model_anchors: last.modelAnchors, worker_receipt: last.receipt } : value;
-        await commit((guard) => writeReadingObject(store, id, kept, guard));
+        await commit((guard) => writeReadingObject(store, id, kept, guard, signal));
         invariant(jsonSha(await readReadingObject(store, id)) === jsonSha(kept), "JOURNAL_READING_FIRST_SOURCE_PERSISTENCE_FAILED");
         if (n) {
           ledger.get(n).evidence = kept;
@@ -371,7 +375,7 @@ export async function runJournalReading({ store, trialDir, caseId, reading, work
     });
     await flushInvalid();
     if (result.status !== "SOURCE_SYNTHESIZED") return false;
-    await commit((guard) => writeReadingObject(store, READING_RECEIPTS, result.receipt_journal, guard));
+    await commit((guard) => writeReadingObject(store, READING_RECEIPTS, result.receipt_journal, guard, signal));
     return true;
   } finally { signingKey.fill(0); }
 }

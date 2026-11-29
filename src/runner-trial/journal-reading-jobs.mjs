@@ -48,7 +48,7 @@ const tombstoneInput = (reference) => ({
 
 // Owns the transient attempts. The list owns the durable reading identity, and the corpus
 // owns its page ledger. Any attempt must still own both identities at a send or commit.
-export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, current, check, track, inQueue, underLock,
+export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, admitSweep, current, check, track, inQueue, inRollback, underLock,
   previews, accessFor, runReading, runCopy, workerForReading, now }) {
   const attempts = new Map();
   const outcomes = new Map();
@@ -122,16 +122,16 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
     const queued = (operation) => inQueue(ticket, operation, { lock: true });
 
     async function tombstonePublication(candidate, access) {
-      if (!candidate || !current(ticket)) return;
-      await queued(async () => {
+      if (!candidate) return;
+      await inRollback(caseId, async () => {
         const { found } = await person(caseId);
         if ([found.entry.journal.corpus_id, found.entry.journal.pending_corpus_id].includes(reading.corpus_id)) return;
         const { reference } = await access.caseAccessService.inspectJournalCorpus(caseId, reading.corpus_id, readingModule.READING_READBACK, access.authContext);
-        if (reference?.active_generation === candidate.generation && reference.manifest_object_id === candidate.manifestObjectId && current(ticket)) {
+        if (reference?.active_generation === candidate.generation && reference.manifest_object_id === candidate.manifestObjectId) {
           const erase = accessFor(caseId, "tombstone");
           await erase.caseAccessService.tombstoneJournalCorpus(caseId, tombstoneInput(reference), erase.authContext);
         }
-      }).catch((error) => { if (current(ticket)) throw error; });
+      });
     }
 
     let readingModule;
@@ -268,7 +268,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       const complete = copyOnly || await service.withJournalCorpus(caseId, reading.corpus_id, readingModule.READING_STORAGE, ({ corpusStore }) =>
         readingModule.runJournalReading({
           store: corpusStore, trialDir, caseId, reading, worker: workerForReading, mode, signal, check: guard,
-          beforeSend: (page) => readLocked(async () => {
+          withSend: (page, send) => readLocked(async () => {
             if (page) {
               const heldBack = await readReadingHeldBack(trialDir, caseId);
               if (heldBack.size) {
@@ -278,6 +278,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
               }
             }
             guard();
+            await send?.();
           }), commit,
           callStarted(page) { attempt.calls += 1; attempt.page = page; attempt.sentAt = now(); },
           callEnded() {
@@ -403,7 +404,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
 
   async function sweep() {
     for (const caseId of new Set([ownCaseId, ...granted].filter(Boolean))) {
-      const ticket = admit(caseId);
+      const ticket = admitSweep(caseId);
       await inQueue(ticket, async () => {
         const { found } = await person(caseId);
         const keep = [found.entry.journal.corpus_id, found.entry.journal.pending_corpus_id];

@@ -10,13 +10,13 @@ function hasFlag(helpText, flag) {
   return new RegExp(`(^|\\s)${escapeRegExp(flag)}(?:[=\\s,]|$)`, "m").test(helpText);
 }
 
-async function help(command, args, label) {
-  const run = await runSubprocess({ command, args, timeoutMs: 30000, label });
+async function help(command, args, label, signal) {
+  const run = await runSubprocess({ command, args, timeoutMs: 30000, label, signal });
   return `${run.stdout}\n${run.stderr}`;
 }
 
-export async function detectCodexCapabilities(command, baseArgs = []) {
-  const text = await help(command, [...baseArgs, "exec", "--help"], "Codex CLI help check");
+export async function detectCodexCapabilities(command, baseArgs = [], { signal } = {}) {
+  const text = await help(command, [...baseArgs, "exec", "--help"], "Codex CLI help check", signal);
   return {
     helpText: text,
     flags: {

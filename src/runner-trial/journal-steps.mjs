@@ -58,15 +58,18 @@ export const JOURNAL_STEP_WORDS = Object.freeze({
 const stepError = (code) => new RuntimeError(JOURNAL_STEP_WORDS[code], { code });
 
 export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCaseIds = [], inCaseQueue, lockWaitMs = JOURNAL_STEP_LOCK_WAIT_MS, now = () => new Date(), parseFile, createStepAccess, runCopy = (work) => work(),
-  runReading = (work) => work(), workerForReading } = {}) {
+  runReading = (work) => work(), workerForReading, startupSweep = false } = {}) {
   if (typeof trialDir !== "string" || !trialDir) throw new ValidationError("The journal steps need the trial folder.");
   if (typeof inCaseQueue !== "function") throw new ValidationError("The journal steps need the case's queue.");
   const granted = Object.freeze([...grantedCaseIds]);
   // Each case's deletion mark (how many deletions of it are under way), its deletion count, and the journal work it runs now.
   const cases = new Map();
+  let sweeping = startupSweep && typeof createStepAccess === "function";
   let closing = null;
+  let shutdown;
   const requireOpen = () => {
-    if (closing) throw new RuntimeError("The runner is restarting or stopping.", { code: "RUNNER_CLOSING" });
+    if (closing || shutdown) throw new RuntimeError("The runner is restarting or stopping.", { code: "RUNNER_CLOSING" });
+    if (sweeping) throw new RuntimeError("The journal steps are busy checking for unfinished copies. Try again in a moment.", { code: "RUNNER_FOLDER_BUSY" });
   };
   const of = (caseId) => {
     if (!cases.has(caseId)) cases.set(caseId, { deleting: 0, count: 0, work: new Set() });
@@ -83,6 +86,9 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
   // A piece of journal work is admitted only while its case isn't being deleted, and carries the case's deletion count from then on.
   function admit(caseId) {
     requireOpen();
+    return admitSweep(caseId);
+  }
+  function admitSweep(caseId) {
     if (of(caseId).deleting > 0) throw stepError("RUNNER_JOURNAL_CASE_DELETING");
     return Object.freeze({ caseId, count: of(caseId).count });
   }
@@ -120,6 +126,7 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
   // Delete wins (design, 4.1 and 4.10): called by Delete before it takes the case's queue. Returns what lets the mark go once the deletion
   // is over, however it ended.
   async function stopForDeletion(caseId) {
+    if (sweeping) requireOpen();
     const entry = of(caseId);
     entry.deleting += 1;
     entry.count += 1;
@@ -149,7 +156,7 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
   const previews = createJournalPreviews({ trialDir, ownCaseId, granted, admit, track, inQueue, inRollback, check, grantFor: journalStepGrant,
     createStepAccess, parseFile, runCopy, readingBusy: (caseId) => readings.running(caseId), now: () => now().getTime() });
 
-  const readings = createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, current, check, track, inQueue, underLock,
+  const readings = createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, admitSweep, current, check, track, inQueue, inRollback, underLock,
     previews, accessFor, runReading, runCopy, workerForReading, now: () => now().getTime() });
   return Object.freeze({
     ...previews,
@@ -157,7 +164,27 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     stopReading: readings.stop,
     copy: (input) => readings.start(input, { copyOnly: true }),
     status: readings.status,
-    sweep: typeof createStepAccess === "function" ? readings.sweep : async () => {},
+    async sweep() {
+      if (typeof createStepAccess === "function") await readings.sweep();
+      sweeping = false;
+    },
+    shutdown() {
+      shutdown ??= (async () => {
+        closing = "stop";
+        const running = [...cases.values()].flatMap((entry) => [...entry.work]);
+        for (const work of running) {
+          try { work.stop(); } catch { /* keep stopping the other jobs */ }
+        }
+        let deadline;
+        try {
+          await Promise.race([
+            Promise.all(running.map((work) => work.settled)),
+            new Promise((resolve) => { deadline = setTimeout(resolve, 3000); })
+          ]);
+        } finally { clearTimeout(deadline); }
+      })();
+      return shutdown;
+    },
     async pauseForClosing(action) {
       if (closing) return false;
       closing = action;

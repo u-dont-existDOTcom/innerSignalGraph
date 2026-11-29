@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { ProviderError } from "./errors.mjs";
 
 const MAX_CAPTURE_BYTES = 20 * 1024 * 1024;
@@ -20,7 +21,7 @@ function appendLimited(current, chunk, label) {
   return next;
 }
 
-export async function runSubprocess({
+export function startSubprocess({
   command,
   args = [],
   stdin = "",
@@ -31,7 +32,9 @@ export async function runSubprocess({
   signal = null
 }) {
   signal?.throwIfAborted();
-  return await new Promise((resolve, reject) => {
+  const { promise: handoff, resolve: handedOff } = Promise.withResolvers();
+  let kill;
+  const result = new Promise((resolve, reject) => {
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -45,14 +48,15 @@ export async function runSubprocess({
       detached: process.platform !== "win32"
     });
 
-    function kill() {
+    kill = () => {
+      if (settled) return;
       try {
         if (process.platform === "win32" || !child.pid) child.kill("SIGKILL");
         else process.kill(-child.pid, "SIGKILL");
       } catch {
         child.kill("SIGKILL");
       }
-    }
+    };
     const cancel = () => kill();
     signal?.addEventListener("abort", cancel, { once: true });
     const cleanup = () => {
@@ -69,6 +73,7 @@ export async function runSubprocess({
 
     child.on("error", (cause) => {
       if (settled) return;
+      handedOff();
       settled = true;
       cleanup();
       reject(new ProviderError(`Could not start ${label}.`, {
@@ -99,11 +104,23 @@ export async function runSubprocess({
       }
     });
 
-    child.on("close", (code, exitSignal) => {
+    child.on("close", async (code, exitSignal) => {
       if (settled) return;
+      handedOff();
       settled = true;
       cleanup();
-      if (signal?.aborted) return reject(signal.reason);
+      if (signal?.aborted) {
+        // SIGKILL was sent to the whole group. Give its descendants time to exit as
+        // well, even if they closed the pipes before the group leader exited.
+        if (process.platform !== "win32" && child.pid) {
+          const deadline = Date.now() + 1000;
+          while (Date.now() < deadline) {
+            try { process.kill(-child.pid, 0); } catch { break; }
+            await delay(20);
+          }
+        }
+        return reject(signal.reason);
+      }
       if (captureError) return reject(captureError);
       resolve({ code, signal: exitSignal, stdout, stderr });
     });
@@ -113,6 +130,12 @@ export async function runSubprocess({
         captureError = new ProviderError(`${label} rejected stdin.`, { cause: error });
       }
     });
-    child.stdin.end(stdin);
+    child.stdin.end(stdin, handedOff);
   });
+  void result.catch(handedOff);
+  return { handoff, result, kill };
+}
+
+export async function runSubprocess(options) {
+  return startSubprocess(options).result;
 }

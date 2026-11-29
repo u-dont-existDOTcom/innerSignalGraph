@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { ProviderError } from "../core/errors.mjs";
-import { runSubprocess, sealedInferenceEnvironment } from "../core/subprocess.mjs";
+import { startSubprocess, sealedInferenceEnvironment } from "../core/subprocess.mjs";
 import { detectCodexCapabilities } from "../core/cli-capabilities.mjs";
 import { CODEX_ISOLATION_CONFIG } from "../evals/protocol-application.mjs";
 
@@ -14,8 +14,8 @@ import { CODEX_ISOLATION_CONFIG } from "../evals/protocol-application.mjs";
 // argument can't carry them: Linux caps one at 131,072 bytes); the case packet on stdin; the answer read from the event stream,
 // so no answer file is written; and a Codex home of its own for the call, holding only a link to the sign-in, so the person's
 // global Codex instructions (AGENTS.md), memories and logs never reach the worker or keep anything of the call (a probe on
-// 21 Nov 2026 showed the global instructions reaching a worker that used the person's own Codex home). Codex still offers a model some actions, so the isolation is checked on the result, not
-// prevented: a call whose event stream shows any action, or isn't whole, is refused. A CLI without every flag is refused.
+// 21 Nov 2026 showed the global instructions reaching a worker that used the person's own Codex home). An incomplete event stream or a CLI without every flag is refused.
+// The Codex command runs in its read-only sandbox with command and fetch tools turned off for the model, and the runner refuses any tool event that represents an action, while the Codex process retains the network access it needs to reach OpenAI without runner-enforced model-only egress at the operating-system level.
 
 // `exec` never asks for approval, and Codex 0.171 has no --ask-for-approval on exec: it is passed only when the CLI lists it.
 // Codex's own built-in server offers two tools that only list MCP servers' resources. The call's Codex home configures no MCP
@@ -61,7 +61,13 @@ export class SealedCodexWorker {
     this.isolation = Object.freeze({ packetOnly: true, tools: "disabled_and_any_action_refused", filesystem: "empty_read_only_folder", sessionPersistence: false, environment: "allowlisted", transport: "codex-cli-exec-sealed" });
   }
 
-  async capabilities() {
+  async capabilities(signal) {
+    // A journal's first probe belongs to its attempt, including when it stops
+    // before sending a packet. Share only the completed result of that probe.
+    if (signal && !capabilityCache.has(this.command)) {
+      const capabilities = await detectCodexCapabilities(this.command, [], { signal });
+      if (!capabilityCache.has(this.command)) capabilityCache.set(this.command, Promise.resolve(capabilities));
+    }
     if (!capabilityCache.has(this.command)) capabilityCache.set(this.command, detectCodexCapabilities(this.command).catch((error) => { capabilityCache.delete(this.command); throw error; }));
     const capabilities = await capabilityCache.get(this.command);
     const missing = REQUIRED_FLAGS.filter((flag) => !capabilities?.flags?.[flag]);
@@ -71,9 +77,10 @@ export class SealedCodexWorker {
 
   // `beforeSend`, when given, is asked after the preparation (the capability check, the folder) and right before the packet leaves:
   // a check that must still hold then (the runner trial's journal gate) stops the call.
-  async call({ system, user, schema, timeoutMs, stage, beforeSend = null, signal = null }) {
+  // When supplied, `withSend` owns the handoff through stdin finish, then lets the worker run on its own.
+  async call({ system, user, schema, timeoutMs, stage, beforeSend = null, withSend = null, signal = null }) {
     signal?.throwIfAborted();
-    const capabilities = await this.capabilities();
+    const capabilities = await this.capabilities(signal);
     signal?.throwIfAborted();
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-runner-codex-"));
     try {
@@ -89,9 +96,23 @@ export class SealedCodexWorker {
       const started = Date.now();
       const environment = { ...sealedInferenceEnvironment(this.environment), CODEX_HOME: codexHome };
       if (beforeSend) await beforeSend();
+      let child;
+      const send = () => {
+        child = startSubprocess({ command: this.command, args: sealedCodexArgs({ model: this.model, effort: this.effort, instructionsPath, schemaPath, approvalFlag: Boolean(capabilities.flags.approval) }), stdin: `${user}\n`, cwd: work, env: environment, timeoutMs, signal, label: `Runner ${stage}` });
+        return child.handoff;
+      };
+      if (withSend) {
+        try { await withSend(send); }
+        catch (error) {
+          child?.kill();
+          await child?.result.catch(() => {});
+          throw error;
+        }
+      }
       let run;
       try {
-        run = await runSubprocess({ command: this.command, args: sealedCodexArgs({ model: this.model, effort: this.effort, instructionsPath, schemaPath, approvalFlag: Boolean(capabilities.flags.approval) }), stdin: `${user}\n`, cwd: work, env: environment, timeoutMs, signal, label: `Runner ${stage}` });
+        if (!withSend) send();
+        run = await child.result;
       } catch (error) {
         signal?.throwIfAborted();
         throw new ProviderError(`Runner ${stage} failed to finish.`, { code: /timed out/iu.test(error.message) ? "TIMEOUT" : "PROVIDER_FAILED", details: { stage } });

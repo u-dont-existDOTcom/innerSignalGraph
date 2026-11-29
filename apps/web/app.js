@@ -1012,13 +1012,17 @@ async function startRunnerJournalReading() {
 
 function appendRunnerReadingStatus(target, person, status) {
   target.replaceChildren();
-  if (!status?.reading && !status?.copy) return;
   const line = (words) => {
     const element = document.createElement("p");
     element.className = "small";
     element.textContent = words;
     target.append(element);
   };
+  if (status?.code === "RUNNER_FOLDER_BUSY") {
+    line("The journal steps are busy checking for unfinished copies. Try again in a moment.");
+    return;
+  }
+  if (!status?.reading && !status?.copy) return;
   const button = (words, route, mode) => {
     const control = document.createElement("button");
     control.className = "secondary";
@@ -1088,6 +1092,7 @@ async function loadRunnerJournalStatuses() {
         headers: { accept: "application/json" }, referrerPolicy: "same-origin", cache: "no-store"
       });
       if (response.ok) status = await response.json();
+      else if (response.status === 503 && (await response.json()).code === "RUNNER_FOLDER_BUSY") status = { code: "RUNNER_FOLDER_BUSY" };
     } catch { /* the next status check can recover */ }
     if (request !== runnerJournalStatuses.request) return;
     const target = rows[index]?.querySelector(".runner-person-journal-progress");

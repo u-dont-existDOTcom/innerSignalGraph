@@ -90,7 +90,7 @@ export function isRunnerEventHub(value) {
 // failure as well only when INNER_SIGNAL_RUNNER_FIXED_MESSAGE_ON_ANY_FAILURE is too (config.runnerFixedMessageOnAnyFailureEnabled).
 // `clientCaseIds`: the clients' cases the start script gave a grant (the design for clients, point 2); each has its own run log file
 // and journal folder, which "Delete this case" removes with the case.
-export function createRunnerTrialController({ privateCaseSource, config = {}, clientCaseIds = [], settings = null, parts = null, workerFor = null, events = null, now = undefined, createJournalStepAccess = null, workerForReading = null, parseJournalFile } = {}) {
+export function createRunnerTrialController({ privateCaseSource, config = {}, clientCaseIds = [], settings = null, parts = null, workerFor = null, events = null, now = undefined, createJournalStepAccess = null, workerForReading = null, parseJournalFile, startupSweep = false } = {}) {
   if (!privateCaseSource) {
     throw new RuntimeError(`${RUNNER_TRIAL_SETTING} is on, but encrypted private case storage isn't configured: the runner trial needs a vault of its own.`, { code: "BAD_CONFIG" });
   }
@@ -182,7 +182,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   // The journal steps' service (src/runner-trial/journal-steps.mjs; design of 26 Nov 2026, 4.1): only with the trial's folder, over the
   // case's queue of this controller.
   const journalSteps = trialDirectory ? createRunnerJournalSteps({ trialDir: trialDirectory, ownCaseId: config.runnerTrialCaseId ?? null, grantedCaseIds: [...clientCases],
-    inCaseQueue: controller.inCaseQueue, parseFile: parseJournalFile, createStepAccess: createJournalStepAccess,
+    inCaseQueue: controller.inCaseQueue, parseFile: parseJournalFile, createStepAccess: createJournalStepAccess, startupSweep,
     workerForReading: workerForReading ?? new SealedCodexWorker({ command: config.codexCommand ?? "codex", effort: "medium" }),
     runReading: (operation) => workGate.run("reading", operation), runCopy: (operation) => workGate.run("copy", operation) }) : null;
   const logWriters = new Map();

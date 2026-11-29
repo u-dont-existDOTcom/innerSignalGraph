@@ -10,12 +10,15 @@ let listener = null;
 let privateRuntime = null;
 let closing = false;
 async function shutdown() {
+  try { await listener?.close(); }
+  finally { privateRuntime?.close(); }
+}
+const stopServer = () => {
   if (closing) return;
   closing = true;
-  await listener?.close();
-  privateRuntime?.close();
-}
-const stopServer = () => { void shutdown().then(() => process.exit(0)); };
+  void shutdown().then(() => process.exit(0), () => process.exit(1));
+};
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, stopServer);
 // The runner trial's launcher (scripts/runner-launcher.mjs), only with the trial and INNER_SIGNAL_RUNNER_LAUNCHER on: its IPC channel
 // carries the page's Restart and Stop to it, and without the channel the server doesn't start, so the page never offers either in vain.
 // The launcher owns the server's life: from here on, its channel closing (the launcher gone) stops the server, also in the middle of
@@ -48,6 +51,3 @@ if (config.mode === "cli") {
       console.error(`Guide Packet recovery paused safely: ${error.message}`);
     });
 }
-
-process.once("SIGINT", stopServer);
-process.once("SIGTERM", stopServer);

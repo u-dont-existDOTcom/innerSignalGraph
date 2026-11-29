@@ -12,7 +12,7 @@ const MAX_SYNTHESIS_INPUT = 42_000;
 const MAX_GROUP = 12;
 
 export function createReadingFirstPortAdapter({
-  port, grant, generation, sourceSha256, readEvidence, knownState = null
+  port, grant, generation, sourceSha256, readEvidence, knownState = null, maxPageObservationBytes = null
 }) {
   invariant(port && typeof port.invoke === "function" && typeof port.getCompletion === "function" &&
     typeof readEvidence === "function" && typeof generation === "string" &&
@@ -154,12 +154,23 @@ export function createReadingFirstPortAdapter({
         stored?.page===item.page && stored?.observation &&
         sha(JSON.stringify(stored.observation))===item.observation_sha256,
         "JOURNAL_READING_FIRST_SOURCE_PERSISTENCE_FAILED");
-      items.push({
+      const observation = {
         page:item.page,evidence_ref:item.private_reference,
         original_page_sha256:item.source_page_sha256,
         source_specific_understanding:stored.observation.source_specific_understanding,
         source_findings:stored.observation.source_findings
-      });
+      };
+      if (maxPageObservationBytes !== null) {
+        const findings = observation.source_findings;
+        observation.source_findings = [];
+        let size = Buffer.byteLength(JSON.stringify(observation), "utf8");
+        for (const finding of findings) {
+          size += Buffer.byteLength(JSON.stringify(finding), "utf8") + (observation.source_findings.length ? 1 : 0);
+          if (size > maxPageObservationBytes) break;
+          observation.source_findings.push(finding);
+        }
+      }
+      items.push(observation);
     }
     const allowedRefs=new Set(items.map(x=>x.evidence_ref));
     const chunks=batches(items);
