@@ -490,6 +490,23 @@ test("Venice review requires its own key without surrounding whitespace or contr
   }
 });
 
+test("Anthropic review refuses keys with leading or trailing whitespace or embedded controls at setup", async () => {
+  for (const apiKey of [` ${ANTHROPIC_KEY}`, `${ANTHROPIC_KEY} `, ...["\t", "\n", "\u0000", "\u007f", "\u0085"].map((control) => `synthetic${control}key`)]) {
+    const environment = { ...VENICE_SETTINGS, [TRANSPORT]: "anthropic", ANTHROPIC_API_KEY: apiKey };
+    let configCalls = 0;
+    let factoryCalls = 0;
+    const built = await buildSupervisorReviewRuntime({
+      environment, source: {},
+      loadConfigFn(overrides, options) { configCalls += 1; return loadConfig(overrides, options); },
+      createProvidersFn() { factoryCalls += 1; return {}; }
+    });
+    assert.equal(built.reason, "BAD_CONFIG", JSON.stringify(apiKey));
+    assert.equal(built.runtime, null);
+    assert.equal(configCalls, 0);
+    assert.equal(factoryCalls, 0);
+  }
+});
+
 async function connector(t, settings = {}, runnerOptions = {}) {
   const responseEvidencePolicy = settings.INNER_SIGNAL_RESPONSE_EVIDENCE === "on" ? "enforced" : "advisory";
   const env = await makeReplyEnvironment(t, { startListener: false, cases: [CASE_ID], responseEvidencePolicy });
@@ -722,7 +739,10 @@ for (const source of ["external_draft", "backend_produced"]) {
     assert.equal(fetch.mock.callCount(), 1);
     if (source === "external_draft") {
       const status = await rig.call("get_reply_draft_status", { case_id: CASE_ID, idempotency_key: draft.idempotency_key });
-      assert.deepEqual(status.toolError, refused.toolError);
+      assert.equal(status.toolError, undefined);
+      assert.equal(status.value.status, "reviewing");
+      assert.equal(status.value.exportable, false);
+      assert.ok(status.value.artifact);
       assert.equal(fetch.mock.callCount(), 1);
     }
     const { candidate_responses: candidates } = await rig.env.reload();
@@ -730,6 +750,29 @@ for (const source of ["external_draft", "backend_produced"]) {
     assert.ok(candidates.every((candidate) => candidate.status !== "approved_for_delivery"));
   });
 }
+
+test("polling a failed draft returns its stored superseded status during cooldown", async (t) => {
+  let calls = 0;
+  const fetch = stubVenice(t, () => {
+    calls += 1;
+    if (calls === 1) return Response.json({ error: "Synthetic insufficient credit" }, { status: 402 });
+    return Response.json(completion(JSON.stringify({ findings: [], repair_induced_checks: [] })));
+  });
+  const rig = await connector(t, {}, { cooldownMs: 60_000, now: clock });
+  const failed = await rig.call("submit_reply_draft", draft);
+  assert.equal(failed.toolError.code, "VENICE_BALANCE_EXHAUSTED");
+  const replacement = await rig.call("submit_reply_draft", {
+    ...draft, text: "Synthetic replacement draft.", idempotency_key: "synthetic-replacement"
+  });
+  assert.equal(replacement.value.status, "approved");
+  const status = await rig.call("get_reply_draft_status", { case_id: CASE_ID, idempotency_key: draft.idempotency_key });
+  assert.equal(status.toolError, undefined);
+  assert.equal(status.value.status, "superseded");
+  assert.equal(status.value.exportable, false);
+  const byArtifact = await rig.call("get_reply_draft_status", { case_id: CASE_ID, artifact_id: status.value.artifact.artifact_id });
+  assert.equal(byArtifact.value.status, "superseded");
+  assert.equal(fetch.mock.callCount(), 2);
+});
 
 test("Venice IP refusal leaves the draft unapproved", async (t) => {
   const fetch = stubVenice(t, () => Response.json({ error: "Synthetic IP not allowed" }, { status: 403 }));
@@ -827,6 +870,38 @@ for (const transport of ["anthropic", "venice"]) {
     });
   }
 }
+
+test("private backend case_audit keeps malformed completion text out of the review error", async (t) => {
+  const env = await makeReplyEnvironment(t, { startListener: false, cases: [CASE_ID] });
+  const draftAccess = env.access.supervisorDraftAccess;
+  const built = await buildSupervisorReviewRuntime({
+    environment: { ...VENICE_SETTINGS, OPENAI_API_KEY: OPENAI_KEY, THERAPY_PROCESSING_MODE: "reviewed" },
+    privateRoot: env.rootDir,
+    source: draftAccess.source
+  });
+  assert.equal(built.reason, null);
+  t.after(() => built.spendLock.release());
+  const fixture = JSON.parse(await fs.readFile(new URL("../fixtures/mock-responses/A001.json", import.meta.url), "utf8"));
+  const extraction = {
+    ...fixture.anthropic.case_extraction, path_update: null, relational_readiness: null,
+    romance_guide_context: null, threat_pathway: null, compatibility_assessment: null
+  };
+  const fetch = t.mock.method(globalThis, "fetch", async (url) => {
+    if (url === VENICE_URL) return Response.json(completion(JSON.stringify(extraction)));
+    assert.equal(url, "https://api.openai.com/v1/responses");
+    return Response.json({ output_text: MALFORMED_COMPLETION });
+  });
+  const drafts = createPrivateSupervisorDraftService({ privateCaseSource: draftAccess.source, modelRuntime: built.runtime, maximumInvocationAttempts: 1 });
+  const ticket = await draftAccess.authorize(CASE_ID, authContext);
+  await assert.rejects(drafts.submitCandidateForReview({
+    caseId: CASE_ID, source: "backend_produced", idempotencyKey: draft.idempotency_key, authContext: ticket, channel: "authenticated_agent"
+  }), (error) => {
+    assert.equal(error.code, "SUPERVISOR_REVIEW_UNAVAILABLE");
+    assertPrivateParseError(error);
+    return true;
+  });
+  assert.deepEqual(fetch.mock.calls.map(({ arguments: [url] }) => url), [VENICE_URL, "https://api.openai.com/v1/responses"]);
+});
 
 test("CLI children use CLI providers and cannot inherit the Venice key", async (t) => {
   const privateRoot = await tempDir(t);

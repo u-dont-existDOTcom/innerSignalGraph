@@ -325,10 +325,23 @@ export function createSupervisorReplyTools({ draftAccess, drafts, runner, isClos
         ? supervisorOperationKeyForIdempotencyKey(caseId, args.idempotency_key)
         : await drafts.findReviewLineage({ caseId, artifactId: args.artifact_id, authContext: ticket });
       const idempotencyKey = args.idempotency_key ?? null;
-      const joined = runner.watch({ caseId, lineage: operationKey });
+      let stored;
+      let notFound;
+      try { stored = await drafts.getReviewStatus({ caseId, operationKey, authContext: ticket }); }
+      catch (error) {
+        if (error?.code !== "SUPERVISOR_ARTIFACT_NOT_FOUND") throw error;
+        notFound = error;
+      }
+      if (stored && stored.status !== "reviewing") return value(stored);
+      let joined;
+      try { joined = runner.watch({ caseId, lineage: operationKey }); }
+      catch (error) {
+        // A synchronous watch error is a remembered failure. Keep the cooldown and show the stored draft when one exists.
+        if (stored) return value(stored);
+        throw error;
+      }
       if (joined) return presentOutcome(await joined, { caseId, operationKey, idempotencyKey, ticket });
-      const stored = await drafts.getReviewStatus({ caseId, operationKey, authContext: ticket });
-      if (stored.status !== "reviewing") return value(stored);
+      if (notFound) throw notFound;
       if (!reviewAvailable) return unavailable();
       const outcome = await runReview({
         caseId,

@@ -496,16 +496,18 @@ for (const [name, response, message] of [
 
 test("the Anthropic request deadline aborts fetch and keeps the full hold", async (t) => {
   const file = await spendFile(t);
+  let requestSignal;
   const stub = stubResponse(t, file, async (_, { signal }) => {
+    requestSignal = signal;
     await delay(500, undefined, { signal });
     assert.fail("the request deadline should abort fetch");
   }, { timeoutMs: 25 });
   await assert.rejects(stub.generate(), (error) => {
     assert.equal(error.message, "Anthropic request failed during generation.");
-    assert.equal(error.cause?.name, "AbortError");
-    assert.equal(error.cause?.cause?.name, "TimeoutError");
+    assert.equal(error.cause, undefined);
     return true;
   });
+  assert.equal(requestSignal.reason?.name, "TimeoutError");
   assert.deepEqual(await read(file), row("2026-11-29", stub.hold()));
 });
 

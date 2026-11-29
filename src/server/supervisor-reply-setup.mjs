@@ -31,7 +31,7 @@ const REAL_MODES = Object.freeze(["api", "cli"]);
 const ANTHROPIC_ONLY = Object.freeze(["anthropic"]);
 const DEFAULT_INVOCATION_ATTEMPTS = 2;
 const hasKey = (value) => typeof value === "string" && value.trim() !== "";
-const hasVeniceKey = (value) => hasKey(value) && value === value.trim() && !/\p{Cc}/u.test(value);
+const hasClaudeTransportKey = (value) => hasKey(value) && value === value.trim() && !/\p{Cc}/u.test(value);
 
 export function supervisorRepliesEnabled(environment = process.env) {
   const reading = readOnOffSetting(environment[SUPERVISOR_REPLY_SETTING]);
@@ -47,7 +47,7 @@ export async function buildSupervisorReviewRuntime({ environment = process.env, 
   if (!REAL_MODES.includes(environment.INNER_SIGNAL_MODE)) return unavailable("NO_PROVIDER_MODE");
   const api = environment.INNER_SIGNAL_MODE === "api";
   const venice = api && transport === "venice";
-  if (api && !(venice ? hasVeniceKey(environment.VENICE_API_KEY) : hasKey(environment.ANTHROPIC_API_KEY))) return unavailable("BAD_CONFIG");
+  if (api && !hasClaudeTransportKey(venice ? environment.VENICE_API_KEY : environment.ANTHROPIC_API_KEY)) return unavailable("BAD_CONFIG");
   const anthropicOnly = api && !hasKey(environment.OPENAI_API_KEY);
   try {
     const loadConfig = loadConfigFn ?? (await import("../core/config.mjs")).loadConfig;

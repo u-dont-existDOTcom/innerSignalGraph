@@ -26,7 +26,7 @@ export class AnthropicProvider {
     this.privateInferenceIsolation = Object.freeze({ packetOnly: true, freshContextPerGenerate: true, tools: false, filesystem: false, sessionPersistence: false, transport: "anthropic-messages-api" });
   }
 
-  async generate({ system, user, metadata = {} }) {
+  async generate({ system, user }) {
     const body = JSON.stringify({
       model: this.model,
       max_tokens: this.maxOutputTokens,
@@ -34,12 +34,12 @@ export class AnthropicProvider {
       messages: [{ role: "user", content: user }]
     });
     if (this.requestBudget) {
-      return this.requestBudget(this.model, body, this.maxOutputTokens, (recordReceipt) => this.#generate(body, metadata, recordReceipt));
+      return this.requestBudget(this.model, body, this.maxOutputTokens, (recordReceipt) => this.#generate(body, recordReceipt));
     }
-    return this.#generate(body, metadata);
+    return this.#generate(body);
   }
 
-  async #generate(body, metadata, recordReceipt) {
+  async #generate(body, recordReceipt) {
     const apiKey = this.apiKey;
     const response = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
@@ -51,8 +51,8 @@ export class AnthropicProvider {
       body,
       ...(recordReceipt ? { redirect: "error" } : {}),
       signal: AbortSignal.timeout(this.timeoutMs)
-    }).catch((cause) => {
-      throw new ProviderError(`Anthropic request failed during ${metadata.stage ?? "generation"}.`, { cause });
+    }).catch(() => {
+      throw new ProviderError("Anthropic request failed during generation.");
     });
 
     const requestId = response.headers.get("request-id") ?? undefined;
