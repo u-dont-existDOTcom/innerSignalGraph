@@ -86,9 +86,15 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       throw fail("VALIDATION_ERROR", "Choose the preview and its date order, or go on with the reading already kept.");
     }
     const ticket = admit(caseId);
+    const previous = attempts.get(caseId);
+    if (previous) {
+      if (!previous.controller.signal.aborted || previous.kind === "copy") throw busy();
+      await previous.settled;
+      check(ticket);
+      admit(caseId);
+      if (attempts.has(caseId)) throw busy();
+    }
     const attempt = { controller: new AbortController(), kind: "reading", started: now(), calls: 0, completedCalls: 0, summaryCalls: 0, callMs: 0, page: null };
-    if (attempts.get(caseId) && !attempts.get(caseId).controller.signal.aborted) throw busy();
-    if (attempts.get(caseId)?.kind === "copy") throw busy();
     attempts.set(caseId, attempt);
     forget(caseId);
     liveReads.add(attempt);
@@ -142,13 +148,14 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       attempt.kind = "copy";
       try {
         const signingKey = await readingModule.readReadingKey(trialDir, caseId);
-        let built, uploadDigest;
+        let built, uploadDigest, shortenedPages;
         try {
           built = await service.withJournalCorpus(caseId, reading.corpus_id, readingModule.READING_STORAGE, async ({ corpusStore, reference }) => {
             guard();
             if (reference.active_generation !== null || reference.visibility_epoch !== 0) throw changed();
-            const { pages, observations, uploadDigest: digest } = await readingModule.verifyStoredReading(corpusStore, reading, signingKey, guard);
+            const { pages, observations, uploadDigest: digest, shortenedPages: shortened } = await readingModule.verifyStoredReading(corpusStore, reading, signingKey, guard);
             uploadDigest = digest;
+            shortenedPages = shortened;
             await readLocked(() => guard());
             const { buildJournalUploadCopy } = await import("../journal-import/journal-upload.mjs");
             const store = {
@@ -180,7 +187,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
             || reference.visibility_epoch !== candidate.epoch) throw changed();
           const journal = { ...found.entry.journal, corpus_id: reading.corpus_id,
             uploads: [...new Set([...(found.entry.journal.uploads ?? []), uploadDigest])],
-            copy_counts: { pages: reading.pages, passages: verified.passages_verified } };
+            copy_counts: { pages: reading.pages, passages: verified.passages_verified, ...(shortenedPages ? { shortenedPages } : {}) } };
           delete journal.reading;
           await updateRunnerJournal(trialDir, list, found, journal, { check: guard, onRenamed: () => { named = true; } });
         });
@@ -315,7 +322,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
 
   async function changeAttempt({ caseId }, cancel) {
     const ticket = admit(caseId);
-    return inQueue(ticket, async () => {
+    const attempt = await inQueue(ticket, async () => {
       const { list, found } = await person(caseId);
       const reading = found.entry.journal.reading;
       const attempt = attempts.get(caseId);
@@ -328,8 +335,11 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
         await updateRunnerJournal(trialDir, list, found, journal, { check: () => check(ticket) });
       }
       if (cancel) forget(caseId);
-      return cancel ? { cancelled: true } : { stopped: true };
+      return attempt;
     }, { lock: true });
+    // The stopped worker can still be unwinding a write that needs the queue or lock.
+    if (!cancel) await attempt?.settled;
+    return cancel ? { cancelled: true } : { stopped: true };
   }
 
   async function status({ caseId }) {
@@ -396,7 +406,8 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       state: running ? (attempt.kind === "copy" ? "copying" : "reading")
         : publishedAndLost ? "unavailable" : complete ? "copy_ready" : progress?.toRead === 0 && progress.pending.length ? "pending" : "stopped",
       code: running || reading?.token !== outcome?.token ? null : outcome?.code ?? null,
-      pages: reading?.pages ?? 0, read: progress?.read ?? 0, pending: progress?.pending ?? [], toRead: remaining,
+      pages: reading?.pages ?? 0, read: progress?.read ?? 0, shortenedPages: progress?.shortenedPages ?? 0,
+      pending: progress?.pending ?? [], toRead: remaining,
       page: running ? attempt.page : null, calls: attempt?.calls ?? outcome?.calls ?? 0, minutes: Math.floor(elapsed / 60000), minutesLeft: estimate
     };
     return view;

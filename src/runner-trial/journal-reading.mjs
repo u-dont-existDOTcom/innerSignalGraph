@@ -5,7 +5,7 @@ import { RuntimeError } from "../core/errors.mjs";
 import { journalSchema, validateJournalSchema } from "../journal-import/contracts.mjs";
 import { readingPageHoldDigests } from "../journal-import/journal-upload.mjs";
 import { journalRoleInstruction } from "../journal-import/provider-port.mjs";
-import { createReadingFirstPortAdapter } from "../journal-import/reading-first-port-adapter.mjs";
+import { createReadingFirstPortAdapter, projectPageObservation, RUNNER_PAGE_OBSERVATION_BYTES } from "../journal-import/reading-first-port-adapter.mjs";
 import { verifiedReadingFirstSynthesis } from "../journal-import/reading-first-runtime-gate.mjs";
 import { produceReadingFirstJournal } from "../journal-import/reading-first-source-producer.mjs";
 import { splitQuoteUnits } from "../journal-import/quote-index.mjs";
@@ -69,7 +69,7 @@ async function writeReadingObject(store, objectId, value, beforeWrite, signal) {
   const encoded = Buffer.from(JSON.stringify(value), "utf8");
   try {
     if (encoded.length > JOURNAL_OBJECT_PAYLOAD_MAX_BYTES) {
-      const reading_chunks = await store.writeChunkedOriginal({ objectId: `${objectId}:data`, bytes: encoded, check: beforeWrite, signal });
+      const reading_chunks = await store.writeChunkedOriginal({ objectId: `${objectId}:data:${sha(encoded)}`, bytes: encoded, check: beforeWrite, signal });
       await beforeWrite();
       await store.writeJsonObject({ objectId, value: { reading_chunks }, signal });
     } else {
@@ -198,19 +198,27 @@ export async function readPageLedger(store, pages, check = () => {}) {
         reason = entry.reason;
       }
     }
-    ledger.set(n, { evidence, entries, reason });
+    ledger.set(n, { evidence, entries, reason, shortened: evidence && observationWasShortened(evidence, readingEvidenceId(n)) });
   }
   return ledger;
 }
 
 export function ledgerProgress(ledger) {
   let read = 0;
+  let shortenedPages = 0;
   const pending = [];
   for (const [page, item] of ledger) {
-    if (item.evidence) read += 1;
-    else if (item.reason) pending.push({ page, reason: item.reason, retryable: readingReasonCanRetry(item) });
+    if (item.evidence) {
+      read += 1;
+      shortenedPages += Number(item.shortened);
+    } else if (item.reason) pending.push({ page, reason: item.reason, retryable: readingReasonCanRetry(item) });
   }
-  return { pages: ledger.size, read, pending, toRead: ledger.size - read - pending.length };
+  return { pages: ledger.size, read, shortenedPages, pending, toRead: ledger.size - read - pending.length };
+}
+
+function observationWasShortened({ page, source_page_sha256, observation }, private_reference) {
+  const projected = projectPageObservation({ page, source_page_sha256, private_reference }, observation, RUNNER_PAGE_OBSERVATION_BYTES);
+  return projected.source_findings.length < observation.source_findings.length;
 }
 
 function readingReasonCanRetry({ reason, entries }) {
@@ -318,7 +326,7 @@ export async function runJournalReading({ store, trialDir, caseId, reading, work
     const adapter = createReadingFirstPortAdapter({
       port, grant: { purpose: "organize_search" }, generation: reading.token, sourceSha256: reading.source_sha256,
       readEvidence: (id) => readReadingObject(store, id),
-      maxPageObservationBytes: 20_000,
+      maxPageObservationBytes: RUNNER_PAGE_OBSERVATION_BYTES,
       knownState: { source_scope: "journal_only", known_vs_new_scope: "imported_journal_only",
         case_history_comparison: "pending_separate_authorized_step" }
     });
@@ -362,6 +370,7 @@ export async function runJournalReading({ store, trialDir, caseId, reading, work
         invariant(jsonSha(await readReadingObject(store, id)) === jsonSha(kept), "JOURNAL_READING_FIRST_SOURCE_PERSISTENCE_FAILED");
         if (n) {
           ledger.get(n).evidence = kept;
+          ledger.get(n).shortened = observationWasShortened(kept, id);
           report();
           last = null;
         }
@@ -408,5 +417,6 @@ export async function verifyStoredReading(store, reading, key, check) {
   invariant(upload?.token === reading.token && upload.source_sha256 === reading.source_sha256
     && typeof upload.upload_sha256 === "string" && /^[0-9a-f]{64}$/u.test(upload.upload_sha256),
   "JOURNAL_READING_FIRST_PAGE_BINDING_INVALID");
-  return { pages, observations, uploadDigest: upload.upload_sha256 };
+  const shortenedPages = observations.filter((evidence) => observationWasShortened(evidence, evidence.private_reference)).length;
+  return { pages, observations, shortenedPages, uploadDigest: upload.upload_sha256 };
 }

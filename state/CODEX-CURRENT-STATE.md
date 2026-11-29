@@ -12,6 +12,8 @@ Draft pull request 256, local branch `claude/runner-journal-steps-20261128`. The
 
 Fix round 1 orders consent withdrawal with stdin handoff, opens the listeners before the publication sweep, tombstones failed unnamed copies before Delete proceeds, and rechecks abort at the encrypted rename. Terminal shutdown and launcher disconnect drain journal work, and the summary bounds each page's serialized observation at 20,000 UTF-8 bytes. The external stage 3 report records the targeted verification and controlled removals. The checkout is retained for Claude's fix review. Hosted intake is unknown under the no-network instruction.
 
+Fix round 2 keys incomplete encrypted chunks by content, packs bounded page observations and child summaries into serialized packets of at most 42,000 UTF-8 bytes, and shows the number of shortened page observations in People. Reading Stop and Go wait for the old worker, which has a bounded abort. A fresh service sweeps an unnamed publication even after Cancel clears the reading pointer. The external stage 3 report records the test results and each removed and restored rule. The next step is Claude's offline review of this local branch.
+
 ## Runner trial journal upload and preview, stage 2 of 3 — 28 November 2026
 
 - The People tab accepts PDF, UTF-8 text or Markdown, Word, and sealed server copies. The file preview is local and in memory for at most 15 minutes. Sealed imports reuse the checked import under a one-time grant and need a cold-test pass before session use. Design 4.4–4.5 and the stage 2 plan set the limits.

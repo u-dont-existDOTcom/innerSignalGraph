@@ -1076,6 +1076,8 @@ function appendRunnerReadingStatus(target, person, status) {
     if (!copy.tested) line("Not tested yet: no reply uses it.");
     if (copy.warning) line("The runner couldn't confirm that the copy's last change was saved. Look at its status again after restarting.");
   }
+  const shortenedPages = copy?.shortenedPages ?? reading?.shortenedPages;
+  if (shortenedPages > 0) line(`Page observations shortened for the summary: ${shortenedPages}.`);
 }
 
 const runnerJournalStatuses = { request: 0, timer: null };

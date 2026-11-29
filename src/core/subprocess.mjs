@@ -3,6 +3,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ProviderError } from "./errors.mjs";
 
 const MAX_CAPTURE_BYTES = 20 * 1024 * 1024;
+const TIMEOUT_GRACE_MS = 100;
+const ABORT_GRACE_MS = 1000;
+const GROUP_POLL_MS = 20;
 const SEALED_INFERENCE_ENV_KEYS = new Set([
   "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR",
   "XDG_CONFIG_HOME", "XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS",
@@ -38,6 +41,8 @@ export function startSubprocess({
     let stdout = "";
     let stderr = "";
     let settled = false;
+    let aborting = false;
+    let deadlineGrace;
     let captureError = null;
 
     const child = spawn(command, args, {
@@ -57,26 +62,60 @@ export function startSubprocess({
         child.kill("SIGKILL");
       }
     };
-    const cancel = () => kill();
-    signal?.addEventListener("abort", cancel, { once: true });
-    const cleanup = () => {
+    const finish = (complete, value) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      clearTimeout(deadlineGrace);
       signal?.removeEventListener("abort", cancel);
+      handedOff();
+      complete(value);
+    };
+    const destroyPipes = () => {
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    const groupGone = () => {
+      if (!child.pid) return true;
+      if (process.platform === "win32") return child.exitCode !== null || child.signalCode !== null;
+      try { process.kill(-child.pid, 0); }
+      catch (error) { return error.code === "ESRCH"; }
+      return false;
+    };
+    const cancel = async () => {
+      if (deadlineGrace !== undefined) return;
+      aborting = true;
+      clearTimeout(timer);
+      const deadline = performance.now() + ABORT_GRACE_MS;
+      kill();
+      destroyPipes();
+      while (!groupGone()) {
+        await delay(GROUP_POLL_MS);
+        if (groupGone()) break;
+        if (performance.now() >= deadline) {
+          finish(reject, new ProviderError("The subprocess group did not stop.", { code: "SUBPROCESS_GROUP_STILL_RUNNING" }));
+          return;
+        }
+        kill();
+      }
+      finish(reject, signal.reason);
     };
     const timer = setTimeout(() => {
-      if (settled) return;
-      kill();
       captureError = new ProviderError(`${label} timed out after ${timeoutMs} ms.`, {
         details: { command, args }
       });
+      kill();
+      deadlineGrace = setTimeout(() => {
+        destroyPipes();
+        finish(reject, captureError);
+      }, TIMEOUT_GRACE_MS);
     }, timeoutMs);
+    signal?.addEventListener("abort", cancel, { once: true });
 
     child.on("error", (cause) => {
-      if (settled) return;
-      handedOff();
-      settled = true;
-      cleanup();
-      reject(new ProviderError(`Could not start ${label}.`, {
+      if (aborting) return;
+      finish(reject, new ProviderError(`Could not start ${label}.`, {
         cause,
         details: { command, args }
       }));
@@ -104,25 +143,10 @@ export function startSubprocess({
       }
     });
 
-    child.on("close", async (code, exitSignal) => {
-      if (settled) return;
-      handedOff();
-      settled = true;
-      cleanup();
-      if (signal?.aborted) {
-        // SIGKILL was sent to the whole group. Give its descendants time to exit as
-        // well, even if they closed the pipes before the group leader exited.
-        if (process.platform !== "win32" && child.pid) {
-          const deadline = Date.now() + 1000;
-          while (Date.now() < deadline) {
-            try { process.kill(-child.pid, 0); } catch { break; }
-            await delay(20);
-          }
-        }
-        return reject(signal.reason);
-      }
-      if (captureError) return reject(captureError);
-      resolve({ code, signal: exitSignal, stdout, stderr });
+    child.on("close", (code, exitSignal) => {
+      if (aborting) return;
+      if (captureError) finish(reject, captureError);
+      else finish(resolve, { code, signal: exitSignal, stdout, stderr });
     });
 
     child.stdin.on("error", (error) => {

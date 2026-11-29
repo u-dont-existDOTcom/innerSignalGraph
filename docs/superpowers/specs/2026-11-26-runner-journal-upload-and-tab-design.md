@@ -422,7 +422,7 @@ Its answer holds numbers and dates only:
 
 As built (pull request 3, stage 2). The preview gives the child bytes over IPC. All three child formats can read `parser-child.mjs`, `network-guard.mjs`, and their own adapter in `src/journal-import/parsers/`. The Word child can also read `src/core/zip.mjs`. The PDF child can also read `node_modules/` for PDF.js and its dependencies. The text and Markdown child reads only the two shared files and `text-adapter.mjs`. The parser's file-path caller also grants its one input file. Node permissions give all three children no file write grant. Before reading bytes, the child disables automatic diagnostic reports for signals, fatal errors and uncaught exceptions, and clears the report directory. The network guard blocks Node network modules through imports, CommonJS require, and `process.getBuiltinModule`. It also blocks `fetch` and `WebSocket`. The server preflight applies the import's 20,000-page ceiling separately to entries, date lines, paragraphs, and the estimated maximum number of quote pieces. Segmentation and date ordering both yield and check for a stop between slices.
 
-The preview caps entries and date lines at the source import's 20,000-page ceiling and yields between the two date readings. A ready preview is held for 15 minutes from its creation. The three slots include uploads in progress, and a replacement takes the previous ready preview's slot. The page shows the date order and keeps “Read it and copy it in” disabled with “Comes with the next build”.
+The preview caps entries and date lines at the source import's 20,000-page ceiling and yields between the two date readings. A ready preview is held for 15 minutes from its creation. The three slots include uploads in progress, and a replacement takes the previous ready preview's slot. The page shows the date order and enables “Read it and copy it in” for an eligible first-copy preview.
 
 **4.6 The reading (i81 1b).** "Read it and copy it in" starts it, once the page has said again what goes where, while the preview is
 live and under a journal consent in version 2's words, read again under the trial folder's lock.
@@ -436,7 +436,7 @@ live and under a journal consent in version 2's words, read again under the tria
 - **Stored before anything is sent.** The press makes the copy's corpus in the person's case (`journal-upload-` and 32 random
   hexadecimal characters, unpublished) and stores the reading pages' texts in it, encrypted, under the step's grant; inside the
   case's queue and then under the folder's lock, the list names it as the person's reading (`journal.reading`: the corpus, the reading
-  token, the ordered-page digest, the date order chosen, the number of pages, and when it started). The uploaded file's byte digest
+  token, the ordered-page digest, the date order chosen, the number of pages and the media type). The attempt's timing stays in server memory. The uploaded file's byte digest
   stays in the encrypted corpus until the list names the copy and records that digest in `journal.uploads`. The preview leaves memory
   and the corpus stays unpublished until the copy is built (4.7).
 - **Who reads, and how.** GPT, through the trial's own signed-in Codex worker, sealed as for the questions (an empty folder, no
@@ -477,6 +477,7 @@ live and under a journal consent in version 2's words, read again under the tria
   before keeping anything, the reading reads, under the folder's lock, that its attempt is still the current one, that the list still
   names this reading, that the deletion count hasn't moved and that the consent stands. The encrypted write checks the abort signal
   again just before renaming its temporary file into place. An ended attempt that reaches that check discards the temporary file.
+  Large writes name their chunks by the encoded record's digest and write the descriptor last, so a chunk kept before a stop cannot block a different answer.
 - **The mark, for i83 1a.** Each page's call asks for an envelope of the runner's own: the import's `source-reading-result`, unchanged,
   and beside it a list of which of its quotations are words about dying, death, suicide, self-harm or not wanting to live. The
   reading result alone goes through the import's checks, and whether the page is read depends on those alone. The mark is checked
@@ -484,14 +485,16 @@ live and under a journal consent in version 2's words, read again under the tria
   reading as spans of the page. A missing or malformed mark is kept as "no mark for this page" and never fails the page. The mark
   costs no other call and sends nothing more. It decides nothing about the page, the copy, the questions or the test; only the
   Journal tab reads it (i83 1a; 5.4, where a page without a valid mark shows no passage). Every reading writes it.
-- **The summary.** Once every page is read, the import's summary calls run over the kept readings (up to twelve pages a batch, then the
-  levels above), and the receipts are signed. Each page contributes at most 20,000 UTF-8 bytes as a serialized JSON observation,
-  including its metadata, full overview and as many complete findings with their qualifiers as fit in order. The full page answer
-  stays encrypted. A summary answer still outside its schema after two more asks stops the reading with its code, every page kept,
-  and "Go on reading" asks again.
+- **The summary.** Once every page is read, the import packs consecutive observations greedily, then packs consecutive child
+  summaries the same way at each level until one summary remains. A serialized JSON packet is at most 42,000 UTF-8 bytes including
+  wrapper and routing fields, with up to twelve items. Each page observation contributes at most 20,000 bytes including its
+  metadata, full overview and a prefix of complete findings with their qualifiers. Each child summary contributes at most 20,000
+  bytes including its metadata, the longest overview prefix that fits and then a prefix of complete changes. Two maximum-size items
+  fit together with the routing fields. The full page answer stays encrypted. A summary answer still outside its schema after two
+  more asks stops the reading with its code and every page kept. "Go on reading" asks again.
 - **What he sees.** The status route gives numbers only: the pages read, not read and to read, the page it is on, the minutes so
-  far, the time left at the mean of its own calls (shown from the third), the calls made, and each page not read by its number and
-  reason. The row shows it; nothing in it is a word of the journal.
+  far, the time left at the mean of its own calls (shown from the third), the calls made, each page not read by its number and
+  reason, and the count of page observations shortened for the summary when any were shortened. The row shows it in fixed words.
 - **Pages not read.** The import's reasons, as it gives them: `visual_pending` (a picture), `source_unavailable` (no text),
   `tool_refused`, `reader_output_invalid` (an answer still outside its schema; Codex gives no sign of a refusal, so a refusal by GPT
   most likely comes as this), `reader_evidence_invalid` (a quotation not in the page, a finding without one) and `reader_unavailable`
@@ -526,8 +529,7 @@ live and under a journal consent in version 2's words, read again under the tria
   from the questions tool's own calls as a precaution, and a reply's search, and the cold test's consumer and judge, which get what a
   reply's search gets, go on as built (the replies' reader is unchanged). A copy from the server isn't read, so nothing of this list
   applies to it.
-- **Stop, the runner's Restart and Stop, going on.** Stop ends the attempt and the call under way (its page goes again), keeps every
-  page read, and offers "Go on reading" and "Cancel". Restart and Stop at the top of the page don't wait for a reading: they ask
+- **Stop, the runner's Restart and Stop, going on.** Stop ends the attempt and waits for its worker to settle before returning. "Go on reading" also waits for that worker before starting a new attempt. The interrupted page goes again, and every page kept is reused. Restart and Stop at the top of the page ask
   first ("A journal is being read: it pauses, and goes on from where it stopped"), then, in this order: stop admitting readings and
   other journal work (a request after that is refused, `RUNNER_CLOSING`); end every reading's attempt and wait until none runs, which
   takes seconds; then close the gate for replies and deletions as pull request 254 does, which refuses while a reply or a deletion
@@ -535,7 +537,7 @@ live and under a journal consent in version 2's words, read again under the tria
   the reading doesn't go on by itself: the row shows it stopped. "Go on reading" sends no page whose reading is kept.
 - **Withdrawal, Delete, Cancel.** Before each call, under the folder's lock, the deletion count, the consent (in version 2's words)
   and the reading the list names are read again: a withdrawal or a Delete stops it before the next call. Cancel takes the reading off
-  the list; what was stored (the pages and their readings, encrypted, never published) stays unused until the case's Delete, since the
+  the list; its encrypted pages and readings stay unused until the case's Delete, since the
   store erases a single corpus only for a fresh unnamed sealed import that stopped (section 12).
 - **Time.** Not measured. A call carries a page's text and answers with up to 25 quotations and 30 findings, much more than the
   trial's writer calls, which took up to 20 s. At a guess of half a minute to a minute and a half a page, a journal of 100 reading
@@ -558,9 +560,9 @@ reading the list names (the same token) and its attempt (still the current one),
 the newest, at the same publication) are read again: if all stand, the list names the copy (`journal.corpus_id` for a first copy,
 `journal.pending_corpus_id` for Add more, i81 3a), takes off `journal.reading`, and keeps a digest of the file's bytes
 (`journal.uploads`, so the same file is refused for another person). Whatever fails or
-stops after publication and before naming tombstones the new corpus. Under the case queue and folder lock, the rollback checks
+stops after publication and before naming triggers rollback of the new corpus. Under the case queue and folder lock, the rollback checks
 that the generation and manifest still match and tombstones against the current epoch. It still runs when Delete is pending, before
-Delete takes the queue. After an abrupt stop, the
+Delete takes the queue. After an abrupt stop or failed rollback, the
 startup sweep tombstones any published upload corpus of a trial case that the list doesn't name. The server answers `/health` while
 the launcher holds the folder lock. Journal steps report busy until the sweep acquires the lock and finishes. A copy that fails before
 publication leaves the reading named on the list, so the copy can be tried again ("Copy it in") or the reading cancelled.
@@ -760,12 +762,12 @@ Each has fixed words on the page and a code, never words, wherever it is recorde
   read, so the owner reads again or cancels; a summary answer still outside its schema (it stops, the pages kept); a receipt, or a
   stored page, that doesn't verify (`JOURNAL_READING_FIRST_*`: no copy is built); Stop, Restart or Stop of the runner (it pauses); a
   late answer of an ended attempt (dropped); the server stopped (it shows as stopped at the next start, its pages kept); a full disk.
-- **The copy:** the consent withdrawn, or the person deleted, meanwhile (the new corpus is tombstoned, the list unchanged); a vault
-  write that fails before the publication (the reading stays as it was, named on the list); anything that fails after it, the check
-  included (the new corpus is tombstoned, and the list doesn't name it); the server stopping in between (the next start's sweep
-  tombstones it); Delete during a copy (the copy stops before its next write, and nothing of the case is written again); a full disk;
-  Add more on a copy from the server, or on a copy holding a passage that isn't active and unrestricted, or of a PDF with any page
-  that holds a picture or no text.
+- **The copy.** Failure before publication leaves the reading on the list. Failure after publication and before naming triggers
+  rollback. If taking the rollback folder lock times out or writing the tombstone fails, the publication stays active until a
+  successful sweep at the next start or a Delete. It stays unnamed even if Cancel clears the reading pointer, and replies never use
+  it. An abrupt stop in the same interval also leaves the publication for the next start's sweep. Delete during a copy stops it before
+  its next write and removes the case. Other limits include a full disk and Add more on a copy from the server, or on a copy holding
+  a passage that isn't active and unrestricted, or of a PDF with any page that holds a picture or no text.
 - **The cold test:** too few passages for the questions tool (`COLD_QUESTIONS_TOO_FEW_PASSAGES`) or subjects it may ask about
   (`COLD_QUESTIONS_TOO_FEW_SUBJECTS`); not enough questions written (`COLD_QUESTIONS_NOT_ENOUGH`, 3.5), a packet dropped for its form or
   refused included (3.2); in pull request 1, GPT's questions asked for anywhere but on an invented journal (3; each refused before any
@@ -835,7 +837,7 @@ as pull request 245 did.
 | R35 | The tab reads only passages a reply may quote | deleted, revoked and restricted passages never shown, nor counted as days |
 | R36 | Delete wins: no journal work admitted while a case is being deleted; each case's deletion count checked inside the queue, before each batch of object writes and before each call of the reading; Delete drains the case's journal work before it takes the queue | Delete between a preview and its reading, during the reading, during the copy's writes, and during a test; a request that arrives after the count rises and before the deletion ends: refused; nothing of the case is written again, and the case stays gone |
 | R37 | The case's queue before the folder's lock, everywhere | a turn waiting to deliver while a copy's last step and a promotion run: neither waits out the other |
-| R38 | Whatever fails after a publication tombstones that corpus; the start's sweep tombstones a published copy the list doesn't name; Cancel and the copy's last step are ordered by the case's queue and the lock | a failure of the check, of the consent and of the list's write after publication; a stop between publication and naming; a Cancel after the summary and before the publication, and one after the publication and before the naming: no copy named, the published one tombstoned |
+| R38 | A failure between publication and naming triggers rollback. The start's sweep tombstones a published copy the list doesn't name. The case's queue and lock order Cancel with the copy's last step. | Failed readback, consent or list write after publication triggers rollback. A stop between publication and naming leaves the copy for the sweep. Cancel before publication prevents it. Cancel after publication leaves the copy unnamed. If rollback fails, the next start's sweep tombstones it after Cancel. |
 | R39 | One counted set for the days, the lines and the counts, and the shown set never wider than it (5.1) | under i83's answer, 1a, a month with only excluded entries: no mark, no line, no count, no passage |
 | R40 | Add more builds on the newest copy; one copy in the making a person; one whose base is no longer the newest is refused; a newer one replaces the pending copy; a pass promotes only the pending copy it tested | A, then pending A+B, then a file C: the new copy holds A, B and C; the test of A+B stops with no receipt; an old pass can't promote; two additions at once: the second refused, or refused at its end when the first changed the base |
 | R41 | One budget a run: at most 150 distinct passages to GPT and 20 calls of its worker for the questions, every call asked again included; spent, the run stops with no test | "one budget a run: …" |
@@ -899,10 +901,15 @@ was asked as i84 and answered `1c` (see "What the owner decided"). No choice of 
 - The copy is protected like the rest of the trial, by its development key file: whoever can read the owner's files can open the
   vault (and the digests of hidden passages, beside it).
 - A preview's text stays in the server's memory until it is dropped (minutes); text in memory can't be wiped.
-- A replaced or withdrawn copy is tombstoned. Its encrypted objects stay until Delete, so each Add more adds a copy's size, as do a cancelled reading's stored text and readings. A stopped sealed import can erase the fresh, unnamed corpus it created.
+- A replaced copy is tombstoned. Its encrypted objects stay until Delete, so each Add more adds a copy's size, as do a cancelled reading's stored text and readings. A stopped sealed import can erase the fresh, unnamed corpus it created.
+- Withdrawing journal consent closes the journal gate. A client case that has already read its journal stops as a whole. The named
+  copy stays published and unused until consent is confirmed again or the case is deleted (owner decisions i77 4a and i75 2a).
+- If the rollback folder lock times out or the tombstone write fails, the publication stays active until a successful sweep at the
+  next start or a Delete. It stays unnamed even if Cancel clears the reading pointer, and replies never use it.
 - The reading sends the whole journal to OpenAI and is a long run on the owner's ChatGPT plan (4.6: roughly one to three hours for 100
   reading pages, not measured). Its findings and summary are GPT's provisional reading, kept encrypted with the copy and shown nowhere
-  in this slice; no reply reads them.
+  in this slice. The summary's 20,000-byte limit per serialized page observation can leave out findings from very dense pages.
+  Replies use the stored pages' quote index.
 - The reading reads text: a page with a picture, or without text, is never read, and with no review route and no partial copy in
   this slice, a journal with such a page, or with a page GPT won't answer in form, can't be copied in from a file (a copy from the
   server still can). Such a page is held back from later readings; after the person's Delete nothing of theirs is kept, the

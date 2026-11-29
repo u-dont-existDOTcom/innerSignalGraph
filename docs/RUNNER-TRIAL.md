@@ -150,6 +150,8 @@ does without a terminal what `--add-client` and `--journal-consent` do, through 
 
 **Read it and copy it in** sends the extracted journal to OpenAI through the runner's signed-in Codex, one page at a time. Stop, Restart and Stop of the runner pause the reading and keep completed pages. The row shows progress and pages that can be read again. The laptop builds the copy only after the encrypted reading and its signed receipts match the stored pages. The row says **Not tested yet: no reply uses it.** See `journal-reading.mjs`, `journal-reading-jobs.mjs` and `tests/runner-journal-steps.test.mjs`.
 
+The summary uses up to 20,000 UTF-8 bytes of each serialized page observation. This can leave findings from very dense pages out of the summary. People shows how many page observations were shortened when the count is positive. Replies use the stored pages' quote index.
+
 A change of the list waits up to ten seconds for the trial folder's lock, then the page says the runner is busy. A confirmation names the
 consent it was asked on, and one asked on a view that changed since (a withdrawal from the command, say) is refused; a withdrawal always
 holds. The routes are the owner page's only, with the Run log's checks (`GET /v1/runner/people`; `POST /v1/runner/people/add` and
@@ -261,7 +263,7 @@ A client's journal can inform their replies only through the session-use journal
 
    The Codex command runs in its read-only sandbox with command and fetch tools turned off for the model, and the runner refuses any tool event that represents an action, while the Codex process retains the network access it needs to reach OpenAI without runner-enforced model-only egress at the operating-system level.
 
-   GPT's questions require standing journal consent in version 2's words, including in an ordinary trial. A folder explicitly marked `invented-journals-only` also requires a copy whose first passage, in source order, is a passage a reply may quote with these exact words:
+   GPT's questions require standing journal consent in version 2's words, including in an ordinary trial. An `invented-journals-only` marker file must give group and others no permissions (`chmod 600` satisfies the check). In a folder with that marker, the copy's first passage in source order must be a passage a reply may quote with these exact words:
 
    ```text
    This journal is invented for a test of InnerSignal, and nothing in it is anyone's: no person wrote it, no person is in it, and no reply to any person will ever quote it.

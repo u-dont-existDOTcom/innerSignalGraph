@@ -88,8 +88,10 @@ function validateJournalFields(journal, name, { version, tab }) {
   if (Object.hasOwn(journal, "pending_corpus_id") && (!UPLOAD_CORPUS_ID.test(journal.pending_corpus_id)
     || !journal.corpus_id || journal.corpus_id === journal.pending_corpus_id)) invalid(`${name}'s pending journal copy is invalid.`);
   if (Object.hasOwn(journal, "copy_counts")) {
-    exactKeys(journal.copy_counts, ["pages", "passages"], "The journal copy counts");
-    if (!journal.corpus_id || Object.values(journal.copy_counts).some((count) => !Number.isSafeInteger(count) || count < 1)) {
+    const hasShortened = Object.hasOwn(journal.copy_counts ?? {}, "shortenedPages");
+    exactKeys(journal.copy_counts, hasShortened ? ["pages", "passages", "shortenedPages"] : ["pages", "passages"], "The journal copy counts");
+    if (!journal.corpus_id || Object.values(journal.copy_counts).some((count) => !Number.isSafeInteger(count) || count < 1)
+      || journal.copy_counts.shortenedPages > journal.copy_counts.pages) {
       invalid("The journal copy counts are invalid.");
     }
   }
