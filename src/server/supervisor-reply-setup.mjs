@@ -3,7 +3,7 @@ import { readSupervisorTransport } from "../core/config.mjs";
 import { readOnOffSetting } from "../core/on-off-setting.mjs";
 import { acquireFileWriterLock } from "../storage/shared-case-coordinator.mjs";
 import { hasAnthropicPrice } from "../providers/anthropic-prices.mjs";
-import { hasVenicePrice, veniceCallCostUsd, veniceMaximumCallCostUsd } from "../providers/venice-prices.mjs";
+import { hasVenicePrice } from "../providers/venice-prices.mjs";
 import { createPrivateSupervisorDraftService } from "../supervisor/private-supervisor-draft.mjs";
 import { createSupervisorReviewRunner } from "../supervisor/private-supervisor-review-runner.mjs";
 import { assertRegularSpendFile, createSupervisorSpendLedger, readSupervisorDailyCap, readSupervisorMonthlyCap, SUPERVISOR_SPEND_FILENAME } from "../supervisor/supervisor-spend.mjs";
@@ -29,7 +29,6 @@ import { createSupervisorReplyTools } from "./supervisor-reply-tools.mjs";
 export const SUPERVISOR_REPLY_SETTING = "INNER_SIGNAL_MCP_SUPERVISOR_DRAFTS";
 const REAL_MODES = Object.freeze(["api", "cli"]);
 const ANTHROPIC_ONLY = Object.freeze(["anthropic"]);
-const VENICE_PRICING = Object.freeze({ hasPrice: hasVenicePrice, maximumCallCostUsd: veniceMaximumCallCostUsd, callCostUsd: veniceCallCostUsd });
 const DEFAULT_INVOCATION_ATTEMPTS = 2;
 const hasKey = (value) => typeof value === "string" && value.trim() !== "";
 const hasVeniceKey = (value) => hasKey(value) && value === value.trim() && !/\p{Cc}/u.test(value);
@@ -63,7 +62,7 @@ export async function buildSupervisorReviewRuntime({ environment = process.env, 
       const hasPrice = venice ? hasVenicePrice : hasAnthropicPrice;
       if (![config.anthropicModel, config.responseRendererModel || config.anthropicModel].every(hasPrice)) return unavailable("NO_PRICE_FOR_MODEL");
       file = path.resolve(environment.INNER_SIGNAL_SUPERVISOR_SPEND_FILE ?? path.join(privateRoot, SUPERVISOR_SPEND_FILENAME));
-      spendLedger = createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, ...(venice ? VENICE_PRICING : {}) });
+      spendLedger = createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, transport });
       const routeOptions = { cacheSystemPrompt: true, requestBudget: spendLedger.requestBudget };
       providerOptions = {
         ...(anthropicOnly ? { providers: ANTHROPIC_ONLY } : {}),

@@ -48,12 +48,12 @@ import { validateCaseVariables } from "../guide-graph/validate.mjs";
 import { asCaseStageError, safeCaseStageFailure } from "./stage-failure.mjs";
 import { applyFocusReclassifications, decoratePlanWithFocusDiscipline, prepareFocusDiscipline } from "./focus-discipline.mjs";
 
-async function structuredCall(provider, prompt, metadata, validator, outputSchema, onProgress) {
+async function structuredCall(provider, prompt, metadata, validator, outputSchema, onProgress, privateOutput) {
   const started = Date.now();
   onProgress?.({ stage: metadata.stage, status: "started", detail: `${provider.id}/${provider.model}` });
   try {
     const raw = await provider.generate({ ...prompt, metadata, outputSchema });
-    const parsed = parseModelJson(raw.text, `${provider.id} ${metadata.stage}`);
+    const parsed = parseModelJson(raw.text, `${provider.id} ${metadata.stage}`, { privateOutput });
     const value = validator(parsed);
     const durationMs = Date.now() - started;
     onProgress?.({ stage: metadata.stage, status: "completed", detail: `${(durationMs / 1000).toFixed(1)}s` });
@@ -397,7 +397,8 @@ export async function runCaseExtraction({ context, provider, onProgress }) {
       return validateCaseSnapshot(value);
     },
     caseSnapshotGenerationSchema,
-    onProgress
+    onProgress,
+    context.privateModelOutput
   );
   // Carry a durable support-mode baseline mechanically. The extractor may supply a
   // one-turn support_mode_current override without erasing the stored preference.
@@ -488,7 +489,8 @@ export async function runCaseAudit({ context, snapshot, provider, onProgress }) 
       return validateCaseAudit(value);
     },
     caseAuditGenerationSchema,
-    onProgress
+    onProgress,
+    context.privateModelOutput
   );
 }
 

@@ -53,7 +53,7 @@ function assertPacketOnlyProvider(provider, role) {
 async function generatePacketOnly(provider, { prompt, outputSchema, metadata, validate }) {
   assertPacketOnlyProvider(provider, metadata.stage);
   const raw = await provider.generate({ ...prompt, outputSchema, metadata: { ...metadata, freshContext: true }, sealed: true });
-  const parsed = parseModelJson(raw.text, `private ${metadata.stage}`);
+  const parsed = parseModelJson(raw.text, undefined, { privateOutput: true });
   const value = validate(parsed);
   return {
     value,
@@ -179,11 +179,14 @@ export function createPrivateTherapyModelRuntime({ privateCaseSource, providers,
         trackerEntries: record.tracker_entries
       }, { ...config, ledgerMode: "off", devAutomationEnabled: false }, { currentTurnAt: runtimeTurn.inbound.received_at });
       const result = await runTieredTherapyPipeline({
-        context: responseEvidence ? { ...context, response_evidence: structuredClone(responseEvidence.view) } : journalEvidence ? {
+        context: {
           ...context,
-          journal_evidence: structuredClone(journalEvidence.packet),
-          journal_evidence_sha256: journalEvidence.sha256
-        } : context,
+          privateModelOutput: true,
+          ...(responseEvidence ? { response_evidence: structuredClone(responseEvidence.view) } : journalEvidence ? {
+            journal_evidence: structuredClone(journalEvidence.packet),
+            journal_evidence_sha256: journalEvidence.sha256
+          } : {})
+        },
         providers,
         config: { ...config, ledgerMode: "off", devAutomationEnabled: false },
         processingMode: userInput.processingMode ?? config.therapyProcessingMode ?? "auto"

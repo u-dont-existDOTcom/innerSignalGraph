@@ -11,11 +11,11 @@ import { enforceResponseContract } from "./response-contract.mjs";
 import { randomUUID } from "node:crypto";
 import { rejectSupervisorRevisionInTherapyPipeline } from "./pending-reply-revision.mjs";
 
-async function structuredCall(provider, prompt, metadata, validator, outputSchema, onProgress) {
+async function structuredCall(provider, prompt, metadata, validator, outputSchema, onProgress, privateOutput) {
   const started = Date.now();
   onProgress?.({ stage: `${metadata.stage}:${provider.id}`, status: "started", detail: provider.model });
   const raw = await provider.generate({ ...prompt, metadata, outputSchema });
-  const parsed = parseModelJson(raw.text, `${provider.id} ${metadata.stage}`);
+  const parsed = parseModelJson(raw.text, `${provider.id} ${metadata.stage}`, { privateOutput });
   const value = validator(parsed);
   const durationMs = Date.now() - started;
   onProgress?.({ stage: `${metadata.stage}:${provider.id}`, status: "completed", detail: `${(durationMs / 1000).toFixed(1)}s` });
@@ -44,7 +44,8 @@ export async function realizeAdjudication({ context, adjudication, provider, onP
     { stage: "realization", fixtureKey },
     validateRealization,
     realizationSchema,
-    onProgress
+    onProgress,
+    context.privateModelOutput
   );
   attempts.push({ stage: "realization", durationMs: rawResult.durationMs, provider: provider.id, model: provider.model });
   let enforced = enforceResponseContract(rawResult.value, {
@@ -76,7 +77,8 @@ export async function realizeAdjudication({ context, adjudication, provider, onP
       { stage: "realization_retry", fixtureKey },
       validateRealization,
       realizationSchema,
-      onProgress
+      onProgress,
+      context.privateModelOutput
     );
     attempts.push({ stage: "realization_retry", durationMs: rawResult.durationMs, provider: provider.id, model: provider.model });
     enforced = enforceResponseContract(rawResult.value, {
@@ -173,7 +175,8 @@ export async function runCompactAdversarialPipeline({ context, providers, config
     { stage: "deep_analysis", fixtureKey: "candidate" },
     validateCandidate,
     candidateSchema,
-    onProgress
+    onProgress,
+    context.privateModelOutput
   );
   const critique = await structuredCall(
     critic,
@@ -181,7 +184,8 @@ export async function runCompactAdversarialPipeline({ context, providers, config
     { stage: "deep_critique", fixtureKey: "critique_anthropic" },
     validateCritique,
     critiqueSchema,
-    onProgress
+    onProgress,
+    context.privateModelOutput
   );
   const adjudication = compactAdjudicationPacket(context, candidate.value, critique.value);
   const renderer = providers.renderer ?? providers.anthropic;
@@ -239,8 +243,8 @@ export async function runAdversarialPipeline({ context, providers, config, caseI
   let candidateResults;
   try {
     candidateResults = await Promise.all([
-      structuredCall(providers.openai, openaiCandidatePrompt, { stage: "candidate", fixtureKey: "candidate" }, validateCandidate, candidateSchema, onProgress),
-      structuredCall(providers.anthropic, anthropicCandidatePrompt, { stage: "candidate", fixtureKey: "candidate" }, validateCandidate, candidateSchema, onProgress)
+      structuredCall(providers.openai, openaiCandidatePrompt, { stage: "candidate", fixtureKey: "candidate" }, validateCandidate, candidateSchema, onProgress, context.privateModelOutput),
+      structuredCall(providers.anthropic, anthropicCandidatePrompt, { stage: "candidate", fixtureKey: "candidate" }, validateCandidate, candidateSchema, onProgress, context.privateModelOutput)
     ]);
   } catch (error) {
     if (!config.allowDegraded) throw error;
@@ -258,7 +262,8 @@ export async function runAdversarialPipeline({ context, providers, config, caseI
       { stage: "critique", fixtureKey: "critique_anthropic" },
       validateCritique,
       critiqueSchema,
-      onProgress
+      onProgress,
+      context.privateModelOutput
     ),
     structuredCall(
       providers.anthropic,
@@ -266,7 +271,8 @@ export async function runAdversarialPipeline({ context, providers, config, caseI
       { stage: "critique", fixtureKey: "critique_openai" },
       validateCritique,
       critiqueSchema,
-      onProgress
+      onProgress,
+      context.privateModelOutput
     )
   ]);
 
@@ -284,7 +290,8 @@ export async function runAdversarialPipeline({ context, providers, config, caseI
     { stage: "adjudication", fixtureKey: "adjudication" },
     validateAdjudication,
     adjudicationSchema,
-    onProgress
+    onProgress,
+    context.privateModelOutput
   );
 
   // The renderer deliberately receives the completed reasoning packet rather than

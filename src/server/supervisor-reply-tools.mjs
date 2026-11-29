@@ -209,7 +209,8 @@ export function createSupervisorReplyTools({ draftAccess, drafts, runner, isClos
   if (!runner || typeof runner.run !== "function" || typeof runner.watch !== "function") throw new TypeError("A supervisor review runner is required.");
   const unavailable = () => {
     if (reviewUnavailableReason === "NO_PRICE_FOR_MODEL") {
-      return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", "InnerSignal cannot review a draft because an Anthropic model used for review has no price. Nothing was approved.", { reasons: ["NO_PRICE_FOR_MODEL"] });
+      const table = reviewTransport === "venice" ? "Venice" : "Anthropic";
+      return toolError("SUPERVISOR_REVIEW_UNAVAILABLE", `InnerSignal cannot review a draft because a model used for review is missing from the ${table} price table. Nothing was approved.`, { reasons: ["NO_PRICE_FOR_MODEL"] });
     }
     if (reviewUnavailableReason === "SUPERVISOR_SPEND_LEDGER_BUSY") {
       const ledger = reviewTransport === "venice" ? "Venice spending ledger" : "spending ledger";

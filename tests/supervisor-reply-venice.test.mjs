@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { inspect } from "node:util";
 import { computeRuntimeFingerprint } from "../src/autopilot/runtime-fingerprint.mjs";
 import { loadConfig, readSupervisorTransport } from "../src/core/config.mjs";
 import { ProviderError } from "../src/core/errors.mjs";
@@ -12,8 +13,9 @@ import { ClaudeCliProvider } from "../src/providers/claude-cli.mjs";
 import { createProviders } from "../src/providers/factory.mjs";
 import { OpenAIProvider } from "../src/providers/openai.mjs";
 import { VeniceProvider } from "../src/providers/venice.mjs";
-import { hasVenicePrice, veniceCallCostUsd, veniceMaximumCallCostUsd } from "../src/providers/venice-prices.mjs";
+import { hasVenicePrice, veniceMaximumCallCostUsd, veniceReportedCostUsd } from "../src/providers/venice-prices.mjs";
 import { buildSupervisorReviewRuntime, createSupervisorReplyConnector } from "../src/server/supervisor-reply-setup.mjs";
+import { createPrivateSupervisorDraftService } from "../src/supervisor/private-supervisor-draft.mjs";
 import { createSupervisorSpendLedger } from "../src/supervisor/supervisor-spend.mjs";
 import { CASE_ID, makeReplyEnvironment } from "./fixtures/supervisor-reply-environment.mjs";
 
@@ -122,77 +124,70 @@ test("Venice rejects unpriced models before a call even without a budget", async
     await assert.rejects(provider({ model }).generate(PROMPT), { code: "NO_PRICE_FOR_MODEL" });
     assert.equal(hasVenicePrice(model), false);
     assert.equal(veniceMaximumCallCostUsd(model, "synthetic body", 1), null);
-    assert.equal(veniceCallCostUsd(model, USAGE, { usd: 0, diem: 1 }), null);
   }
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test("Venice holds and usage price both Claude models and each cache category", () => {
-  for (const [model, input, write5m, write1h, read, output] of [
-    [SONNET, 2, 2.5, 4, 0.10, 10], [OPUS, 4, 5, 8, 0.20, 20]
-  ]) {
+test("Venice holds use the highest input rate and full output budget for both models", () => {
+  for (const [model, write1h, output] of [[SONNET, 4, 10], [OPUS, 8, 20]]) {
     assert.equal(veniceMaximumCallCostUsd(model, "a🧪", 3) * 1_000_000, 5 * write1h + 3 * output);
     assert.equal(veniceMaximumCallCostUsd(model, "body", -1), null);
-    assert.equal(veniceCallCostUsd(model, USAGE) * 1_000_000, 500 * input + 200 * read + 100 * write5m + 200 * write1h + 20 * output);
-    assert.equal(veniceCallCostUsd(model, { prompt_tokens: 3, completion_tokens: 1, prompt_tokens_details: null }) * 1_000_000, 3 * input + output);
-    assert.equal(veniceCallCostUsd(model, { prompt_tokens: 3, completion_tokens: 0, prompt_tokens_details: { cache_creation_5m_input_tokens: 3 } }) * 1_000_000, 3 * write5m);
-    assert.equal(veniceCallCostUsd(model, { prompt_tokens: 3, completion_tokens: 0, prompt_tokens_details: { cache_write_tokens: 3 } }) * 1_000_000, 3 * write1h);
   }
 });
 
-test("Venice receipts require consistent usage or both non-negative finite cost components", () => {
-  for (const badUsage of [
-    {}, { ...USAGE, prompt_tokens: -1 }, { ...USAGE, completion_tokens: "20" },
-    { ...USAGE, total_tokens: 1019 }, { ...USAGE, prompt_tokens_details: [] },
-    ...Object.entries({
-      cached_tokens: "200", cache_creation_input_tokens: "300", cache_creation_1h_input_tokens: -1
-    }).map(([key, value]) => ({ ...USAGE, prompt_tokens_details: { ...USAGE.prompt_tokens_details, [key]: value } })),
-    { ...USAGE, prompt_tokens_details: { ...USAGE.prompt_tokens_details, cache_creation_5m_input_tokens: "1", cache_creation_1h_input_tokens: 0 } },
-    { ...USAGE, prompt_tokens_details: { ...USAGE.prompt_tokens_details, cached_tokens: 900 } },
-    { ...USAGE, prompt_tokens_details: { ...USAGE.prompt_tokens_details, cache_creation_input_tokens: 200 } }
-  ]) {
-    assert.equal(veniceCallCostUsd(SONNET, badUsage), null);
-    assert.equal(veniceCallCostUsd(SONNET, badUsage, { usd: 0, diem: 1 }), 1);
-  }
+test("Venice reported cost requires both non-negative finite numeric components", () => {
   for (const badCost of [{ usd: 1 }, { diem: 1 }, { usd: Infinity, diem: 0 }, { usd: 0, diem: Infinity },
     { usd: 1, diem: -1 }, { usd: -1, diem: 1 }, { usd: "1", diem: 0 }, { usd: 0, diem: null }]) {
-    assert.equal(veniceCallCostUsd(SONNET, null, badCost), null);
-    assert.equal(veniceCallCostUsd(SONNET, USAGE, badCost), 0.00227);
+    assert.equal(veniceReportedCostUsd(badCost), null, inspect(badCost));
   }
 });
 
 async function metered(t, options = {}) {
   const file = path.join(await tempDir(t), "spend.json");
   const ledger = createSupervisorSpendLedger({
-    file, dailyCapUsd: 5, monthlyCapUsd: 150, now: clock, hasPrice: hasVenicePrice,
-    maximumCallCostUsd: veniceMaximumCallCostUsd, callCostUsd: veniceCallCostUsd, ...options
+    file, dailyCapUsd: 5, monthlyCapUsd: 150, now: clock, transport: "venice", ...options
   });
   return { file, read: async () => JSON.parse(await fs.readFile(file, "utf8")), provider: provider({ requestBudget: ledger.requestBudget }) };
 }
 
-const contradictoryCacheUsage = (alias) => ({ ...USAGE, prompt_tokens_details: { ...USAGE.prompt_tokens_details, cache_write_tokens: alias } });
+const consistentUsage = {
+  ...USAGE, prompt_tokens_details: { ...USAGE.prompt_tokens_details, cache_creation_1h_input_tokens: 200 }
+};
+const contradictoryUsage = { ...USAGE, completion_tokens_details: { reasoning_tokens: 500 } };
+const reportedCost = { usd: 0.0004, diem: 0.0009 };
 
-for (const [label, payload, settlesAt] of [
-  ["usage only", { usage: USAGE }, 22700],
-  ["reported cost only", { cost: { usd: 0.0004, diem: 0.0009 } }, 13000],
-  ["usage larger", { usage: USAGE, cost: { usd: 0.0004, diem: 0.0009 } }, 22700],
-  ["reported cost larger", { usage: USAGE, cost: { usd: 0.001, diem: 0.0014 } }, 24000],
-  ["incomplete receipt", { usage: { prompt_tokens: 1 }, cost: { usd: 0 } }, null],
-  ...[250, 350].flatMap((alias) => [
-    [`contradictory cache counts (alias ${alias}) and complete cost`, { usage: contradictoryCacheUsage(alias), cost: { usd: 0.0004, diem: 0.0009 } }, 13000],
-    [`contradictory cache counts (alias ${alias}) and incomplete cost`, { usage: contradictoryCacheUsage(alias), cost: { usd: 0 } }, null]
-  ])
+test("Venice carries contradictory usage unchanged in the HTTP 200 receipt", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.json(completion("Synthetic reply.", {
+    usage: contradictoryUsage, cost: reportedCost
+  })));
+  let receipt;
+  const route = provider({ requestBudget: (_model, _body, _maxTokens, request) => request((value) => { receipt = value; }) });
+  await route.generate(PROMPT);
+  assert.deepEqual(receipt, { usage: contradictoryUsage, cost: reportedCost });
+});
+
+for (const [label, status, payload, settlesAt] of [
+  ["complete reported cost", 200, { cost: reportedCost }, 13_000],
+  ["complete reported cost and higher token counts", 200, { usage: consistentUsage, cost: reportedCost }, 13_000],
+  ["complete reported cost and contradictory token counts", 200, { usage: contradictoryUsage, cost: reportedCost }, 13_000],
+  ["usage and no reported cost", 200, { usage: consistentUsage }, null],
+  ["usage and only a USD charge", 200, { usage: consistentUsage, cost: { usd: 0 } }, null],
+  ["contradictory token counts and only a DIEM charge", 200, { usage: contradictoryUsage, cost: { diem: 0 } }, null],
+  ["complete zero cost", 200, { usage: consistentUsage, cost: { usd: 0, diem: 0 } }, 0],
+  ["complete reported cost and usage", 201, { usage: consistentUsage, cost: reportedCost }, null]
 ]) {
-  test(`Venice ledger settles a 200 with ${label}`, async (t) => {
+  test(`Venice ledger ${settlesAt === null ? "keeps the hold" : "settles at reported cost"} for HTTP ${status} with ${label}`, async (t) => {
     const rig = await metered(t);
     let hold;
     t.mock.method(globalThis, "fetch", async (_, options) => {
       hold = Buffer.byteLength(options.body, "utf8") * 40 + 100 * 100;
       assert.equal((await rig.read()).spendUnits, hold);
       assert.equal(options.redirect, "error");
-      return Response.json(completion("Synthetic reply.", payload));
+      return Response.json(completion("Synthetic reply.", payload), { status });
     });
-    assert.equal((await rig.provider.generate(PROMPT)).text, "Synthetic reply.");
+    const output = await rig.provider.generate(PROMPT);
+    assert.equal(output.text, "Synthetic reply.");
+    assert.deepEqual(output.usage, payload.usage);
     const expected = settlesAt ?? hold;
     assert.deepEqual(await rig.read(), { day: "2026-11-29", spendUnits: expected, month: "2026-11", monthSpendUnits: expected });
   });
@@ -266,9 +261,36 @@ test("Venice deadline aborts fetch and keeps the full hold", async (t) => {
 test("Venice cost above its hold records the charge and blocks further admission", async (t) => {
   const rig = await metered(t);
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json(completion("Synthetic reply.", { cost: { usd: 0, diem: 0.1 } })));
-  await assert.rejects(rig.provider.generate(PROMPT), { code: "SUPERVISOR_SPEND_ABOVE_HOLD" });
+  const aboveHold = { code: "SUPERVISOR_SPEND_ABOVE_HOLD", message: "A Venice receipt exceeded its spending hold." };
+  await assert.rejects(rig.provider.generate(PROMPT), aboveHold);
   assert.equal((await rig.read()).spendUnits, 1_000_000);
-  await assert.rejects(rig.provider.generate(PROMPT), { code: "SUPERVISOR_SPEND_ABOVE_HOLD" });
+  await assert.rejects(rig.provider.generate(PROMPT), aboveHold);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("Venice HTTP 402 survives a failed zero-cost settlement and blocks later calls", async (t) => {
+  let now = clock();
+  const rig = await metered(t, { now: () => now });
+  const rename = fs.rename;
+  let writes = 0;
+  t.mock.method(fs, "rename", async (...args) => {
+    if (++writes === 2) throw new Error("Synthetic settlement write failure.");
+    return rename(...args);
+  });
+  let hold;
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    hold = (await rig.read()).spendUnits;
+    return Response.json({ error: "Synthetic confidential provider detail" }, { status: 402 });
+  });
+  await assert.rejects(rig.provider.generate(PROMPT), {
+    name: "ProviderError", code: "VENICE_BALANCE_EXHAUSTED", message: "Venice returned HTTP 402.", details: { status: 402 }
+  });
+  assert.equal(writes, 2);
+  assert.ok(hold > 0);
+  assert.equal((await rig.read()).spendUnits, hold);
+  await assert.rejects(rig.provider.generate(PROMPT), { code: "SUPERVISOR_SPEND_LEDGER_UNREADABLE" });
+  now += 86_400_000;
+  await assert.rejects(rig.provider.generate(PROMPT), { code: "SUPERVISOR_SPEND_LEDGER_UNREADABLE" });
   assert.equal(fetch.mock.callCount(), 1);
 });
 
@@ -393,6 +415,19 @@ function stubVenice(t, respond) {
   });
 }
 
+test("the startup refusal for an unpriced Venice model names the Venice price table", async (t) => {
+  const fetch = stubVenice(t, () => assert.fail("unpriced models must be refused at startup"));
+  const rig = await connector(t, { RESPONSE_RENDERER_MODEL: "synthetic-unpriced" });
+  assert.equal(rig.tools.reviewAvailable, false);
+  const refused = await rig.call("submit_reply_draft", draft);
+  assert.deepEqual(refused.toolError, {
+    code: "SUPERVISOR_REVIEW_UNAVAILABLE",
+    message: "InnerSignal cannot review a draft because a model used for review is missing from the Venice price table. Nothing was approved.",
+    details: { reasons: ["NO_PRICE_FOR_MODEL"] }
+  });
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 for (const period of ["daily", "monthly"]) {
   test(`the Venice ${period} cap refusal names Venice`, async (t) => {
     const fetch = stubVenice(t, () => assert.fail("a cap refusal must precede fetch"));
@@ -495,6 +530,51 @@ test("Venice alone builds only Claude slots and reviews, repairs and approves an
 
 const balanceWords = "InnerSignal cannot review a draft right now because the review's daily Venice credit is used up. Nothing was approved.";
 
+test("the connector reports Venice credit when the HTTP 402 settlement write fails", async (t) => {
+  const fetch = stubVenice(t, () => Response.json({ error: "Synthetic confidential provider detail" }, { status: 402 }));
+  const rig = await connector(t);
+  const file = path.join(rig.env.rootDir, "supervisor-spend.json");
+  const rename = fs.rename;
+  let writes = 0;
+  t.mock.method(fs, "rename", async (from, to) => {
+    if (to === file && ++writes === 2) throw new Error("Synthetic settlement write failure.");
+    return rename(from, to);
+  });
+  const refused = await rig.call("submit_reply_draft", draft);
+  assert.deepEqual(refused.toolError, { code: "VENICE_BALANCE_EXHAUSTED", message: balanceWords });
+  assert.equal(writes, 2);
+  const later = await rig.call("submit_reply_draft", { ...draft, idempotency_key: "after-settlement-failure" });
+  assert.equal(later.toolError.code, "SUPERVISOR_SPEND_LEDGER_UNREADABLE");
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("polling reports a remembered Venice 402 after backend submission returned reviewing", async (t) => {
+  const { promise, resolve } = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let now = clock();
+  const fetch = stubVenice(t, () => {
+    started.resolve();
+    return promise;
+  });
+  const rig = await connector(t, { OPENAI_API_KEY: OPENAI_KEY }, { budgetMs: 0, cooldownMs: 60_000, now: () => now });
+  try {
+    const submitted = await rig.call("submit_reply_draft", { case_id: CASE_ID, source: "backend_produced", idempotency_key: draft.idempotency_key });
+    assert.equal(submitted.value.status, "reviewing");
+    assert.equal(submitted.value.artifact, null);
+    await started.promise;
+  } finally {
+    resolve(Response.json({ error: "Synthetic confidential provider detail" }, { status: 402 }));
+  }
+  await rig.tools.close(); // Drain the background job before polling its remembered failure.
+  const poll = () => rig.call("get_reply_draft_status", { case_id: CASE_ID, idempotency_key: draft.idempotency_key });
+  const status = await poll();
+  assert.deepEqual(status.toolError, { code: "VENICE_BALANCE_EXHAUSTED", message: balanceWords });
+  now += 60_000;
+  assert.equal((await poll()).toolError.code, "SUPERVISOR_ARTIFACT_NOT_FOUND");
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual((await rig.env.reload()).candidate_responses, []);
+});
+
 for (const source of ["external_draft", "backend_produced"]) {
   test(`Venice 402 makes ${source} review unavailable in fixed words with no approval`, async (t) => {
     const fetch = stubVenice(t, () => Response.json({ error: "Synthetic confidential provider detail", code: "INSUFFICIENT_BALANCE" }, { status: 402 }));
@@ -526,6 +606,60 @@ test("Venice IP refusal leaves the draft unapproved", async (t) => {
   assert.equal(candidates.length, 1);
   assert.notEqual(candidates[0].status, "approved_for_delivery");
 });
+
+const PRIVATE_SENTINEL = "PRIVATE_COMPLETION_SENTINEL";
+const MALFORMED_COMPLETION = `{"echo": nope "${PRIVATE_SENTINEL}"}`;
+
+function assertPrivateParseError(error) {
+  const chain = inspect(error, { depth: null, showHidden: true });
+  assert.equal(chain.includes(PRIVATE_SENTINEL), false, "private completion text escaped in the error chain");
+  let parsedError = error;
+  while (parsedError.cause) parsedError = parsedError.cause;
+  assert.equal(parsedError.code, "PRIVATE_MODEL_INVALID_JSON", "the error chain must retain the fixed parse error");
+  assert.equal(parsedError.message, "Private model completion was not valid JSON.");
+  assert.deepEqual(parsedError.details, { length: MALFORMED_COMPLETION.length });
+  assert.equal(parsedError.cause, undefined);
+}
+
+for (const transport of ["anthropic", "venice"]) {
+  for (const stage of ["audit", "repair", "backend extraction"]) {
+    test(`private ${stage} on ${transport} keeps malformed completion text out of the review error`, async (t) => {
+      const env = await makeReplyEnvironment(t, { startListener: false, cases: [CASE_ID] });
+      const draftAccess = env.access.supervisorDraftAccess;
+      const built = await buildSupervisorReviewRuntime({
+        environment: { ...VENICE_SETTINGS, [TRANSPORT]: transport, ANTHROPIC_API_KEY: ANTHROPIC_KEY, OPENAI_API_KEY: OPENAI_KEY },
+        privateRoot: env.rootDir,
+        source: draftAccess.source
+      });
+      assert.equal(built.reason, null);
+      t.after(() => built.spendLock.release());
+      const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
+        const venice = transport === "venice";
+        assert.equal(url, venice ? VENICE_URL : "https://api.anthropic.com/v1/messages");
+        const prompt = JSON.parse(options.body).messages.at(-1).content;
+        const text = stage === "repair" && prompt.startsWith("AUTHORIZED AUDIT PACKET\n")
+          ? JSON.stringify({
+            findings: [{ id: "finding:1", code: "SYNTHETIC_UNCERTAINTY", severity: "substantive", summary: "Synthetic repair is required." }],
+            repair_induced_checks: []
+          })
+          : MALFORMED_COMPLETION;
+        return Response.json(venice ? completion(text) : { id: "synthetic-messages-id", content: [{ type: "text", text }] });
+      });
+      const drafts = createPrivateSupervisorDraftService({ privateCaseSource: draftAccess.source, modelRuntime: built.runtime, maximumInvocationAttempts: 1 });
+      const backend = stage === "backend extraction";
+      const ticket = await draftAccess.authorize(CASE_ID, authContext);
+      await assert.rejects(drafts.submitCandidateForReview({
+        caseId: CASE_ID, source: backend ? "backend_produced" : draft.source, text: backend ? null : draft.text,
+        idempotencyKey: draft.idempotency_key, authContext: ticket, channel: "authenticated_agent"
+      }), (error) => {
+        assert.equal(error.code, "SUPERVISOR_REVIEW_UNAVAILABLE");
+        assertPrivateParseError(error);
+        return true;
+      });
+      assert.equal(fetch.mock.callCount(), stage === "repair" ? 2 : 1);
+    });
+  }
+}
 
 test("CLI children use CLI providers and cannot inherit the Venice key", async (t) => {
   const privateRoot = await tempDir(t);
@@ -561,17 +695,41 @@ fi
   assert.deepEqual(children, [{ probe: true, venice: false }, { probe: false, venice: false }, { probe: true, venice: false }, { probe: false, venice: false }]);
 });
 
-test("Venice renderer receives the same Claude prompt as the Anthropic transport", async (t) => {
-  let calls = 0;
-  t.mock.method(globalThis, "fetch", async (_, options) => {
+test("Venice renderer uses the Venice endpoint and Claude prompt on realization and retry", async (t) => {
+  const answer = "Synthetic reply.";
+  const node = "IC.CREDIBILITY_REPAIR";
+  const systems = [];
+  const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, VENICE_URL);
+    assert.equal(options.headers.Authorization, `Bearer ${VENICE_KEY}`);
     const { messages } = JSON.parse(options.body);
-    assert.match(messages[0].content, /^You are the Claude response realizer/u);
-    calls += 1;
-    return Response.json(completion(JSON.stringify({ answer: "Synthetic reply.", next_question: "", realized_nodes: [] })));
+    systems.push(messages[0].content);
+    const realized_nodes = systems.length === 1 ? [] : [{ id: node, evidence_quote: answer }];
+    return Response.json(completion(JSON.stringify({ answer, next_question: "", realized_nodes })));
   });
-  const rendered = await realizeAdjudication({ context: { userMessage: "Synthetic client message." }, adjudication: {}, provider: provider() });
-  assert.equal(rendered.value.answer, "Synthetic reply.");
-  assert.equal(calls, 1);
+  const rendered = await realizeAdjudication({
+    context: { userMessage: "Synthetic client message.", interventionContract: { primaryJob: { id: node } } },
+    adjudication: {}, provider: provider()
+  });
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.match(systems[0], /^You are the Claude response realizer/u);
+  assert.match(systems[1], /^You are the Claude response realizer/u);
+  assert.deepEqual(rendered.timing.attempts.map(({ stage, provider }) => ({ stage, provider })), [
+    { stage: "realization", provider: "venice" }, { stage: "realization_retry", provider: "venice" }
+  ]);
+  assert.equal(rendered.value.answer, answer);
+  assert.equal(rendered.value.responseContract.realizationCoveragePassed, true);
+});
+
+test("private realization keeps malformed completion text out of its error", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.json(completion(MALFORMED_COMPLETION)));
+  await assert.rejects(realizeAdjudication({
+    context: { userMessage: "Synthetic client message.", privateModelOutput: true },
+    adjudication: {}, provider: provider()
+  }), (error) => {
+    assertPrivateParseError(error);
+    return true;
+  });
 });
 
 test("deterministic renderer fallback needs no provider", async () => {
