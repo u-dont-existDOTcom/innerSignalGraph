@@ -25,8 +25,8 @@ const REVIEW_ROUTES = new Set(["source_reader", "authorized_operator_review"]);
 function invariant(ok, code) {
   if (!ok) throw new ValidationError(code, { code });
 }
-function nonempty(value) {
-  return typeof value === "string" && value.trim().length > 0 && value.length <= 320;
+export function isReadingFirstReference(value) {
+  return typeof value === "string" && value.trim().length > 0 && Array.from(value).length <= 320;
 }
 function digest(value) {
   return typeof value === "string" && DIGEST.test(value);
@@ -84,7 +84,7 @@ function checkCoverage(receipt, sourcePages) {
   const rows = receipt?.page_dispositions;
   invariant(Array.isArray(rows) && rows.length === sourcePages.length,
     "JOURNAL_READING_FIRST_COVERAGE_INCOMPLETE");
-  invariant(nonempty(receipt?.private_coverage_ref),
+  invariant(isReadingFirstReference(receipt?.private_coverage_ref),
     "JOURNAL_READING_FIRST_COVERAGE_REF_REQUIRED");
   let reviewed = 0;
   let pending = 0;
@@ -102,7 +102,7 @@ function checkCoverage(receipt, sourcePages) {
       invariant(entry.status === "REVIEWED_ALL_SOURCE_MODALITIES",
         "JOURNAL_READING_FIRST_COVERAGE_INVALID");
       reviewed += 1;
-      invariant(nonempty(entry.source_read_receipt_ref) &&
+      invariant(isReadingFirstReference(entry.source_read_receipt_ref) &&
         digest(entry.read_result_sha256) &&
         entry.reviewed_modalities === original.required_modalities,
         "JOURNAL_READING_FIRST_SOURCE_READ_RECEIPT_REQUIRED");
@@ -115,7 +115,7 @@ function checkCoverage(receipt, sourcePages) {
 
 export function initializeReadingFirstJournal({ source_sha256, page_count, generation, archive_receipt_ref }) {
   invariant(digest(source_sha256) && Number.isSafeInteger(page_count) && page_count > 0 &&
-    nonempty(generation) && nonempty(archive_receipt_ref),
+    isReadingFirstReference(generation) && isReadingFirstReference(archive_receipt_ref),
     "JOURNAL_READING_FIRST_SOURCE_INVALID");
   return {
     schema_version: 1, generation, source_sha256, page_count, phase: "SOURCE_STAGED",
@@ -131,7 +131,7 @@ export function advanceReadingFirstJournal(state, { to, receipt }, { attestation
   invariant(next === to, "JOURNAL_READING_FIRST_STAGE_ORDER_INVALID");
   invariant(receipt?.source_sha256 === state.source_sha256 && receipt?.generation === state.generation,
     "JOURNAL_READING_FIRST_SOURCE_BINDING_MISMATCH");
-  invariant(nonempty(receipt?.receipt_ref), "JOURNAL_READING_FIRST_RECEIPT_REQUIRED");
+  invariant(isReadingFirstReference(receipt?.receipt_ref), "JOURNAL_READING_FIRST_RECEIPT_REQUIRED");
   authenticateReceipt(to, receipt, attestationSecret);
 
   let sourceInventory = state.source_inventory;
@@ -147,7 +147,7 @@ export function advanceReadingFirstJournal(state, { to, receipt }, { attestation
     sourceCoverage = checkCoverage(receipt, sourceInventory);
   }
   if (to === "LONGITUDINAL_SYNTHESIZED") {
-    invariant(nonempty(receipt.synthesis_evidence_ref) &&
+    invariant(isReadingFirstReference(receipt.synthesis_evidence_ref) &&
       receipt.reading_receipt_ref === state.milestone_receipts.READING_DISPOSITIONED &&
       receipt.known_vs_new_reconciled === true &&
       receipt.longitudinal_counterexamples_checked === true,
@@ -159,14 +159,14 @@ export function advanceReadingFirstJournal(state, { to, receipt }, { attestation
     // scoped contract; this candidate does NOT provide a partial bypass.
     invariant(sourceCoverage?.pending === 0, "JOURNAL_READING_FIRST_REVIEW_PENDING");
     invariant(receipt.synthesis_receipt_ref === state.milestone_receipts.LONGITUDINAL_SYNTHESIZED &&
-      nonempty(receipt.index_generation) &&
+      isReadingFirstReference(receipt.index_generation) &&
       receipt.original_source_pointers_preserved === true &&
       receipt.read_derived_facets_included === true,
       "JOURNAL_READING_FIRST_INDEX_PRECONDITION_FAILED");
   }
   if (to === "GRAPH_BUILT") {
     invariant(receipt.index_receipt_ref === state.milestone_receipts.INDEX_BUILT &&
-      nonempty(receipt.graph_generation) &&
+      isReadingFirstReference(receipt.graph_generation) &&
       receipt.source_linked_events === true &&
       receipt.uncertainty_and_actor_provenance_preserved === true,
       "JOURNAL_READING_FIRST_GRAPH_PRECONDITION_FAILED");
@@ -180,7 +180,7 @@ export function advanceReadingFirstJournal(state, { to, receipt }, { attestation
   }
   if (to === "PUBLISHED") {
     invariant(receipt.verified_receipt_ref === state.milestone_receipts.VERIFIED &&
-      nonempty(receipt.authorized_publication_ref),
+      isReadingFirstReference(receipt.authorized_publication_ref),
       "JOURNAL_READING_FIRST_PUBLICATION_NOT_AUTHORIZED");
   }
   return {

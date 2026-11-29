@@ -83,10 +83,14 @@ export function startSubprocess({
       catch (error) { return error.code === "ESRCH"; }
       return false;
     };
+    const groupStillRunning = () => Object.assign(
+      new ProviderError("The subprocess group did not stop.", { code: "SUBPROCESS_GROUP_STILL_RUNNING" }),
+      { groupGone }
+    );
     const cancel = async () => {
-      if (deadlineGrace !== undefined) return;
       aborting = true;
       clearTimeout(timer);
+      clearTimeout(deadlineGrace);
       const deadline = performance.now() + ABORT_GRACE_MS;
       kill();
       destroyPipes();
@@ -94,7 +98,7 @@ export function startSubprocess({
         await delay(GROUP_POLL_MS);
         if (groupGone()) break;
         if (performance.now() >= deadline) {
-          finish(reject, new ProviderError("The subprocess group did not stop.", { code: "SUBPROCESS_GROUP_STILL_RUNNING" }));
+          finish(reject, groupStillRunning());
           return;
         }
         kill();
@@ -108,7 +112,7 @@ export function startSubprocess({
       kill();
       deadlineGrace = setTimeout(() => {
         destroyPipes();
-        finish(reject, captureError);
+        finish(reject, groupGone() ? captureError : groupStillRunning());
       }, TIMEOUT_GRACE_MS);
     }, timeoutMs);
     signal?.addEventListener("abort", cancel, { once: true });
@@ -145,6 +149,7 @@ export function startSubprocess({
 
     child.on("close", (code, exitSignal) => {
       if (aborting) return;
+      if (deadlineGrace !== undefined && !groupGone()) return;
       if (captureError) finish(reject, captureError);
       else finish(resolve, { code, signal: exitSignal, stdout, stderr });
     });

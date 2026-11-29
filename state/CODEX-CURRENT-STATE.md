@@ -21,6 +21,8 @@ Fix round 1 orders consent withdrawal with stdin handoff, opens the listeners be
 
 Fix round 2 keys incomplete encrypted chunks by content, packs bounded page observations and child summaries into serialized packets of at most 42,000 UTF-8 bytes, and shows the number of shortened page observations in People. Reading Stop and Go wait for the old worker, which has a bounded abort. A fresh service sweeps an unnamed publication even after Cancel clears the reading pointer. The external stage 3 report records the test results and each removed and restored rule. The next step is Claude's offline review of this local branch.
 
+Fix round 3 merges `origin/main` at `8050a665a` in `9413f69ca`. Stop and Restart report a worker group whose exit cannot be confirmed, and Go checks that group before starting another attempt. A reading can abandon its wait for an ordinary reply's capability probe. Schema length checks count Unicode code points, synthesis packets are measured in serialized UTF-8 bytes, and the call and time estimates account for every possible aggregation level. The final offline selections passed 234 targeted tests with invented data and stand-ins. The stage 3 report names the tests and records 24 controlled changes that failed and were restored. The next step is Claude's offline review of this branch. Hosted intake is unknown under the no-network instruction.
+
 ## Runner trial journal upload and preview, stage 2 of 3 — 28 November 2026
 
 - The People tab accepts PDF, UTF-8 text or Markdown, Word, and sealed server copies. The file preview is local and in memory for at most 15 minutes. Sealed imports reuse the checked import under a one-time grant and need a cold-test pass before session use. Design 4.4–4.5 and the stage 2 plan set the limits.

@@ -977,6 +977,7 @@ const RUNNER_READING_REASONS = Object.freeze({
   reader_unavailable: "The call didn't finish, or the page is too large"
 });
 const RUNNER_READING_FAILURES = Object.freeze({
+  SUBPROCESS_GROUP_STILL_RUNNING: "The reading's worker may still be running. Try again in a moment.",
   PLAN_LIMIT: "The ChatGPT plan limit stopped the reading. Go on reading when it is available again.",
   SIGN_IN_NEEDED: "The runner's Codex sign-in has lapsed.",
   CODEX_ACTION_TAKEN: "The reading stopped because the worker took an action.",

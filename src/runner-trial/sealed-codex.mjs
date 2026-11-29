@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { addAbortListener } from "node:events";
 import { randomUUID } from "node:crypto";
 import { ProviderError } from "../core/errors.mjs";
 import { startSubprocess, sealedInferenceEnvironment } from "../core/subprocess.mjs";
@@ -69,7 +70,17 @@ export class SealedCodexWorker {
       if (!capabilityCache.has(this.command)) capabilityCache.set(this.command, Promise.resolve(capabilities));
     }
     if (!capabilityCache.has(this.command)) capabilityCache.set(this.command, detectCodexCapabilities(this.command).catch((error) => { capabilityCache.delete(this.command); throw error; }));
-    const capabilities = await capabilityCache.get(this.command);
+    const probe = capabilityCache.get(this.command);
+    let capabilities;
+    if (signal) {
+      signal.throwIfAborted();
+      const { promise: aborted, reject } = Promise.withResolvers();
+      const listener = addAbortListener(signal, () => reject(signal.reason));
+      try { capabilities = await Promise.race([probe, aborted]); }
+      finally { listener[Symbol.dispose](); }
+    } else {
+      capabilities = await probe;
+    }
     const missing = REQUIRED_FLAGS.filter((flag) => !capabilities?.flags?.[flag]);
     if (missing.length) throw new ProviderError("The installed Codex CLI can't make a sealed runner call.", { code: "PRIVATE_INFERENCE_ISOLATION_UNAVAILABLE", details: { missing } });
     return capabilities;
@@ -105,7 +116,9 @@ export class SealedCodexWorker {
         try { await withSend(send); }
         catch (error) {
           child?.kill();
-          await child?.result.catch(() => {});
+          await child?.result.catch((failure) => {
+            if (failure?.code === "SUBPROCESS_GROUP_STILL_RUNNING") throw failure;
+          });
           throw error;
         }
       }
@@ -114,6 +127,7 @@ export class SealedCodexWorker {
         if (!withSend) send();
         run = await child.result;
       } catch (error) {
+        if (error?.code === "SUBPROCESS_GROUP_STILL_RUNNING") throw error;
         signal?.throwIfAborted();
         throw new ProviderError(`Runner ${stage} failed to finish.`, { code: /timed out/iu.test(error.message) ? "TIMEOUT" : "PROVIDER_FAILED", details: { stage } });
       }

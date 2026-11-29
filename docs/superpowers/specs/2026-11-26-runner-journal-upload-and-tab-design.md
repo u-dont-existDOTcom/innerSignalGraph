@@ -470,14 +470,17 @@ live and under a journal consent in version 2's words, read again under the tria
   yet when the run stopped is sent again, as one that had no answer.
 - **Each run is an attempt.** Every start, every "Go on reading" and every "Copy it in" tried again (4.7) makes an attempt id, under
   the case's queue and the folder's lock, kept in the server's memory with the reading; a copy tried again after a restart sends no
-  page, since every page's reading is kept. Stop, Cancel, a withdrawal, a Delete and a pause end the attempt first, then the call under way: the sealed worker gets an
-  abort signal that ends its process (pull request 3 adds it to `SealedCodexWorker.call` and the subprocess helper under it). Right
+  page, since every page's reading is kept. Stop, Cancel, a withdrawal, a Delete and a pause end the attempt first, then signal the
+  sealed worker to stop its process group. Right
   before each send, the final consent check and the handoff through closing the worker's stdin share one hold of the folder's
   lock. The worker waits for its answer with the lock released. Right
   before keeping anything, the reading reads, under the folder's lock, that its attempt is still the current one, that the list still
   names this reading, that the deletion count hasn't moved and that the consent stands. The encrypted write checks the abort signal
   again just before renaming its temporary file into place. An ended attempt that reaches that check discards the temporary file.
   Large writes name their chunks by the encoded record's digest and write the descriptor last, so a chunk kept before a stop cannot block a different answer.
+  If the runner cannot confirm that the worker's process group has exited, Stop and Restart report that the worker may still be running.
+  Go on reading checks that the group is gone before starting another worker for that person. A reading can stop waiting for a
+  capability check started by an ordinary reply while that reply's check continues.
 - **The mark, for i83 1a.** Each page's call asks for an envelope of the runner's own: the import's `source-reading-result`, unchanged,
   and beside it a list of which of its quotations are words about dying, death, suicide, self-harm or not wanting to live. The
   reading result alone goes through the import's checks, and whether the page is read depends on those alone. The mark is checked
@@ -495,10 +498,12 @@ live and under a journal consent in version 2's words, read again under the tria
 - **What he sees.** The status route gives numbers only: the pages read, not read and to read, the page it is on, the minutes so
   far, the time left at the mean of its own calls (shown from the third), the calls made, each page not read by its number and
   reason, and the count of page observations shortened for the summary when any were shortened. The row shows it in fixed words.
+  The preview and live estimates allow for packets holding only two items at each level. A failed summary call adds to the time spent
+  without counting as a finished packet.
 - **Pages not read.** The import's reasons, as it gives them: `visual_pending` (a picture), `source_unavailable` (no text),
   `tool_refused`, `reader_output_invalid` (an answer still outside its schema; Codex gives no sign of a refusal, so a refusal by GPT
   most likely comes as this), `reader_evidence_invalid` (a quotation not in the page, a finding without one) and `reader_unavailable`
-  (the call didn't finish, or the page is too large). A page is sent once. "Read again" sends again only the pages left for
+  (the call didn't finish, or the page is too large). Bounded retries and resumes can send a page whose answer was never kept. "Read again" sends again only the pages left for
   `reader_evidence_invalid` or `reader_unavailable`: never one refused or answered outside its schema, and never a page by another
   route, encoding, cut or model (the order's rule). The runner has no review route in this slice: the import's needs a person who
   reads the page, and for a client's journal who may see which page is the owner's decision, not this design's.
@@ -710,8 +715,9 @@ just now", with a code, never its words.
 | Replies | at most six quotations a turn (twelve after a repair's search), to the writer and the checker | mixed: OpenAI and Anthropic | i73, i75, i77; only with IS22's check on |
 | Anything else | none in this design | | the owner's: say, a model checking the tab's passages as they are shown, or a person reviewing pages the reading couldn't read (4.6) |
 
-The reading sends OpenAI the whole journal once, every page the reader can take, and Add more's new pages once more; nothing it sends
-goes to Anthropic. Then, in each run, the questions tool sends GPT again only the passages it sampled (150 at most), and
+The reading sends OpenAI each page the reader can take, including new pages from Add more. A page is sent once unless a bounded
+retry sends it again or an interrupted reading resumes without a saved answer for that page (4.6). The questions tool sends GPT only
+the passages it sampled (150 at most), and
 the test what a reply's search returns for each question, as built. The person's consent, in version 2's words (4.3), names the
 reading and both companies.
 
@@ -847,7 +853,7 @@ as pull request 245 did.
 | R45 | The reading's pages: a PDF's pages; a text, Markdown or Word file cut into whole passages, at most 4 KB and 40 a page, ending before an entry line in a page's last quarter; each page one source text of the copy | invented files of each kind: the cut, the source texts and the dates read across them |
 | R46 | A page's packet holds only the adapter's fields; a summary packet has the batch shape (overviews, findings, page numbers, digests, references) or the level shape (child summaries, their references and meaningful changes), with the journal-only scope, and never an `exact_source_anchors` array; all go to the sealed Codex worker whatever the arrangement, one call at a time | the packets of both summary shapes and of the pages inspected, under the claude arrangement too, and Add more's summaries over carried readings: no case or corpus id, label, file name, other page, quotation array or conversation |
 | R47 | No copy without a reading of every page whose receipts verify for exactly its source and pages, and whose pages' stored texts match the signed inventory's digests; no partial copy | a missing, forged or stale receipt, a page still pending, and a stored page whose bytes changed with the page count the same: no copy, and no route builds one without the missing page |
-| R48 | A page is sent once: "Read again" only for `reader_evidence_invalid` and `reader_unavailable`; a page left for `tool_refused` or `reader_output_invalid` never again, nor a passage or sentence of it in a later reading, however that reading cuts its pages | a stand-in that answers one page outside its schema three times: never sent again by "Read again", Add more, the same file uploaded again, or the same text cut into other pages and paragraphs; a page that timed out: sent again |
+| R48 | A page's kept answer is reused. Bounded retries and interrupted pages follow 4.6. "Read again" only for `reader_evidence_invalid` and `reader_unavailable`; a page left for `tool_refused` or `reader_output_invalid` never again, nor a passage or sentence of it in a later reading, however that reading cuts its pages | a stand-in that answers one page outside its schema three times: never sent again by "Read again", Add more, the same file uploaded again, or the same text cut into other pages and paragraphs; a page that timed out: sent again |
 | R49 | Only a page's reading that passed the import's checks lasts, and it is replayed, never sent again, after a Stop, a pause, a start or a cut between the answer and its keeping; an answer that failed them is kept nowhere; each run is an attempt, and an answer of an ended attempt is dropped by the check made before keeping it, also when the reading has gone on; Restart and Stop stop admitting journal work, then pause the readings, then close the gate | a stand-in counting the calls of each page across a Stop and a stand-in restart; answers that arrive after Stop, Cancel, a withdrawal, a Delete and a "Go on reading" that followed a Stop: none kept; a stop between receiving and keeping: that page sent again once; "Read again" after an answer that failed the checks: a fresh call; a reading asked for while Restart pauses the others: refused |
 | R50 | Add more's reading sends only the new pages; each earlier page's reading is written into the new ledger only when its page's digest matches; the summary and the receipts are made again; a PDF with any page holding a picture or no text is refused, on its page inventory, before entries are compared | the stand-in's calls: the new pages alone; a carried reading whose digest doesn't match: refused; a PDF with a new entry on a picture page, and one with a standalone page that holds only a picture: each refused, with the count, and nothing added |
 | R51 | The mark is checked apart from the reading result: a missing, malformed or valid mark leaves the page's acceptance, the copy and the questions the same; a valid one is kept as spans found as the quotations are | the same journal answered with valid marks, with none and with malformed ones (one naming a quotation that isn't there): the same pages read, the same copy, the same sample; only the valid marks kept |
@@ -963,8 +969,8 @@ was asked as i84 and answered `1c` (see "What the owner decided"). No choice of 
 - With `--provider codex` the cold test can't run with GPT's questions.
 - The page's words (the consent questions, the support line, the tab's sentences) are shown to the owner with the build that adds
   them.
-- Nothing here is measured or run on a real journal; of the build, pull request 1 is made with this design, and the rest is not
-  built.
+- This build includes stages 1 to 3 of pull request 256, from the People tab and consent through preview, reading and the first file
+  copy. The tests use invented journals.
 
 ## Appendix: Codex's reviews, and Claude's
 

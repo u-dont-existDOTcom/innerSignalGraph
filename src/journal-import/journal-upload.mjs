@@ -2,13 +2,13 @@ import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { RuntimeError } from "../core/errors.mjs";
 import { JOURNAL_GRAPH_CONTRACT } from "./contracts.mjs";
+import { runnerSynthesisCallUpperBound } from "./reading-first-port-adapter.mjs";
 import { QUOTE_DATE_DEFAULTS, QUOTE_NUMERIC_DATE_ORDERS, QUOTE_UNIT_DEFAULTS, entryDateLine, firstDayOf, resolveEntryDate,
   splitQuoteUnitsInSlices, timeOrderRunInSlices } from "./quote-index.mjs";
 
 const PAGE_BYTES = 4096;
 const PAGE_PASSAGES = 40;
 const READER_CHARACTERS = 60_000;
-const SUMMARY_BUNDLE = 12;
 const digest = (text) => createHash("sha256").update(text).digest("hex");
 // Use the source import's page ceiling for each kind of work, before making quote units.
 const SOURCE_UNIT_LIMIT = JOURNAL_GRAPH_CONTRACT.source_defaults.file_max_pages;
@@ -221,10 +221,10 @@ async function addMore(base, current, check) {
 
 function summarizeReading(pages) {
   const sendable = pages.filter((page) => !page.unavailable && !page.heldBack).length;
-  const summaryCalls = sendable ? Math.ceil(sendable / SUMMARY_BUNDLE) : 0;
+  const calls = sendable + runnerSynthesisCallUpperBound(sendable);
   return { pages: pages.length, unreadablePages: pages.filter((page) => page.unavailable).length,
-    heldBackPages: pages.filter((page) => page.heldBack).length, calls: sendable + summaryCalls,
-    minimumSeconds: sendable * 30, maximumSeconds: sendable * 90 };
+    heldBackPages: pages.filter((page) => page.heldBack).length, calls,
+    minimumSeconds: (sendable + Number(sendable > 0)) * 30, maximumSeconds: calls * 90 };
 }
 
 // Content stays private to the preview and its eventual reading. Only summary and date alternatives cross the HTTP boundary.

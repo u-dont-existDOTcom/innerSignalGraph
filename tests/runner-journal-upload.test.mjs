@@ -249,7 +249,7 @@ test("PDF keeps each native page once and counts empty, pictured and uncertain p
   ]);
   assert.equal(summary.dateOrders.month_first.entries, 3);
   assert.equal(summary.dateOrders.month_first.undatedEntries, 2);
-  assert.deepEqual(summary.dateOrders.month_first.reading, { pages: 4, unreadablePages: 2, heldBackPages: 0, calls: 3, minimumSeconds: 60, maximumSeconds: 180 });
+  assert.deepEqual(summary.dateOrders.month_first.reading, { pages: 4, unreadablePages: 2, heldBackPages: 0, calls: 3, minimumSeconds: 90, maximumSeconds: 270 });
 });
 
 test("text reading cuts only between passages, respects bytes, passage and last-quarter limits, retains the BOM, and tallies held-back pages and question floor", async () => {

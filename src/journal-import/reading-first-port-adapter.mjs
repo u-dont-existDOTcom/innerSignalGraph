@@ -14,6 +14,18 @@ export const RUNNER_PAGE_OBSERVATION_BYTES = 20_000;
 const MAX_CHILD_SUMMARY_BYTES = 20_000;
 const jsonBytes = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
 
+export function runnerSynthesisCallUpperBound(pageCount) {
+  let calls = 0;
+  // A runner packet always fits two bounded items and its routing fields.
+  // Greedy packing can leave one singleton at the end of each level.
+  for (let items = pageCount; items > 0;) {
+    items = Math.ceil(items / 2);
+    calls += items;
+    if (items === 1) break;
+  }
+  return calls;
+}
+
 function keepPrefix(record, field, limit) {
   const entries = record[field];
   record[field] = [];

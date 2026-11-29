@@ -1034,7 +1034,7 @@ test("a text preview writes nothing, shows only counts, dates and opaque id, pic
   const { day_first: day, month_first: month } = result.dateOrders;
   assert.deepEqual([day.firstDate, day.lastDate, day.entries, day.undatedEntries, day.writingDays, day.ambiguousDates, day.outOfOrder, month.outOfOrder],
     ["2020-03-20", "2020-04-03", 4, 2, 2, 1, 0, 1]);
-  assert.deepEqual(day.reading, { pages: 2, unreadablePages: 0, heldBackPages: 0, calls: 3, minimumSeconds: 60, maximumSeconds: 180 });
+  assert.deepEqual(day.reading, { pages: 2, unreadablePages: 0, heldBackPages: 0, calls: 3, minimumSeconds: 90, maximumSeconds: 270 });
   assert.match(result.previewId, /^[0-9a-f]{64}$/u);
   const steps = s.trial.journalSteps;
   const internal = steps.getPreview(steps.admit(a), result.previewId);
@@ -1749,8 +1749,9 @@ function keepWaiting(packet) {
   t.after(() => {
     if (pid) try { process.kill(-pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
   });
-  return { command, async received() {
-    const record = await pollValue(() => fs.readFile(marker, "utf8").then(JSON.parse).catch((error) => {
+  return { command, async received({ afterPid } = {}) {
+    const record = await pollValue(() => fs.readFile(marker, "utf8").then(JSON.parse).then(
+      (record) => record.pid === afterPid ? null : record).catch((error) => {
       if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
       return null;
     }), "The stand-in worker never received a packet.");
@@ -2631,6 +2632,134 @@ test("stage 3: subprocess abort retries SIGKILL and reports a group that outlast
   }
 });
 
+test("stage 3: a persistent group is reported at the deadline and when abort interrupts its grace", { timeout: 8000 }, async (t) => {
+  for (const abortInGrace of [false, true]) {
+    await t.test(abortInGrace ? "abort during deadline grace" : "deadline without abort", async (t) => {
+      const dir = await tempDir(t, "deadline-abort");
+      const marker = path.join(dir, "pid");
+      const worker = `
+    require("node:fs").writeFileSync(process.argv[1], String(process.pid));
+    setInterval(() => {}, 1000);
+      `;
+      const abort = new AbortController();
+      const running = runSubprocess({ command: process.execPath, args: ["-e", worker, marker], timeoutMs: 800, signal: abort.signal });
+      const done = assert.rejects(running, { code: "SUBPROCESS_GROUP_STILL_RUNNING" });
+      void done.catch(() => {});
+      const pid = await pollValue(() => fs.readFile(marker, "utf8").then(Number).catch(() => null), "The worker didn't start.");
+      const kill = process.kill;
+      let signals = 0;
+      let abortedAt;
+      t.mock.method(process, "kill", (target, signal) => {
+        if (target !== -pid || signal !== "SIGKILL") return kill(target, signal);
+        if (++signals === 1 && abortInGrace) queueMicrotask(() => {
+          abortedAt = performance.now();
+          abort.abort(new Error("Invented stop in the deadline grace"));
+        });
+        return true;
+      });
+      try {
+        await done;
+        assert.equal(abort.signal.aborted, abortInGrace);
+        if (abortInGrace) {
+          assert.ok(signals > 1, "abort rechecked and retried SIGKILL during deadline grace");
+          assert.ok(performance.now() - abortedAt > 750, "the deadline grace did not end the abort check early");
+        }
+        assert.doesNotThrow(() => kill(-pid, 0));
+      } finally { kill(-pid, "SIGKILL"); }
+    });
+  }
+});
+
+test("stage 3: Stop reports a surviving sealed worker and Go and Restart refuse while its group exists", { timeout: 10_000 }, async (t) => {
+  const dir = await tempDir(t, "reading-group");
+  const fake = await waitingCodex(t, dir);
+  const worker = new SealedCodexWorker({ command: fake.command, environment: { CODEX_HOME: dir } });
+  const launched = [];
+  const s = await trialServer(t, { readingWorker: worker, launcher: { async ask(action) { launched.push(action); } } });
+  t.after(() => s.trial.journalSteps.shutdown());
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  await previewAndRead(s, caseId, Buffer.from(miniature(1)), "text");
+  const { pid, packet } = await fake.received();
+  assert.equal(packet.page, 1);
+  const kill = process.kill;
+  let signals = 0;
+  const intercept = t.mock.method(process, "kill", (target, signal) => {
+    if (target !== -pid || signal !== "SIGKILL") return kill(target, signal);
+    signals += 1;
+    return true;
+  });
+  const refused = {
+    status: 409,
+    json: { code: "SUBPROCESS_GROUP_STILL_RUNNING", error: "The reading's worker may still be running. Try again in a moment." },
+    text: null
+  };
+  try {
+    const stopping = post(s.base, `${READ}/stop`, { caseId });
+    await pollValue(() => signals > 0, "Stop did not signal the worker.");
+    const going = post(s.base, READ, { caseId });
+    assert.deepEqual(await Promise.all([stopping, going]), [refused, refused]);
+    assert.equal((await journalStatus(s, caseId)).body.reading.code, refused.json.code);
+    assert.deepEqual(await post(s.base, "/v1/runner/restart", { confirmed: true }), refused);
+    assert.deepEqual(launched, []);
+    assert.doesNotThrow(() => kill(-pid, 0));
+  } finally {
+    intercept.mock.restore();
+    kill(-pid, "SIGKILL");
+    await pollValue(() => {
+      try { kill(-pid, 0); return false; }
+      catch (error) { if (error.code === "ESRCH") return true; throw error; }
+    }, "The stand-in group did not exit.");
+  }
+  assert.equal((await post(s.base, READ, { caseId })).status, 202);
+  assert.equal((await fake.received({ afterPid: pid })).packet.page, 1);
+  assert.equal((await post(s.base, `${READ}/stop`, { caseId })).status, 200);
+  assert.equal((await post(s.base, "/v1/runner/restart", { confirmed: true })).status, 202);
+  assert.deepEqual(launched, ["restart"]);
+});
+
+test("stage 3: a reading stops and restarts while an ordinary reply's shared capability probe is still running", { timeout: 10_000 }, async (t) => {
+  const dir = await tempDir(t, "shared-probe");
+  const fake = await waitingCodex(t, dir, { holdProbe: true });
+  const ordinary = new SealedCodexWorker({ command: fake.command, environment: { CODEX_HOME: dir } });
+  const reading = new SealedCodexWorker({ command: fake.command, environment: { CODEX_HOME: dir } });
+  const capabilities = reading.capabilities;
+  let waits = 0;
+  t.mock.method(reading, "capabilities", function (signal) {
+    const result = capabilities.call(this, signal);
+    waits += 1;
+    return result;
+  });
+  const s = await trialServer(t, { readingWorker: reading, launcher: { async ask() {} } });
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const ordinaryReply = ordinary.call({ system: "Invented instructions.", user: "Invented reply packet.", schema: {}, stage: "reply" });
+  const ordinaryDone = assert.rejects(ordinaryReply, { code: "PRIVATE_INFERENCE_ISOLATION_UNAVAILABLE" });
+  void ordinaryDone.catch(() => {});
+  const { pid, packet } = await fake.received();
+  assert.equal(packet, null);
+  async function promptly(response) {
+    let timer;
+    try {
+      return await Promise.race([response, new Promise((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("The reading waited for the ordinary reply's help probe.")), 2000);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
+  try {
+    await previewAndRead(s, caseId, Buffer.from(miniature(1)), "text");
+    await pollValue(() => waits === 1, "The reading did not join the help probe.");
+    assert.equal((await promptly(post(s.base, `${READ}/stop`, { caseId }))).status, 200);
+    assert.equal((await promptly(post(s.base, READ, { caseId }))).status, 202);
+    await pollValue(() => waits === 2, "Go did not start another reading attempt.");
+    assert.equal((await promptly(post(s.base, "/v1/runner/restart", { confirmed: true }))).status, 202);
+    assert.doesNotThrow(() => process.kill(-pid, 0), "the ordinary reply still owns its help probe");
+  } finally {
+    process.kill(-pid, "SIGKILL");
+    await ordinaryDone;
+  }
+});
+
 test("stage 3: version 2 alone authorizes GPT's questions and confirmation in the earlier words cannot dispatch a packet", { timeout: 10_000 }, async (t) => {
   const s = await trialServer(t);
   const [caseId] = s.clientCases;
@@ -2654,7 +2783,7 @@ test("stage 3: version 2 alone authorizes GPT's questions and confirmation in th
 
 test("stage 3: People sends the selected date order after disclosure and renders private progress, Read again and the untested result", async (t) => {
   const one = { entries: 1, passages: 2, undatedEntries: 0, ambiguousDates: 1, outOfOrder: 0, writingDays: 1, questionFloorMet: false,
-    reading: { pages: 1, unreadablePages: 0, heldBackPages: 0, calls: 2, minimumSeconds: 30, maximumSeconds: 90 } };
+    reading: { pages: 1, unreadablePages: 0, heldBackPages: 0, calls: 2, minimumSeconds: 60, maximumSeconds: 180 } };
   const statusRoute = `${STATUS}?caseId=${CASE_A}`;
   const status = (reading, copy = null) => ({ status: 200, body: { consent: "confirmed", words: 2, reading, copy } });
   const previewId = "4".repeat(64);
@@ -2666,7 +2795,8 @@ test("stage 3: People sends the selected date order after disclosure and renders
     [previewRoute]: [{ status: 200, body: { kind: "text", previewId, bytes: 20, dateOrders: { month_first: one, day_first: one }, preferred: "month_first", pdf: null } }],
     [READ]: [{ status: 202, body: { accepted: true } }],
     [statusRoute]: [{ status: 503, body: { code: "RUNNER_FOLDER_BUSY" } },
-      status(reading), status(pending), status(null, { state: "copied", pages: 3, passages: 6, shortenedPages: 2, tested: false })]
+      status(reading), status({ ...reading, state: "stopped", code: "SUBPROCESS_GROUP_STILL_RUNNING" }),
+      status(pending), status(null, { state: "copied", pages: 3, passages: 6, shortenedPages: 2, tested: false })]
   } });
   await vm.runInContext("loadRunnerJournalStatuses()", p.context);
   assert.match(p.document.querySelector(".runner-person-journal-progress").textContent, /The journal steps are busy checking for unfinished copies/u);
@@ -2679,12 +2809,23 @@ test("stage 3: People sends the selected date order after disclosure and renders
   await p.settle();
   assert.deepEqual(JSON.parse(p.fetched.find(({ url }) => url === READ).body), { caseId: CASE_A, previewId, dateOrder: "day_first", confirmed: true });
   assert.match(p.asked[0], /whole journal goes to OpenAI.*even when the replies use Claude/u);
+  assert.match(p.asked[0], /on your ChatGPT plan/u);
   assert.match(p.document.querySelector(".runner-person-journal-progress").textContent, /Reading: page 2 of 3.*about 4 minutes left.*Calls made: 3/u);
   assert.match(p.document.querySelector(".runner-person-journal-progress").textContent, /Page observations shortened for the summary: 1\./u);
   assert.ok(p.button(0, "Stop"));
   await vm.runInContext("loadRunnerJournalStatuses()", p.context);
+  assert.match(p.document.querySelector(".runner-person-journal-progress").textContent, /The reading's worker may still be running\./u);
+  await vm.runInContext("loadRunnerJournalStatuses()", p.context);
   assert.ok(p.button(0, "Read again"));
   assert.match(p.document.querySelector(".runner-person-journal-progress").textContent, /Page 3 — GPT didn't answer in the form/u);
+  const posted = () => p.fetched.filter(({ method }) => method === "POST");
+  const beforeDeclining = posted();
+  p.page.confirm = false;
+  p.button(0, "Read again").click();
+  await p.settle();
+  assert.match(p.asked.at(-1), /The pages that can be read again go to OpenAI.*on your ChatGPT plan/u);
+  assert.deepEqual(posted(), beforeDeclining, "declining the retry sends no POST");
+  p.page.confirm = true;
   p.button(0, "Read again").click();
   await p.settle();
   assert.deepEqual(JSON.parse(p.fetched.filter(({ url }) => url === READ).at(-1).body), { caseId: CASE_A, mode: "again" });
@@ -2828,6 +2969,79 @@ test("stage 3: the largest valid page answer still produces a summary and stays 
     assert.deepEqual(observation.source_findings, findings);
     assert.equal(observation.exact_source_anchors.length, 25);
   }, access.auth);
+});
+
+test("stage 3: Unicode code points at the schema limits reach the encrypted copy", { timeout: 8000 }, async (t) => {
+  const overview = "Invented " + "🏮".repeat(2_491);
+  const statement = "Invented " + "🏮".repeat(3_991);
+  const qualifier = "Invented " + "🏮".repeat(991);
+  const summary = "Invented " + "🏮".repeat(12_991);
+  const worker = readingWorker((packet, result) => {
+    if (packet.page) {
+      result.reading.source_specific_understanding = overview;
+      result.reading.source_findings[0].statement = statement;
+      result.reading.source_findings[0].required_qualifiers = [qualifier];
+    } else {
+      assert.equal(packet.observations[0].source_specific_understanding, overview);
+      result.provisional_longitudinal_summary = summary;
+    }
+    return result;
+  });
+  const s = await trialServer(t, { readingWorker: worker });
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  await previewAndRead(s, caseId, Buffer.from(miniature(1)), "text");
+  const { copy, reading } = await waitJournal(s, caseId, (view) => Boolean(view.copy || view.reading?.code || view.reading?.state === "pending"));
+  assert.ok(copy, JSON.stringify(reading));
+  const { corpus_id: corpusId } = await journalOf(s, caseId);
+  const access = await stepAccess(t, s, caseId);
+  await access.service.withJournalCorpus(caseId, corpusId, {}, async ({ corpusStore }) => {
+    const { observation } = await readReadingObject(corpusStore, readingEvidenceId(1));
+    assert.equal(observation.source_specific_understanding, overview);
+    assert.deepEqual(observation.source_findings[0], { statement, required_qualifiers: [qualifier], anchor_indices: [0] });
+    const receipts = await readReadingObject(corpusStore, READING_RECEIPTS);
+    const ref = receipts.transitions.find(({ stage }) => stage === "LONGITUDINAL_SYNTHESIZED").receipt.synthesis_evidence_ref;
+    const saved = await readReadingObject(corpusStore, ref);
+    assert.equal(saved.provisional_synthesis.provisional_longitudinal_summary, summary);
+  }, access.auth);
+});
+
+test("stage 3: the dense 16-page reading estimates through the last aggregate, even after a retry", { timeout: 12_000 }, async (t) => {
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  let aggregating = false;
+  let retried = false;
+  const worker = readingWorker(async (packet, result) => {
+    if (packet.page) result.reading.source_specific_understanding = longest(2_500);
+    else {
+      if (!retried) {
+        retried = true;
+        return { malformed: true };
+      }
+      result.provisional_longitudinal_summary = longest(13_000);
+      if (packet.review_scope === "chronological_aggregate:2:0") {
+        aggregating = true;
+        await release.promise;
+      }
+    }
+    return result;
+  });
+  const sources = Array.from({ length: 16 }, (_, i) => miniature(i + 1));
+  const s = await trialServer(t, { readingParser: async () => pdfFixture(sources), readingWorker: worker });
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(T0) });
+  const preview = await previewAndRead(s, caseId);
+  assert.deepEqual(preview.dateOrders.day_first.reading, {
+    pages: 16, unreadablePages: 0, heldBackPages: 0, calls: 31, minimumSeconds: 510, maximumSeconds: 2790
+  });
+  const active = await waitJournal(s, caseId, ({ reading }) => aggregating || Boolean(reading?.code));
+  assert.equal(aggregating, true, JSON.stringify(active.reading));
+  assert.equal(active.reading.read, 16);
+  assert.equal(active.reading.calls, 32, "16 pages, 15 synthesis calls and one retry");
+  assert.ok(active.reading.minutesLeft > 0, JSON.stringify(active.reading));
+  release.resolve();
+  await waitJournal(s, caseId, ({ copy }) => Boolean(copy));
 });
 
 test("stage 3: an invalid summary is asked twice more, then a fresh service reuses the saved pages", { timeout: 8000 }, async (t) => {

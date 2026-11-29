@@ -101,6 +101,15 @@ test("runner merges two valid children that could only fit separately before pro
   assert.ok(request.children.every((size) => size > 12_500 && size <= 20_000));
   assert.ok(request.bytes <= 42_000);
 });
+test("runner packs a near-limit multibyte packet by its serialized UTF-8 bytes", async () => {
+  const f = fixture(6, { runner: true, pageOverview: "€".repeat(2_500) });
+  const out = await f.adapter.synthesize({ persisted_source_evidence: f.persisted_source_evidence, unresolved: [] });
+  const leaves = f.packets.filter(({ observations }) => observations);
+  assert.deepEqual(leaves.map(({ observations }) => observations), [5, 1]);
+  assert.ok(leaves[0].bytes > 38_000 && leaves[0].bytes <= 42_000);
+  assert.ok(f.packets.every(({ bytes }) => bytes <= 42_000));
+  assert.equal(out.source_evidence_refs.length, 6);
+});
 test("aggregation cannot drop one of its verified child summaries",async()=>{
   const f=fixture(45,{dropChild:true});
   await assert.rejects(f.adapter.synthesize({persisted_source_evidence:f.persisted_source_evidence,

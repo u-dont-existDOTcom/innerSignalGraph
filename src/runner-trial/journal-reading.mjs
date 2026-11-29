@@ -294,12 +294,13 @@ export async function runJournalReading({ store, trialDir, caseId, reading, work
               failure = null;
               break;
             } catch (error) {
+              if (error?.code === "SUBPROCESS_GROUP_STILL_RUNNING") throw error;
               check();
               failure = error;
               if (error?.heldBack) break;
               if (["REFUSED", "JOURNAL_SOURCE_TOOL_REFUSED", "TIMEOUT"].includes(error?.code)) break;
               if (error?.code !== "JOURNAL_SCHEMA_INVALID" && !RETRYABLE_WORKER_FAILURES.includes(error?.code)) throw error;
-            } finally { callEnded(); }
+            } finally { callEnded(failure === null); }
           }
           if (failure) {
             const reason = failure.heldBack ?? (["REFUSED", "JOURNAL_SOURCE_TOOL_REFUSED"].includes(failure.code) ? "tool_refused"

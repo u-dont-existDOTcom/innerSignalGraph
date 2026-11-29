@@ -1,6 +1,7 @@
 import { watch } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
+import { runnerSynthesisCallUpperBound } from "../journal-import/reading-first-port-adapter.mjs";
 import { coldTestReceiptMatches, journalConsentCurrent, journalConsentState, journalConsentWords, readColdTestReceipt, readReadingHeldBack,
   readRunnerClients, RUNNER_CLIENTS_FILE, runnerListEntry, UPLOAD_CORPUS_ID, updateRunnerJournal } from "./clients.mjs";
 
@@ -8,12 +9,14 @@ const fail = (code, message) => new RuntimeError(message, { code });
 const changed = () => fail("RUNNER_JOURNAL_BASE_CHANGED", "This person's journal changed meanwhile. Add the journal again.");
 const busy = () => fail("RUNNER_JOURNAL_READING_BUSY", "This person already has a reading or copy in progress.");
 const stopped = () => fail("RUNNER_JOURNAL_READING_STOPPED", "The reading is stopped.");
+const workerStillRunning = () => fail("SUBPROCESS_GROUP_STILL_RUNNING", "The reading's worker may still be running. Try again in a moment.");
 const missing = () => fail("RUNNER_JOURNAL_READING_GONE", "There is no reading for this person.");
 const consent = () => fail("RUNNER_JOURNAL_CONSENT_WORDS", "Ask again in the new words before reading a file.");
 const badPage = "JOURNAL_READING_FIRST_PAGE_BINDING_INVALID";
 const journalRevision = (entry) => JSON.stringify(entry.journal.consent);
 
 export const JOURNAL_READING_STATUS = Object.freeze({
+  SUBPROCESS_GROUP_STILL_RUNNING: 409,
   RUNNER_JOURNAL_READING_BUSY: 409,
   RUNNER_JOURNAL_READING_GONE: 404,
   RUNNER_JOURNAL_READING_STOPPED: 409,
@@ -26,7 +29,8 @@ export const JOURNAL_READING_STATUS = Object.freeze({
 const attemptCodes = new Set(["PLAN_LIMIT", "SIGN_IN_NEEDED", "TIMEOUT", "PROVIDER_FAILED", "CODEX_ACTION_TAKEN",
   "PRIVATE_INFERENCE_ISOLATION_UNAVAILABLE", "INVALID_STRUCTURED_OUTPUT", "JOURNAL_SOURCE_TOOL_REFUSED", "INFERENCE_RETRY_LIMIT",
   "RUNNER_JOURNAL_CONSENT_WORDS", "RUNNER_JOURNAL_CONSENT", "RUNNER_JOURNAL_CASE_DELETED", "RUNNER_JOURNAL_FILE_OTHER_CASE",
-  "RUNNER_JOURNAL_BASE_CHANGED", "RUNNER_JOURNAL_READING_NO_RETRY", "RUNNER_FOLDER_BUSY", "RUNNER_FOLDER_STALE_LOCK", "RUNNER_JOURNAL_READING_STOPPED", "ENOSPC"]);
+  "RUNNER_JOURNAL_BASE_CHANGED", "RUNNER_JOURNAL_READING_NO_RETRY", "RUNNER_FOLDER_BUSY", "RUNNER_FOLDER_STALE_LOCK", "RUNNER_JOURNAL_READING_STOPPED",
+  "SUBPROCESS_GROUP_STILL_RUNNING", "ENOSPC"]);
 const safeFailure = (error) => attemptCodes.has(error?.code) || /^JOURNAL_READING_FIRST_[A-Z_]+$/u.test(error?.code ?? "")
   ? error.code : "RUNNER_JOURNAL_READING_KEEP_FAILED";
 
@@ -54,6 +58,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
   const outcomes = new Map();
   const pausedSnapshots = new Map();
   const liveReads = new Set();
+  const unsettledGroups = new Map();
 
   async function person(caseId) {
     const list = await readRunnerClients(trialDir);
@@ -72,10 +77,20 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
     pausedSnapshots.delete(caseId);
   }
 
+  function confirmWorkerStopped(caseId) {
+    const failure = unsettledGroups.get(caseId);
+    if (!failure) return;
+    if (!failure.groupGone?.()) throw workerStillRunning();
+    unsettledGroups.delete(caseId);
+    const outcome = outcomes.get(caseId);
+    if (outcome?.code === failure.code) outcome.code = "RUNNER_JOURNAL_READING_STOPPED";
+  }
+
   async function pauseReadings() {
     const pending = [...liveReads].filter((attempt) => attempt.kind === "reading");
     for (const attempt of pending) endAttempt(attempt, stopped());
     await Promise.all(pending.map((attempt) => attempt.settled));
+    for (const caseId of unsettledGroups.keys()) confirmWorkerStopped(caseId);
   }
 
   async function start({ caseId, previewId, dateOrder, confirmed, mode = "continue" }, { copyOnly = false } = {}) {
@@ -94,6 +109,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       admit(caseId);
       if (attempts.has(caseId)) throw busy();
     }
+    confirmWorkerStopped(caseId);
     const attempt = { controller: new AbortController(), kind: "reading", started: now(), calls: 0, completedCalls: 0, summaryCalls: 0, callMs: 0, page: null };
     attempts.set(caseId, attempt);
     forget(caseId);
@@ -288,11 +304,11 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
             await send?.();
           }), commit,
           callStarted(page) { attempt.calls += 1; attempt.page = page; attempt.sentAt = now(); },
-          callEnded() {
+          callEnded(completed) {
             if (attempt.sentAt !== undefined) {
               attempt.callMs += now() - attempt.sentAt;
               attempt.completedCalls += 1;
-              if (attempt.page === null) attempt.summaryCalls += 1;
+              if (completed && attempt.page === null) attempt.summaryCalls += 1;
             }
             delete attempt.sentAt;
             attempt.page = null;
@@ -307,6 +323,8 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
     attempt.settled = track(ticket, () => runReading(work), {
       stop: () => endAttempt(attempt, stopped())
     }).catch((error) => {
+      // Keep checking this group even if the reading pointer is removed.
+      if (error?.code === "SUBPROCESS_GROUP_STILL_RUNNING") unsettledGroups.set(caseId, error);
       if (attempts.get(caseId) === attempt && current(ticket)) {
         outcomes.set(caseId, { token: reading?.token, code: safeFailure(error), progress: attempt.progress, calls: attempt.calls, elapsed: now() - attempt.started });
       }
@@ -338,7 +356,10 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       return attempt;
     }, { lock: true });
     // The stopped worker can still be unwinding a write that needs the queue or lock.
-    if (!cancel) await attempt?.settled;
+    if (!cancel) {
+      await attempt?.settled;
+      confirmWorkerStopped(caseId);
+    }
     return cancel ? { cancelled: true } : { stopped: true };
   }
 
@@ -399,9 +420,9 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
     const running = attempt && !attempt.controller.signal.aborted;
     const elapsed = attempt ? now() - attempt.started : outcome?.elapsed ?? 0;
     const remaining = progress?.toRead ?? (reading?.pages ?? 0);
-    const remainingCalls = remaining + Math.max(0, Math.ceil((reading?.pages ?? 0) / 12) - (attempt?.summaryCalls ?? 0));
+    const remainingCalls = remaining + Math.max(0, runnerSynthesisCallUpperBound(reading?.pages ?? 0) - (attempt?.summaryCalls ?? 0));
     const estimate = running && attempt.completedCalls >= 3
-      ? Math.ceil(remainingCalls * attempt.callMs / attempt.completedCalls / 60000) : null;
+      ? remainingCalls && Math.max(1, Math.ceil(remainingCalls * attempt.callMs / attempt.completedCalls / 60000)) : null;
     view.reading = {
       state: running ? (attempt.kind === "copy" ? "copying" : "reading")
         : publishedAndLost ? "unavailable" : complete ? "copy_ready" : progress?.toRead === 0 && progress.pending.length ? "pending" : "stopped",

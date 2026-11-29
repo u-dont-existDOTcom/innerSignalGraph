@@ -1,6 +1,6 @@
 import { createHash, createHmac } from "node:crypto";
 import { ValidationError } from "../core/errors.mjs";
-import { readingFirstAttestationPayload } from "./reading-first-order.mjs";
+import { isReadingFirstReference, readingFirstAttestationPayload } from "./reading-first-order.mjs";
 import { verifiedReadingFirstSynthesis } from "./reading-first-runtime-gate.mjs";
 import { OPERATOR_REVIEW_ROUTE, validateOperatorReviewBundle } from "./reading-first-operator-review.mjs";
 
@@ -8,8 +8,8 @@ import { OPERATOR_REVIEW_ROUTE, validateOperatorReviewBundle } from "./reading-f
 // archive. Model outputs cannot sign receipts or create private access.
 const hash = x => createHash("sha256").update(x).digest("hex");
 const invariant = (ok, code) => { if (!ok) throw new ValidationError(code, { code }); };
-const nonempty = x => typeof x === "string" && x.trim().length > 0 && x.length <= 320;
-const meaningfulProse = (x, max) => typeof x === "string" && x.trim().length > 0 && x.length <= max;
+const withinTextLimit = (value, max) => typeof value === "string" && Array.from(value).length <= max;
+const meaningfulProse = (value, max) => withinTextLimit(value, max) && value.trim().length > 0;
 const HEX64 = /^[a-f0-9]{64}$/;
 
 const READER_ROUTE = "source_reader";
@@ -144,10 +144,9 @@ function verifyTextEvidence(page, observation, { provenance = "source_bound_mode
     return { start, end, exact_text: page.text.slice(start, end) };
   });
   const findings = observation.source_findings.map((item) => {
-    invariant(typeof item?.statement === "string" &&
-      item.statement.trim().length > 0 && item.statement.length <= 4000 &&
+    invariant(meaningfulProse(item?.statement, 4000) &&
       Array.isArray(item.required_qualifiers) &&
-      item.required_qualifiers.every(x => typeof x === "string" && x.length <= 1000) &&
+      item.required_qualifiers.every(value => withinTextLimit(value, 1000)) &&
       Array.isArray(item.anchor_indices) && item.anchor_indices.length > 0 &&
       item.anchor_indices.every(n => Number.isSafeInteger(n) &&
         n >= 0 && n < observation.exact_source_anchors.length),
@@ -190,7 +189,7 @@ export async function produceReadingFirstJournal({
   reader, verifyCompletion, persistEvidence, synthesize, verifySynthesis,
   operatorReview = null, operatorReadPages = [], readerConcurrency = 1, onProgress = null
 }) {
-  invariant(HEX64.test(sourceSha256) && nonempty(generation) && nonempty(archiveReceiptRef),
+  invariant(HEX64.test(sourceSha256) && isReadingFirstReference(generation) && isReadingFirstReference(archiveReceiptRef),
     "JOURNAL_READING_FIRST_SOURCE_INVALID");
   invariant(attestationKey instanceof Uint8Array && attestationKey.byteLength >= 32 &&
     typeof reader === "function" && typeof verifyCompletion === "function" &&
@@ -247,7 +246,7 @@ export async function produceReadingFirstJournal({
   const record = async (page, observation, resultSha, route) => {
     const saved = await persistEvidence({ ...scope, page: page.page,
       source_page_sha256: page.source_page_sha256, observation });
-    invariant(nonempty(saved?.private_reference), "JOURNAL_READING_FIRST_SOURCE_PERSISTENCE_FAILED");
+    invariant(isReadingFirstReference(saved?.private_reference), "JOURNAL_READING_FIRST_SOURCE_PERSISTENCE_FAILED");
     evidenceRefs.push({ page: page.page, private_reference: saved.private_reference,
       source_page_sha256: page.source_page_sha256,
       observation_sha256: resultSha });
@@ -378,7 +377,7 @@ export async function produceReadingFirstJournal({
       source_evidence_refs: summary.source_evidence_refs,
       known_vs_new_reconciled: true, longitudinal_counterexamples_checked: true
     } });
-  invariant(nonempty(saved?.private_reference), "JOURNAL_READING_FIRST_SOURCE_PERSISTENCE_FAILED");
+  invariant(isReadingFirstReference(saved?.private_reference), "JOURNAL_READING_FIRST_SOURCE_PERSISTENCE_FAILED");
   const synthReceipt = r("LONGITUDINAL_SYNTHESIZED", {
     synthesis_evidence_ref: saved.private_reference,
     reading_receipt_ref: readReceipt.receipt_ref,
