@@ -333,13 +333,9 @@ export function createSupervisorReplyTools({ draftAccess, drafts, runner, isClos
         notFound = error;
       }
       if (stored && stored.status !== "reviewing") return value(stored);
-      let joined;
-      try { joined = runner.watch({ caseId, lineage: operationKey }); }
-      catch (error) {
-        // A synchronous watch error is a remembered failure. Keep the cooldown and show the stored draft when one exists.
-        if (stored) return value(stored);
-        throw error;
-      }
+      // A synchronous watch error is a remembered failure, kept for the cooldown. A terminal stored status was returned above, so
+      // what is stored here is still reviewing (or nothing): the remembered failure is the answer.
+      const joined = runner.watch({ caseId, lineage: operationKey });
       if (joined) return presentOutcome(await joined, { caseId, operationKey, idempotencyKey, ticket });
       if (notFound) throw notFound;
       if (!reviewAvailable) return unavailable();

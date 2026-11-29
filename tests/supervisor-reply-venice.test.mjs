@@ -738,11 +738,10 @@ for (const source of ["external_draft", "backend_produced"]) {
     assert.deepEqual(refused.toolError, { code: "VENICE_BALANCE_EXHAUSTED", message: balanceWords });
     assert.equal(fetch.mock.callCount(), 1);
     if (source === "external_draft") {
+      // During the cooldown, polling a draft that is still reviewing returns the remembered refusal, in the same fixed words, and
+      // starts no new review (main's contract: tests/supervisor-reply-async.test.mjs).
       const status = await rig.call("get_reply_draft_status", { case_id: CASE_ID, idempotency_key: draft.idempotency_key });
-      assert.equal(status.toolError, undefined);
-      assert.equal(status.value.status, "reviewing");
-      assert.equal(status.value.exportable, false);
-      assert.ok(status.value.artifact);
+      assert.deepEqual(status.toolError, { code: "VENICE_BALANCE_EXHAUSTED", message: balanceWords });
       assert.equal(fetch.mock.callCount(), 1);
     }
     const { candidate_responses: candidates } = await rig.env.reload();
