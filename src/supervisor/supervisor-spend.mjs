@@ -3,7 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
 import { anthropicCallCostUsd, anthropicMaximumCallCostUsd, hasAnthropicPrice } from "../providers/anthropic-prices.mjs";
-import { hasVenicePrice, veniceMaximumCallCostUsd, veniceReportedCostUsd } from "../providers/venice-prices.mjs";
+import { hasVenicePrice, veniceMaximumCallCostUnits, veniceReportedCostUnits } from "../providers/venice-prices.mjs";
 
 export const SUPERVISOR_SPEND_FILENAME = "supervisor-spend.json";
 // The quoted rates resolve to whole tenths of a microdollar per token. Sum integers so
@@ -51,6 +51,7 @@ const spendAboveHold = (transport) => new RuntimeError(transport === "venice"
   code: "SUPERVISOR_SPEND_ABOVE_HOLD"
 });
 const validUnits = (units) => Number.isSafeInteger(units) && units >= 0;
+const usdToUnits = (usd) => usd === null ? null : Math.round(usd * UNITS_PER_USD);
 
 export async function assertRegularSpendFile(file) {
   try {
@@ -120,7 +121,6 @@ export function createSupervisorSpendLedger({
 }) {
   const venice = transport === "venice";
   const hasPrice = venice ? hasVenicePrice : hasAnthropicPrice;
-  const maximumCallCostUsd = venice ? veniceMaximumCallCostUsd : anthropicMaximumCallCostUsd;
   let tail = Promise.resolve();
   let closing = false;
   let failedUnbilledSettlement = false;
@@ -203,9 +203,10 @@ export function createSupervisorSpendLedger({
 
   async function runRequest(model, body, maxOutputTokens, request) {
     if (!hasPrice(model)) throw new RuntimeError("This model has no supervisor review price.", { code: "NO_PRICE_FOR_MODEL" });
-    const maximumCost = maximumCallCostUsd(model, body, maxOutputTokens);
-    if (maximumCost === null) throw capReached();
-    const holdUnits = Math.round(maximumCost * UNITS_PER_USD);
+    const holdUnits = venice
+      ? veniceMaximumCallCostUnits(model, body, maxOutputTokens, UNITS_PER_USD)
+      : usdToUnits(anthropicMaximumCallCostUsd(model, body, maxOutputTokens));
+    if (holdUnits === null) throw capReached();
     let hold;
     for (;;) {
       hold = await enqueue(() => reserve(holdUnits));
@@ -227,11 +228,10 @@ export function createSupervisorSpendLedger({
       throw error;
     } finally {
       const unbilled = receipt?.unbilled === true;
-      const cost = unbilled ? 0 : venice ? veniceReportedCostUsd(receipt?.cost) : anthropicCallCostUsd(model, receipt?.usage);
-      if (cost !== null) {
-        const nearestUnits = Math.round(cost * UNITS_PER_USD);
-        // Compare in USD so scaling cannot hide a fractional overage at a unit boundary.
-        const units = venice && nearestUnits / UNITS_PER_USD < cost ? nearestUnits + 1 : nearestUnits;
+      const units = unbilled ? 0 : venice
+        ? veniceReportedCostUnits(receipt?.cost, UNITS_PER_USD)
+        : usdToUnits(anthropicCallCostUsd(model, receipt?.usage));
+      if (units !== null) {
         const aboveHold = units > hold.units;
         // Block admission as soon as the overage is known, including while settlement waits or fails.
         if (aboveHold) aboveHoldMonths.add(utcMonth(hold.day));

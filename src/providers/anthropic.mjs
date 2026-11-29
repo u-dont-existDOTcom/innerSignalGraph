@@ -1,4 +1,5 @@
 import { ProviderError } from "../core/errors.mjs";
+import { redactProviderKey } from "./redact-provider-key.mjs";
 
 const UNBILLED_ERROR_TYPES = new Map([
   [400, "invalid_request_error"], [401, "authentication_error"], [403, "permission_error"], [404, "not_found_error"],
@@ -39,10 +40,11 @@ export class AnthropicProvider {
   }
 
   async #generate(body, metadata, recordReceipt) {
+    const apiKey = this.apiKey;
     const response = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: {
-        "x-api-key": this.apiKey,
+        "x-api-key": apiKey,
         "anthropic-version": "2023-06-01",
         "content-type": "application/json"
       },
@@ -57,32 +59,32 @@ export class AnthropicProvider {
     const payload = await response.json().catch(() => ({}));
     if (recordReceipt) {
       const expectedErrorType = UNBILLED_ERROR_TYPES.get(response.status);
-      if (payload?.usage != null) recordReceipt({ usage: payload.usage });
+      if (payload?.usage != null) recordReceipt(redactProviderKey({ usage: payload.usage }, apiKey));
       else if (expectedErrorType && payload?.type === "error" && payload.error?.type === expectedErrorType) {
-        recordReceipt({ unbilled: true });
+        recordReceipt(redactProviderKey({ unbilled: true }, apiKey));
       }
     }
     if (!response.ok) {
       throw new ProviderError(`Anthropic returned HTTP ${response.status}.`, {
-        details: { requestId, status: response.status, error: payload?.error ?? payload }
+        details: redactProviderKey({ requestId, status: response.status, error: payload?.error ?? payload }, apiKey)
       });
     }
     if (payload.stop_reason === "refusal") {
       throw new ProviderError("Anthropic refused the request.", {
-        details: { requestId, responseId: payload.id, stopReason: payload.stop_reason }
+        details: redactProviderKey({ requestId, responseId: payload.id, stopReason: payload.stop_reason }, apiKey)
       });
     }
     const text = extractText(payload);
     if (!text) {
-      throw new ProviderError("Anthropic returned no text.", { details: { requestId, responseId: payload.id } });
+      throw new ProviderError("Anthropic returned no text.", { details: redactProviderKey({ requestId, responseId: payload.id }, apiKey) });
     }
-    return {
+    return redactProviderKey({
       provider: this.id,
       model: this.model,
       text,
       requestId,
       responseId: payload.id,
       usage: payload.usage
-    };
+    }, apiKey);
   }
 }

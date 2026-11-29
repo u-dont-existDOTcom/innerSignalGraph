@@ -7,15 +7,16 @@ import { inspect } from "node:util";
 import { computeRuntimeFingerprint } from "../src/autopilot/runtime-fingerprint.mjs";
 import { loadConfig, readSupervisorTransport } from "../src/core/config.mjs";
 import { ProviderError } from "../src/core/errors.mjs";
-import { realizeAdjudication } from "../src/orchestrator/run-pipeline.mjs";
+import { realizeAdjudication, runAdversarialPipeline, runCompactAdversarialPipeline } from "../src/orchestrator/run-pipeline.mjs";
 import { AnthropicProvider } from "../src/providers/anthropic.mjs";
 import { ClaudeCliProvider } from "../src/providers/claude-cli.mjs";
 import { createProviders } from "../src/providers/factory.mjs";
 import { OpenAIProvider } from "../src/providers/openai.mjs";
 import { VeniceProvider } from "../src/providers/venice.mjs";
-import { hasVenicePrice, veniceMaximumCallCostUsd, veniceReportedCostUsd } from "../src/providers/venice-prices.mjs";
+import { hasVenicePrice, veniceMaximumCallCostUnits, veniceReportedCostUnits } from "../src/providers/venice-prices.mjs";
 import { buildSupervisorReviewRuntime, createSupervisorReplyConnector } from "../src/server/supervisor-reply-setup.mjs";
 import { createPrivateSupervisorDraftService } from "../src/supervisor/private-supervisor-draft.mjs";
+import { RESPONSE_EVIDENCE_DIMENSIONS } from "../src/supervisor/response-evidence-contract.mjs";
 import { createSupervisorSpendLedger } from "../src/supervisor/supervisor-spend.mjs";
 import { CASE_ID, makeReplyEnvironment } from "./fixtures/supervisor-reply-environment.mjs";
 
@@ -24,8 +25,10 @@ const VENICE_KEY = "synthetic-venice-key";
 const ANTHROPIC_KEY = "synthetic-anthropic-key";
 const OPENAI_KEY = "synthetic-openai-key";
 const VENICE_URL = "https://api.venice.ai/api/v1/chat/completions";
+const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
 const SONNET = "claude-sonnet-5-5";
 const OPUS = "claude-opus-5-5";
+const UNITS_PER_USD = 10_000_000;
 const PROMPT = { system: "Synthetic rules.\nLine two.", user: 'Synthetic case "packet" 🧪\nLine two.' };
 const USAGE = { prompt_tokens: 1000, completion_tokens: 20, total_tokens: 1020, prompt_tokens_details: {
   cached_tokens: 200, cache_creation_input_tokens: 300,
@@ -40,6 +43,9 @@ const provider = (options = {}) => new VeniceProvider({ apiKey: VENICE_KEY, mode
 const completion = (content = "Synthetic reply.", extra = {}) => ({
   id: "synthetic-response-id", choices: [{ message: { content }, finish_reason: "stop" }], ...extra
 });
+const claudeCompletion = (transport, text, extra) => transport === "venice"
+  ? completion(text, extra)
+  : { content: [{ type: "text", text }], ...extra };
 const clock = () => Date.parse("2026-11-29T12:00:00Z");
 const authContext = { bearerToken: "token-reply-only" };
 const draft = { case_id: CASE_ID, source: "external_draft", idempotency_key: "outside-draft", text: "Synthetic outside reply." };
@@ -88,6 +94,53 @@ for (const cacheSystemPrompt of [false, true]) {
   });
 }
 
+for (const [transport, apiKey, url, Provider] of [
+  ["venice", VENICE_KEY, VENICE_URL, VeniceProvider],
+  ["anthropic", ANTHROPIC_KEY, ANTHROPIC_URL, AnthropicProvider]
+]) {
+  test(`${transport} redacts its exact key throughout the result and spend receipt`, async (t) => {
+    const usage = { count: 12, echoed: [apiKey, { [`tag-${apiKey}`]: apiKey }], different: apiKey.toUpperCase() };
+    const cost = { usd: 0.01, diem: 0, echoed: apiKey };
+    t.mock.method(globalThis, "fetch", async (actualUrl, { headers }) => {
+      assert.equal(actualUrl, url);
+      assert.equal(transport === "venice" ? headers.Authorization : headers["x-api-key"],
+        transport === "venice" ? `Bearer ${apiKey}` : apiKey);
+      return Response.json(claudeCompletion(transport, `Text ${apiKey} and ${apiKey}.`, {
+        id: `response-${apiKey}`, usage, cost
+      }), { headers: { "request-id": `request-${apiKey}` } });
+    });
+    let receipt;
+    const route = new Provider({ apiKey, model: SONNET,
+      requestBudget: (_model, _body, _max, request) => request((value) => { receipt = value; }) });
+    const expectedUsage = { count: 12, echoed: ["[redacted]", { "tag-[redacted]": "[redacted]" }], different: apiKey.toUpperCase() };
+    const result = await route.generate(PROMPT);
+    assert.deepEqual(result, {
+      provider: transport, model: SONNET, text: "Text [redacted] and [redacted].",
+      responseId: "response-[redacted]", requestId: "request-[redacted]", usage: expectedUsage
+    });
+    assert.deepEqual(receipt, {
+      usage: expectedUsage,
+      ...(transport === "venice" ? { cost: { usd: 0.01, diem: 0, echoed: "[redacted]" } } : {})
+    });
+  });
+}
+
+for (const [label, status, payload, details] of [
+  ["HTTP error", 429, { error: { message: ANTHROPIC_KEY }, usage: { count: 12, echoed: ANTHROPIC_KEY } },
+    { status: 429, error: { message: "[redacted]" } }],
+  ["refusal", 200, { id: ANTHROPIC_KEY, stop_reason: "refusal" }, { responseId: "[redacted]", stopReason: "refusal" }],
+  ["empty completion", 200, { id: ANTHROPIC_KEY }, { responseId: "[redacted]" }]
+]) {
+  test(`Anthropic redacts its exact key from ${label} details`, async (t) => {
+    t.mock.method(globalThis, "fetch", async () => Response.json(payload, { status, headers: { "request-id": ANTHROPIC_KEY } }));
+    const receipts = [];
+    const route = new AnthropicProvider({ apiKey: ANTHROPIC_KEY, model: SONNET,
+      requestBudget: (_model, _body, _max, request) => request((value) => receipts.push(value)) });
+    await assert.rejects(route.generate(PROMPT), { name: "ProviderError", details: { ...details, requestId: "[redacted]" } });
+    assert.deepEqual(receipts, status === 429 ? [{ usage: { count: 12, echoed: "[redacted]" } }] : []);
+  });
+}
+
 test("Venice refuses content_filter even when the choice has text", async (t) => {
   t.mock.method(globalThis, "fetch", async () => Response.json({
     id: "synthetic-response-id", choices: [{ message: { content: "Synthetic filtered text." }, finish_reason: "content_filter" }]
@@ -123,23 +176,29 @@ test("Venice rejects unpriced models before a call even without a budget", async
   for (const model of ["claude-fable-5-2", "llama-3.3-70b", "constructor"]) {
     await assert.rejects(provider({ model }).generate(PROMPT), { code: "NO_PRICE_FOR_MODEL" });
     assert.equal(hasVenicePrice(model), false);
-    assert.equal(veniceMaximumCallCostUsd(model, "synthetic body", 1), null);
+    assert.equal(veniceMaximumCallCostUnits(model, "synthetic body", 1, UNITS_PER_USD), null);
   }
   assert.equal(fetch.mock.callCount(), 0);
 });
 
 test("Venice holds use the highest input rate and full output budget for both models", () => {
   for (const [model, write1h, output] of [[SONNET, 4, 10], [OPUS, 8, 20]]) {
-    assert.equal(veniceMaximumCallCostUsd(model, "a🧪", 3) * 1_000_000, 5 * write1h + 3 * output);
-    assert.equal(veniceMaximumCallCostUsd(model, "body", -1), null);
+    assert.equal(veniceMaximumCallCostUnits(model, "a🧪", 3, UNITS_PER_USD), (5 * write1h + 3 * output) * 10);
+    assert.equal(veniceMaximumCallCostUnits(model, "body", -1, UNITS_PER_USD), null);
   }
 });
 
 test("Venice reported cost requires both non-negative finite numeric components", () => {
   for (const badCost of [{ usd: 1 }, { diem: 1 }, { usd: Infinity, diem: 0 }, { usd: 0, diem: Infinity },
     { usd: 1, diem: -1 }, { usd: -1, diem: 1 }, { usd: "1", diem: 0 }, { usd: 0, diem: null }]) {
-    assert.equal(veniceReportedCostUsd(badCost), null, inspect(badCost));
+    assert.equal(veniceReportedCostUnits(badCost, UNITS_PER_USD), null, inspect(badCost));
   }
+});
+
+test("Venice rounds each positive charge component up separately past floating-point tolerance", () => {
+  assert.equal(veniceReportedCostUnits({ usd: 0.000000025, diem: 0.000000025 }, UNITS_PER_USD), 2);
+  assert.equal(veniceReportedCostUnits({ usd: 1e-27, diem: 0 }, UNITS_PER_USD), 1);
+  assert.equal(veniceReportedCostUnits({ usd: 0.07, diem: 0.1 + 0.2 }, UNITS_PER_USD), 3_700_000);
 });
 
 async function metered(t, options = {}) {
@@ -147,7 +206,7 @@ async function metered(t, options = {}) {
   const ledger = createSupervisorSpendLedger({
     file, dailyCapUsd: 5, monthlyCapUsd: 150, now: clock, transport: "venice", ...options
   });
-  return { file, read: async () => JSON.parse(await fs.readFile(file, "utf8")), provider: provider({ requestBudget: ledger.requestBudget }) };
+  return { file, read: async () => JSON.parse(await fs.readFile(file, "utf8")), ledger, provider: provider({ requestBudget: ledger.requestBudget }) };
 }
 
 const consistentUsage = {
@@ -267,6 +326,30 @@ test("Venice cost above its hold records the charge and blocks further admission
   await assert.rejects(rig.provider.generate(PROMPT), aboveHold);
   assert.equal(fetch.mock.callCount(), 1);
 });
+
+for (const extraUnits of [0, 1]) {
+  test(`Venice $0.30 hold ${extraUnits ? "blocks a charge one unit above it" : "settles at the mixed-currency charge without blocking"}`, async (t) => {
+    const rig = await metered(t);
+    const hold = 3_000_000;
+    let dispatched = 0;
+    const request = (cost) => rig.ledger.requestBudget(SONNET, "{}   ", 29_998, async (recordReceipt) => {
+      dispatched += 1;
+      assert.equal((await rig.read()).spendUnits, hold * dispatched + (dispatched > 1 ? extraUnits : 0));
+      recordReceipt({ cost });
+    });
+    const charge = request({ usd: 0.10, diem: extraUnits ? 0.2000001 : 0.20 });
+    const aboveHold = { code: "SUPERVISOR_SPEND_ABOVE_HOLD" };
+    if (extraUnits) await assert.rejects(charge, aboveHold);
+    else await assert.doesNotReject(charge);
+    const balance = await rig.read();
+    assert.equal(balance.spendUnits, hold + extraUnits);
+    assert.equal(balance.monthSpendUnits, hold + extraUnits);
+    const next = request({ usd: 0, diem: 0 });
+    if (extraUnits) await assert.rejects(next, aboveHold);
+    else await next;
+    assert.equal(dispatched, extraUnits ? 1 : 2);
+  });
+}
 
 test("Venice cost a quarter unit above its hold rounds up, records, and blocks further admission", async (t) => {
   const rig = await metered(t);
@@ -408,7 +491,8 @@ test("Venice review requires its own key without surrounding whitespace or contr
 });
 
 async function connector(t, settings = {}, runnerOptions = {}) {
-  const env = await makeReplyEnvironment(t, { startListener: false, cases: [CASE_ID] });
+  const responseEvidencePolicy = settings.INNER_SIGNAL_RESPONSE_EVIDENCE === "on" ? "enforced" : "advisory";
+  const env = await makeReplyEnvironment(t, { startListener: false, cases: [CASE_ID], responseEvidencePolicy });
   const events = [];
   let providers;
   const tools = await createSupervisorReplyConnector({
@@ -420,6 +504,40 @@ async function connector(t, settings = {}, runnerOptions = {}) {
   t.after(() => tools.close());
   const call = (name, args) => tools.call(name, args, authContext);
   return { env, tools, providers, events, call };
+}
+
+for (const [transport, apiKey, url] of [["venice", VENICE_KEY, VENICE_URL], ["anthropic", ANTHROPIC_KEY, ANTHROPIC_URL]]) {
+  test(`${transport} keeps an echoed key out of the stored review and invocation events`, async (t) => {
+    const fetch = t.mock.method(globalThis, "fetch", async (actualUrl, { body }) => {
+      assert.equal(actualUrl, url);
+      const prompt = JSON.parse(body).messages.at(-1).content;
+      assert.ok(prompt.startsWith("AUTHORIZED AUDIT PACKET\n"));
+      const text = JSON.stringify({
+        findings: [], repair_induced_checks: [],
+        evidence_review: {
+          coverage: RESPONSE_EVIDENCE_DIMENSIONS.map((dimension) => ({
+            dimension, status: "assessed", reason: `Synthetic review echoes ${apiKey}.`
+          })),
+          items: [], missing_material_history: []
+        }
+      });
+      return Response.json(claudeCompletion(transport, text, { id: `audit-${apiKey}` }), {
+        headers: { "request-id": `request-${apiKey}` }
+      });
+    });
+    const rig = await connector(t, { [TRANSPORT]: transport, ANTHROPIC_API_KEY: ANTHROPIC_KEY, INNER_SIGNAL_RESPONSE_EVIDENCE: "on" });
+    const reviewed = await rig.call("submit_reply_draft", draft);
+    assert.equal(reviewed.toolError, undefined, JSON.stringify(reviewed.toolError));
+    assert.equal(reviewed.value.status, "approved");
+    assert.equal(fetch.mock.callCount(), 1);
+    const stored = await rig.env.reload();
+    const completed = stored.supervisor_invocations.filter((event) => event.event_type === "COMPLETED");
+    assert.equal(completed.length, 1);
+    assert.equal(JSON.stringify(stored).includes(apiKey), false, "the echoed key reached stored case data or events");
+    assert.equal(JSON.stringify(rig.events).includes(apiKey), false, "the echoed key reached connector events");
+    assert.equal(completed[0].provider_receipt.response_id, "audit-[redacted]");
+    assert.match(JSON.stringify(completed[0].output), /Synthetic review echoes \[redacted\]/u);
+  });
 }
 
 function stubVenice(t, respond) {
@@ -636,6 +754,38 @@ function assertPrivateParseError(error) {
   assert.equal(parsedError.message, "Private model completion was not valid JSON.");
   assert.deepEqual(parsedError.details, { length: MALFORMED_COMPLETION.length });
   assert.equal(parsedError.cause, undefined);
+}
+
+for (const [pipeline, run, stage, slot] of [
+  ["deep", runCompactAdversarialPipeline, "deep_analysis", "anthropic"],
+  ["deep", runCompactAdversarialPipeline, "deep_critique", "openai"],
+  ["forensic", runAdversarialPipeline, "candidate", "openai"],
+  ["forensic", runAdversarialPipeline, "candidate", "anthropic"],
+  ["forensic", runAdversarialPipeline, "critique", "openai"],
+  ["forensic", runAdversarialPipeline, "critique", "anthropic"],
+  ["forensic", runAdversarialPipeline, "adjudication", "openai"]
+]) {
+  test(`private ${pipeline} ${stage} in the ${slot} slot keeps malformed completion text out of errors`, async () => {
+    const fixture = JSON.parse(await fs.readFile(new URL("../fixtures/mock-responses/A001.json", import.meta.url), "utf8"));
+    const context = { privateModelOutput: true, guideManifest: { version: "synthetic" }, userFacts: [], userMessage: "Synthetic case." };
+    const providerFor = (id) => ({
+      id, model: "synthetic",
+      async generate({ metadata }) {
+        if (id === slot && metadata.stage === stage) return { text: MALFORMED_COMPLETION };
+        const value = fixture[id][metadata.fixtureKey];
+        assert.ok(value, `unexpected call to ${id} ${metadata.stage}`);
+        return { text: JSON.stringify(value) };
+      }
+    });
+    await assert.rejects(run({
+      context,
+      providers: { openai: providerFor("openai"), anthropic: providerFor("anthropic") },
+      config: { adjudicatorProvider: "openai", ledgerMode: "off" }
+    }), (error) => {
+      assertPrivateParseError(error);
+      return true;
+    });
+  });
 }
 
 for (const transport of ["anthropic", "venice"]) {

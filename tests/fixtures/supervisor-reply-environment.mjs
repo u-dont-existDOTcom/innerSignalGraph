@@ -240,6 +240,7 @@ export async function makeReplyEnvironment(t, {
   accounts = ACCOUNTS,
   cases = [CASE_ID, OTHER_CASE_ID],
   startListener = true,
+  responseEvidencePolicy = "advisory",
   ...connectorOptions
 } = {}) {
   const rootDir = existingRoot ?? await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-reply-"));
@@ -267,12 +268,13 @@ export async function makeReplyEnvironment(t, {
       return { routineKek: Buffer.alloc(32, 71), recoverySecretBytes: Buffer.alloc(32, 72), accessAssurance: "development_external_file", provider: "development-file-provider" };
     }
   };
-  const access = createPrivateCaseAccessService({ rootDir, authorizationProvider, keyProvider, allowDevelopmentFileProvider: true, now });
+  const access = createPrivateCaseAccessService({ rootDir, authorizationProvider, keyProvider, allowDevelopmentFileProvider: true, responseEvidencePolicy, now });
   const store = createEncryptedPrivateCaseStore({
     rootDir,
     routineKek: Buffer.alloc(32, 71),
     recoverySecretBytes: Buffer.alloc(32, 72),
     developmentExternalCredentialAuthorized: true,
+    responseEvidencePolicy,
     now
   });
   t.after(() => store.close());
