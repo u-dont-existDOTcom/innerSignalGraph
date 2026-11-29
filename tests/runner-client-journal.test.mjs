@@ -29,6 +29,7 @@ import { serializeVaultEnvelope } from "../src/storage/private-case-store.mjs";
 import { createVaultEnvelope } from "../src/storage/vault-crypto.mjs";
 import { addClient, prepareTrialFolder, setJournalConsent } from "../scripts/runner-trial-start.mjs";
 import { asIfNoJournalWasRead } from "./helpers/evidence-case.mjs";
+import { TRIAL_FOLDER_LOCK_FILE } from "../src/runner-trial/folder-lock.mjs";
 
 // A client's journal in the runner trial (docs/superpowers/specs/2026-11-23-runner-client-cases-design.md, points 4 to 7): the
 // journal gate (consent, a published session_use copy in the client's runner case, a cold-test receipt for exactly that copy) and
@@ -186,7 +187,8 @@ async function journalTrial(t, { evidence = true, consent = true, receipt = "mat
         async freezeResponseEvidence(...args) { happened.push("freeze"); return cases.freezeResponseEvidence(...args); }
       };
       if (stopAt) source[stopAt] = () => { reached(); return new Promise(() => {}); };
-      const trial = createRunnerTrialController({ privateCaseSource: source, config: evidenceOff ? { ...config, responseEvidenceEnforced: false } : config, clientCaseIds: withClients ? [...caseAuthContexts.keys()] : [], settings: validateRunnerTrialSettings({ writerMode: "whole", checkerMode }), parts,
+      const turnConfig = { ...config, responseEvidenceEnforced: !evidenceOff && config.responseEvidenceEnforced, runnerTrialCaseId: withClients ? config.runnerTrialCaseId : null };
+      const trial = createRunnerTrialController({ privateCaseSource: source, config: turnConfig, clientCaseIds: withClients ? [...caseAuthContexts.keys()] : [], settings: validateRunnerTrialSettings({ writerMode: "whole", checkerMode }), parts,
         workerFor: (role) => ({ call: (request) => { happened.push(role); return fake.workerFor(role).call(request); } }) });
       trials.push(trial);
       return {
@@ -507,12 +509,22 @@ test("the gate is asked again right before every call: a withdrawal while the re
   let homeFrozen = null;
   const afterFreeze = await journalTrial(t);
   homeFrozen = afterFreeze.home;
-  const frozen = await afterFreeze.serve({ ...afterFreeze.service, async freezeResponseEvidence(...args) {
-    const snapshot = await afterFreeze.service.freezeResponseEvidence(...args);
-    assert.ok(snapshot.source_items.some((item) => item.kind === "journal_quotation"));
-    await setJournalConsent({ home: homeFrozen, number: 1, action: "withdraw" });
-    return snapshot;
-  } });
+  let withdrawAfterFreeze = false;
+  const frozen = await afterFreeze.serve({ ...afterFreeze.service,
+    async freezeResponseEvidence(...args) {
+      const snapshot = await afterFreeze.service.freezeResponseEvidence(...args);
+      assert.ok(snapshot.source_items.some((item) => item.kind === "journal_quotation"));
+      withdrawAfterFreeze = true;
+      return snapshot;
+    },
+    async loadPrivateRuntimeCase(...args) {
+      if (withdrawAfterFreeze) {
+        withdrawAfterFreeze = false;
+        await setJournalConsent({ home: homeFrozen, number: 1, action: "withdraw" });
+      }
+      return afterFreeze.service.loadPrivateRuntimeCase(...args);
+    }
+  });
   const held = await respond(frozen.base, afterFreeze.clientA, "exchange-readers-4");
   assert.deepEqual([held.status, held.json.closing], [200, { kind: "runner_unavailable", reason_code: "checks_failed" }]);
   assert.equal(afterFreeze.calls.some((call) => ["W", "CW"].includes(call.role)), false, "no writer or checker got the journal");
@@ -548,8 +560,8 @@ test("once a turn has read the journal, a later call of that turn needs the gate
   assert.equal(j.calls.some((call) => call.role === "W-repair"), false, "the repair never got the draft that quotes the journal");
   const record = await j.record(j.clientA);
   const owned = snapshotsOf(record);
-  assert.ok(owned.length >= 2, "the expansion froze a second snapshot");
-  assert.equal(journalItems({ response_evidence: owned.at(-1) }).length, 0, "which holds no quotation");
+  assert.equal(owned.length, 1, "the late checker result did not start an expansion");
+  assert.equal(record.runtime_turns[0].events.some((event) => event.stage === "audit" && event.event_type === "INVOCATION_COMPLETED"), false);
 });
 
 test("a cold-test receipt lost while the checker reads holds the reply back like a withdrawal", async (t) => {
@@ -639,7 +651,8 @@ async function deletingPage(t, base, choice, { lost = false } = {}) {
     ...Object.fromEntries(["setBusy", "keepRunnerBucket", "syncRunnerNewConversation", "showRunnerResume", "setRunnerKeptPlanStatus", "syncSpeechPlaybackControls", "saveState", "renderTherapy",
       "renderCaseState", "renderHandoffStatus"].map((name) => [name, nothing]))
   });
-  vm.runInContext([between("// runner-trial-page:start", "// runner-trial-page:end"), between("function emptyPageState()", "function loadState()"), between("function clearDeletedCase()", '$("#clear-therapy").addEventListener')].join("\n"), context);
+  vm.runInContext([between("// runner-trial-page:start", "// runner-trial-page:end"), between("// runner-people:start", "// runner-people:end"),
+    between("function emptyPageState()", "function loadState()"), between("function clearDeletedCase()", '$("#clear-therapy").addEventListener')].join("\n"), context);
   return { state, said, answers, press: () => pressed(), shown: () => JSON.parse(JSON.stringify(state.therapy)).map((entry) => entry.content) };
 }
 
@@ -749,7 +762,7 @@ test("Delete when the vault fails: with the case gone by then it's told as delet
   assert.deepEqual(page.shown(), ["This case was deleted"]);
   await assert.rejects(j.record(j.clientA), { code: "PRIVATE_CASE_NOT_FOUND" });
   assert.equal((await fs.readdir(locators)).length, named, "what the vault couldn't remove");
-  assert.deepEqual(Object.keys(await journalOf()).sort(), ["consent", "corpus_id"]);
+  assert.deepEqual(Object.keys(await journalOf()).sort(), ["consent", "corpus_id", "tab_consent"]);
   assert.equal((await journalOf()).corpus_id, null);
   for (const gone of [folder, log]) await assert.rejects(fs.readFile(gone), { code: "ENOENT" });
   // The runtime remembers nothing of the case's journal: a new message is answered, though the gate is closed.
@@ -1253,6 +1266,8 @@ test("a turn that goes on after a restart calls no reader whose reading it store
   const first = quiet.turns({ stopAt: "freezeResponseEvidence" });
   first.run("exchange-restart-3", MESSAGE);
   await first.stopped;
+  // Simulate the cleanup of the folder lock left by the stopped process.
+  await fs.unlink(path.join(quiet.home, TRIAL_FOLDER_LOCK_FILE));
   const second = quiet.turns();
   assert.equal((await second.run("exchange-restart-3", MESSAGE)).deliveryKind, "candidate");
   assert.deepEqual(second.happened.filter((step) => ["R1", "R3", "search", "freeze"].includes(step)), ["search", "freeze"]);

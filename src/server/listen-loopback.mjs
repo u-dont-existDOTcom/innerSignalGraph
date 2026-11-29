@@ -20,9 +20,12 @@ function listen(server, port, host) {
   });
 }
 
-function closeServer(server) {
+function closeServer(server, disconnect = false) {
   if (!server?.listening) return Promise.resolve();
-  return new Promise((resolve) => server.close(() => resolve()));
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+    if (disconnect) server.closeAllConnections();
+  });
 }
 
 /**
@@ -39,6 +42,7 @@ export async function listenInnerSignalLoopback({
   privateAuthContext = null,
   // The runner trial's clients: each client case's own token, for that case alone (src/storage/private-runtime-environment.mjs).
   privateCaseAuthContexts = new Map(),
+  createJournalStepAccess = null,
   privateTherapyController = null,
   privateSupervisorService = null,
   runnerTrialEvents = null,
@@ -52,7 +56,7 @@ export async function listenInnerSignalLoopback({
   // still taken one at a time and each page's stream hears its own turn whichever address it used. It stops startup when the
   // trial can't be built (no vault, or settings that don't pass their checks), before anything listens.
   const runnerTrial = config.runnerTrialEnabled === true && !privateTherapyController
-    ? createRunnerTrialController({ privateCaseSource, config, clientCaseIds: [...privateCaseAuthContexts.keys()] })
+    ? createRunnerTrialController({ privateCaseSource, config, clientCaseIds: [...privateCaseAuthContexts.keys()], createJournalStepAccess, startupSweep: true })
     : null;
   const sharedPrivateTherapyController = privateTherapyController ?? runnerTrial?.controller ?? (privateCaseSource
     ? createPrivateTherapyTurnController({
@@ -102,6 +106,13 @@ export async function listenInnerSignalLoopback({
     }
   }
 
+  const journalSteps = sharedPrivateTherapyController?.journalSteps;
+  // The launcher releases the folder lock after /health answers. Journal admissions
+  // stay closed while the sweep waits for that lock and reconciles publication.
+  void runnerTrial?.journalSteps?.startupSweep().catch(() => {
+    console.error("The journal steps are closed until the runner is restarted.");
+  });
+
   return {
     port: actualPort,
     url: `http://localhost:${actualPort}`,
@@ -109,7 +120,8 @@ export async function listenInnerSignalLoopback({
     ipv6Available: Boolean(ipv6),
     servers: [ipv4, ...(ipv6 ? [ipv6] : [])],
     async close() {
-      await Promise.all([closeServer(ipv4), closeServer(ipv6)]);
+      const shutdown = sharedPrivateTherapyController?.shutdown;
+      await Promise.all([shutdown?.() ?? journalSteps?.shutdown(), closeServer(ipv4, Boolean(shutdown || journalSteps)), closeServer(ipv6, Boolean(shutdown || journalSteps))]);
     }
   };
 }

@@ -352,9 +352,9 @@ const ajv = new Ajv2020({ strict: true });
 const isConsumerAnswer = ajv.compile(COLD_CONSUMER_SCHEMA);
 const isJudgeAnswer = ajv.compile({ ...COLD_JUDGE_SCHEMA, properties: { ...COLD_JUDGE_SCHEMA.properties, reason: { type: "string", maxLength: COLD_JUDGE_REASON_MAX } } });
 
-// The consumer and the judge on two of the trial's own signed-in workers (`claude -p` or `codex exec`, sealed: no tools, an empty folder, no
-// session kept): one fresh call each time, with the instruction and the packet's own fields and nothing else. `beforeSend` runs right before
-// each packet leaves.
+// The consumer and judge each get a fresh signed-in worker (`claude -p` or `codex exec`) in an empty folder with no session kept.
+// The call gets its instruction and its packet's own fields. `beforeSend` runs right before each packet leaves.
+// The Codex command runs in its read-only sandbox with command and fetch tools turned off for the model, and the runner refuses any tool event that represents an action, while the Codex process retains the network access it needs to reach OpenAI without runner-enforced model-only egress at the operating-system level.
 //
 // A call is made again, with the same packet, when it failed for a reason a reply's is made again for (RETRYABLE_WORKER_FAILURES) or its answer
 // is outside its schema or for another question: at most twice, and at most MAX_COLD_RETRIES times in a test, for its form alone and never for

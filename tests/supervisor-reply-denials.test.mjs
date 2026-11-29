@@ -103,7 +103,7 @@ test("holders of every existing scope but the new one are refused by every reply
 // --- the access service ------------------------------------------------------------------------------------------------
 
 test("every method of the access service refuses a holder of only the reply-draft scope", async (t) => {
-  const env = await makeReplyEnvironment(t);
+  const env = await makeReplyEnvironment(t, { withConnector: false });
   const access = env.access;
   const handoff = "handoff:00000000-0000-4000-8000-000000000000";
   const A = {
@@ -174,6 +174,9 @@ test("every method of the access service refuses a holder of only the reply-draf
     rollbackJournalGeneration: () => access.rollbackJournalGeneration(CASE_ID, {}, replyOnly),
     incrementJournalVisibilityEpoch: () => access.incrementJournalVisibilityEpoch(CASE_ID, {}, replyOnly),
     tombstoneJournalCorpus: () => access.tombstoneJournalCorpus(CASE_ID, {}, replyOnly),
+    discardUnnamedJournalCopy: () => access.discardUnnamedJournalCopy(CASE_ID, {
+      corpusId: "journal-copy-0123456789abcdef0123456789abcdef", expectedGeneration: null, expectedManifest: "manifest:staging", expectedEpoch: 0
+    }, replyOnly),
     appendTracker: () => access.appendTracker(CASE_ID, {}, replyOnly),
     appendJournal: () => access.appendJournal(CASE_ID, {}, replyOnly),
     getCurrentEpisode: () => access.getCurrentEpisode(CASE_ID, replyOnly),

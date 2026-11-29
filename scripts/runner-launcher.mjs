@@ -326,6 +326,7 @@ export async function runLauncher({ home, settings, log, launch, open, tell, pro
     return codes.length ? `; codes ${codes.join(", ")}` : "";
   };
   const endText = ({ code, signal }) => `exit code ${code ?? "none"}${signal ? `, signal ${signal}` : ""}`;
+  const incompleteStop = "The runner could not confirm that its workers stopped. A worker may still be running.";
 
   let pendingSignal = null;
   let wake = () => {};
@@ -424,16 +425,22 @@ export async function runLauncher({ home, settings, log, launch, open, tell, pro
       }
       if (event.type === "signal") {
         log.write(`The launcher was asked to stop (${event.signal}): stopping the server.`);
-        log.write(`The server stopped (${endText(await stopServer(current))}).`);
-        return 0;
+      } else if (event.action === "stop") {
+        log.write("Stop asked on the page: stopping the server.");
+      } else {
+        log.write("Restart asked on the page: stopping the server, to start it again with new grants and the rules it runs.");
+      }
+      const end = await stopServer(current);
+      if (end.code !== 0) {
+        log.write(`The server exited (${endText(end)}). ${incompleteStop}`);
+        return failed(incompleteStop);
       }
       if (event.action === "stop") {
-        log.write("Stop asked on the page: stopping the server.");
-        log.write(`Stopped (${endText(await stopServer(current))}): the icon starts it again.`);
+        log.write(`Stopped (${endText(end)}): the icon starts it again.`);
         return 0;
       }
-      log.write("Restart asked on the page: stopping the server, to start it again with new grants and the rules it runs.");
-      log.write(`The server stopped (${endText(await stopServer(current))}).`);
+      log.write(`The server stopped (${endText(end)}).`);
+      if (event.type === "signal") return 0;
       if (pendingSignal) {
         log.write(`The launcher was asked to stop (${pendingSignal}): no restart.`);
         return 0;

@@ -28,8 +28,7 @@ import { validateRunnerTrialSettings } from "../src/runner-trial/settings.mjs";
 import { createRunnerTrialController } from "../src/runner-trial/trial-controller.mjs";
 import { acquirePrivateRootWriterLock } from "../src/storage/shared-case-coordinator.mjs";
 import { runJournalImportCli } from "../src/cli/journal-import.mjs";
-import { StartError, acquireTrialFolderLock, addClient, defaultTrialHome, prepareTrialFolder, setJournalConsent } from "../scripts/runner-trial-start.mjs";
-import { LAUNCHER_SETTINGS_FILE } from "../scripts/runner-launcher.mjs";
+import { StartError, acquireTrialFolderLock, addClient, prepareTrialFolder, setJournalConsent } from "../scripts/runner-trial-start.mjs";
 import { CLIENT_COPY_KEY_FILE, IMPORT_PURPOSES, INVENTED_JOURNALS_ONLY_FILE, USAGE, ensureJournalCopyKey, importClientJournal, oneTimeGrant, parseJournalArguments, runClientColdTest,
   runMain } from "../scripts/runner-trial-journal.mjs";
 import { ANSWER, JUDGE_REASON, PLANTED, RECEIPTS, coldWorkers, plantOn, questionWriter, questionsFile } from "./helpers/cold-workers.mjs";
@@ -730,7 +729,7 @@ test("a client's copies come from one server case: named on the list before the 
   // list, not the vault.
   const imported = await importing(1, await sealedFor(first, 1));
   const tied = await journalOf(1);
-  assert.deepEqual(Object.keys(tied).sort(), ["consent", "corpus_id", "source_sha256"]);
+  assert.deepEqual(Object.keys(tied).sort(), ["consent", "corpus_id", "source_sha256", "tab_consent"]);
   const other = await sealedFor(second, 1);
   const before = await tree(home);
   await assert.rejects(importing(1, other), { message: "Client 1's journal copy comes from another server case; to import a different one, delete their case first. Nothing was changed." });
@@ -752,7 +751,7 @@ test("a client's copies come from one server case: named on the list before the 
   const begun = await journalOf(2);
   assert.deepEqual([begun.corpus_id, /^[0-9a-f]{64}$/u.test(begun.source_sha256), begun.source_sha256 === tied.source_sha256], [null, true, false]);
   await assert.rejects(importing(3, await sealedFor(second, 3)), /already copied for client 2 \(or a copy of it begun\); nothing was imported/u);
-  assert.deepEqual(await journalOf(3), { corpus_id: null, consent: null });
+  assert.deepEqual(await journalOf(3), { corpus_id: null, consent: null, tab_consent: null });
   const two = await importing(2, retried);
   assert.deepEqual(await journalOf(2), { ...begun, corpus_id: two.corpus_id });
 
@@ -869,6 +868,7 @@ test("no receipt survives an import that starts: it goes with its test's marker,
   // Killed there.
   await leftBehind();
   const { signal, stdout, stderr } = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+    import { writeSync } from "node:fs";
     import fs from "node:fs/promises";
     import { importClientJournal } from ${JSON.stringify(new URL("../scripts/runner-trial-journal.mjs", import.meta.url).href)};
     const [home, sealedPath, caseFile] = process.argv.slice(1);
@@ -877,7 +877,8 @@ test("no receipt survives an import that starts: it goes with its test's marker,
     fs.rename = async (from, to) => {
       await rename.call(fs, from, to);
       if (to !== caseFile || (writes += 1) !== 3) return;
-      process.stdout.write("published");
+      // The marker must reach the parent before SIGKILL can discard buffered output.
+      writeSync(1, "published");
       process.kill(process.pid, "SIGKILL");
       await new Promise(() => {});
     };
@@ -964,7 +965,7 @@ test("Delete this case of a client takes their copies, their key and their place
   assert.equal(workers.sent.length, 2);
   await absent(trial.receiptPath);
   await absent(path.join(clientJournalFolder(home, clientOne), CLIENT_COPY_KEY_FILE));
-  assert.deepEqual((await readRunnerClients(home)).clients.map((client) => client.journal), [{ corpus_id: null, consent }, { corpus_id: null, consent: null }], "the consent stays as recorded");
+  assert.deepEqual((await readRunnerClients(home)).clients.map((client) => client.journal), [{ corpus_id: null, consent, tab_consent: null }, { corpus_id: null, consent: null, tab_consent: null }], "the consent stays as recorded");
   await assert.rejects(trial.copier(clientOne).inspectJournalCorpus(clientOne, trial.imported.corpus_id, { requiredScope: "case:read", requiredPurpose: "session_use" }, { bearerToken: "synthetic" }), { code: "PRIVATE_CASE_NOT_FOUND" });
   // A copy sealed for the old key can't be opened any more.
   await assert.rejects(importClientJournal({ home, number: 1, sealedPath: trial.sealedPath }), /has no key for journal copies yet/u);
@@ -985,7 +986,7 @@ test("Delete this case of a client takes their copies, their key and their place
   assert.deepEqual(await tree(home), before);
   await fs.unlink(lock);
   assert.equal((await deleteCase(clientTwo)).cleanup_left, undefined);
-  assert.deepEqual((await readRunnerClients(home)).clients[1].journal, { corpus_id: null, consent: null });
+  assert.deepEqual((await readRunnerClients(home)).clients[1].journal, { corpus_id: null, consent: null, tab_consent: null });
   await absent(path.join(clientJournalFolder(home, clientTwo), CLIENT_COPY_KEY_FILE));
   // A list that can't be written is told, and the case is deleted all the same: the key is gone, the list keeps the server case (nothing
   // else is imported against it), and deleting again finishes it.
@@ -1003,7 +1004,7 @@ test("Delete this case of a client takes their copies, their key and their place
   await assert.rejects(importClientJournal({ home, number: 2, sealedPath: await sealedFor(second, 2, "second-for-two.sealed.json") }), /already copied for client 1/u);
   const again = await deleteCase(clientOne);
   assert.deepEqual([again.case_file_removed, again.journal_corpora_removed, again.cleanup_left], [false, 0, undefined]);
-  assert.deepEqual((await readRunnerClients(home)).clients[0].journal, { corpus_id: null, consent });
+  assert.deepEqual((await readRunnerClients(home)).clients[0].journal, { corpus_id: null, consent, tab_consent: null });
   await importClientJournal({ home, number: 2, sealedPath: path.join(outside, "second-for-two.sealed.json") });
 });
 
@@ -1033,9 +1034,9 @@ test("once the vault has deleted a client's case, Delete is done: what can't be 
     await importClientJournal({ home, number: 1, sealedPath: await sealedFor(1) });
     assert.equal((await trial.coldTest(using())).passed, true);
     await fs.writeFile(logOf(clientOne), "{}\n", { mode: 0o600 });
-    assert.deepEqual((await fs.readdir(folder)).sort(), [COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, CLIENT_COPY_KEY_FILE].sort());
+    assert.deepEqual((await fs.readdir(folder)).sort(), [COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, CLIENT_COPY_KEY_FILE, "reading-key.json"].sort());
     const listed = await journalOf();
-    assert.deepEqual(Object.keys(listed).sort(), ["consent", "corpus_id", "source_sha256"]);
+    assert.deepEqual(Object.keys(listed).sort(), ["consent", "corpus_id", "source_sha256", "tab_consent"]);
     return listed;
   };
   // Each step that fails, by its code: the vault's own first removal after the case's file (its temporary file), the list that can't be
@@ -1078,7 +1079,7 @@ test("once the vault has deleted a client's case, Delete is done: what can't be 
     // The case is gone, and everything but what's named. Until the vault has finished, the list also keeps the server case the copy came from.
     await caseGone();
     const unfinished = codes.includes("VAULT_CLEANUP");
-    const cleared = { corpus_id: null, consent, ...(unfinished ? { source_sha256: listed.source_sha256 } : {}) };
+    const cleared = { corpus_id: null, consent, tab_consent: null, ...(unfinished ? { source_sha256: listed.source_sha256 } : {}) };
     assert.deepEqual(await journalOf(), codes.includes("JOURNAL_LIST") ? listed : cleared, codes.join());
     const inFolder = [CLIENT_COPY_KEY_FILE, COLD_TEST_RECEIPT_FILE, COLD_TEST_ATTEMPT_FILE].map((name) => [path.join(folder, name), "JOURNAL_FOLDER"]);
     for (const [place, code] of [...inFolder, [logOf(clientOne), "RUN_LOG"], [lock, "FOLDER_LOCK"]]) {
@@ -1103,7 +1104,7 @@ test("once the vault has deleted a client's case, Delete is done: what can't be 
     for (let time = 0; time < 2; time += 1) {
       const again = await deleteCase(clientOne);
       assert.deepEqual([again.case_file_removed, again.journal_corpora_removed, Object.hasOwn(again, "cleanup_left")], [false, 0, false], codes.join());
-      assert.deepEqual(await journalOf(), { corpus_id: null, consent });
+      assert.deepEqual(await journalOf(), { corpus_id: null, consent, tab_consent: null });
       for (const place of [folder, logOf(clientOne), lock]) await absent(place);
     }
     // Then it's nobody's: the other client can import it, and once they are deleted (a Delete that finishes lets go of it at once) this client
@@ -1111,7 +1112,7 @@ test("once the vault has deleted a client's case, Delete is done: what can't be 
     if (unfinished) {
       await importClientJournal({ home, number: 2, sealedPath: forTwo });
       assert.equal(Object.hasOwn(await deleteCase(clientTwo), "cleanup_left"), false);
-      assert.deepEqual((await readRunnerClients(home)).clients[1].journal, { corpus_id: null, consent: null });
+      assert.deepEqual((await readRunnerClients(home)).clients[1].journal, { corpus_id: null, consent: null, tab_consent: null });
     }
   }
   // A cold test in its last call meanwhile, with a list that can't be written: it gives no receipt and makes no folder again.
@@ -1238,7 +1239,7 @@ test("a client's journal folder is removed for good, as is their place on the li
     assert.deepEqual([steps, await journalOf()], [ORDER, { ...tied, corpus_id: null }]);
   }
   assert.equal(Object.hasOwn(await recorded(), "cleanup_left"), false);
-  assert.deepEqual([steps, await journalOf()], [ORDER, { corpus_id: null, consent: tied.consent }]);
+  assert.deepEqual([steps, await journalOf()], [ORDER, { corpus_id: null, consent: tied.consent, tab_consent: null }]);
   // No client of the trial has had a journal folder: nothing to remove or sync, and nothing to tell.
   const fresh = await trialWith(t);
   await absent(path.join(fresh.home, "journal"));
@@ -1565,6 +1566,7 @@ test("the cold test's workers are the trial's writer's for the consumer and its 
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 if (args.includes("--help")) { process.stdout.write("--print --model --effort --output-format --json-schema --tools --max-turns --no-session-persistence --permission-mode --no-chrome --safe-mode --strict-mcp-config --system-prompt-file --ephemeral --json --sandbox --skip-git-repo-check --config --output-schema --ignore-user-config --ignore-rules\\n"); process.exit(0); }
+if (args.join(" ") === "login status") { process.stderr.write("Logged in using ChatGPT\\n"); process.exit(0); }
 const packet = JSON.parse(fs.readFileSync(0, "utf8"));
 const after = (flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : null);
 const judge = Object.hasOwn(packet, "answerable");
@@ -2036,7 +2038,7 @@ test("the client list, the cold-test receipt and its test's marker are each open
   }
   for (const mocked of looking) mocked.mock.restore();
   // Missing: no clients, no receipt, no marker.
-  await inPlaceOf(clients, async () => {}, async () => assert.deepEqual(await readRunnerClients(home), { schema_version: 1, clients: [] }));
+  await inPlaceOf(clients, async () => {}, async () => assert.deepEqual(await readRunnerClients(home), { schema_version: 2, own_journal: null, clients: [] }));
   await inPlaceOf(receiptPath, async () => {}, async () => assert.equal(await readColdTestReceipt(home, clientOne), null));
   await inPlaceOf(markerPath, async () => {}, async () => assert.equal(await readColdTestAttempt(home, clientOne), null));
   // A pipe nothing writes to: refused at once, never waited on (in a process of its own).
@@ -2071,6 +2073,26 @@ const gptAnswers = ({ change = (value) => value, ...options } = {}) => coldWorke
   if (!isJudge(request) && ASKED_ABOUT_NOTHING.test(JSON.parse(request.user).question)) value = { ...value, answerability: "not_found", evidence_ids: [] };
   return change(value, request);
 } });
+test("whole PR: questions-file cold test ends after CLI withdrawal and reconfirmation", async (t) => {
+  const { home, cases: [caseId], receiptPath, coldTest } = await copiedClient(t);
+  const held = path.join(clientJournalFolder(home, caseId), "questions-held-back.json");
+  for (const [label, packet] of [["between packets", 1], ["before a passing receipt", CALLS]]) {
+    await t.test(label, async () => {
+      const workers = standIns({ reply: async (count, _request, usual) => {
+        if (count === packet) {
+          await setJournalConsent({ home, number: 1, action: "withdraw" });
+          await setJournalConsent({ home, number: 1, action: "confirm" });
+        }
+        return usual();
+      } });
+      await assert.rejects(coldTest(using(workers)), /consent or copy changed during the cold test/u);
+      assert.equal(workers.sent.length, packet);
+      await absent(receiptPath);
+      await absent(held);
+    });
+  }
+});
+
 async function inventedClient(t, { count = 80, sentinel = true, setApart = true } = {}) {
   const trial = await copiedClient(t, { server: await serverJournal(t, { journal: inventedJournal(count, sentinel) }) });
   if (setApart) await fs.writeFile(path.join(trial.home, INVENTED_JOURNALS_ONLY_FILE), "", { mode: 0o600 });
@@ -2079,7 +2101,7 @@ async function inventedClient(t, { count = 80, sentinel = true, setApart = true 
   return { ...trial, gptTest };
 }
 
-test("--gpt-questions: refused before any call with codex, outside a trial folder set apart for invented journals, in the default trial folder or one a runner starts from even with its file, and on a copy without the sentinel; a questions file runs as before", async (t) => {
+test("--gpt-questions: refused with codex, under the earlier consent words, or on a marked invented copy without the sentinel; a questions file runs as before", async (t) => {
   const elsewhere = path.join(os.tmpdir(), "inner-signal-trial-elsewhere");
   for (const provider of ["mixed", "claude"]) {
     assert.deepEqual(parseJournalArguments(["--cold-test", "--gpt-questions", "--provider", provider, "--dir", elsewhere]), { command: "cold-test", file: null, provider, dir: elsewhere, gptQuestions: true });
@@ -2098,22 +2120,20 @@ test("--gpt-questions: refused before any call with codex, outside a trial folde
   const plain = await copiedClient(t);
   const idle = questionWriter(), unasked = standIns();
   const gpt = (home, options = {}) => runClientColdTest({ home, number: 1, gptQuestions: true, provider: "mixed", questionWorker: idle, ...using(unasked), ...options });
-  const notSetApart = { message: `GPT's questions run only on an invented journal until a consent in its new words names them: in a trial folder set apart for invented journals (one holding the file ${INVENTED_JOURNALS_ONLY_FILE}, with no permission for group or others), never the default trial folder or one a runner starts from (holding ${LAUNCHER_SETTINGS_FILE}). Nothing was changed.` };
   await assert.rejects(gpt(plain.home, { provider: "codex" }), { message: "GPT writes the questions, and one of OpenAI's judges the answers with --provider codex: choose mixed or claude. Nothing was changed." });
-  await assert.rejects(gpt(plain.home), notSetApart);
+  const list = await readRunnerClients(plain.home);
+  list.clients[0].journal.consent.words = 1;
+  await writeRunnerClients(plain.home, list);
+  await assert.rejects(gpt(plain.home), /Ask again in the new words/u);
+  await setJournalConsent({ home: plain.home, number: 1, action: "confirm" });
   await assert.rejects(gpt(plain.home, { questionsPath: plain.questionsPath }), { message: "Give a questions file or --gpt-questions, not both." });
   const marker = path.join(plain.home, INVENTED_JOURNALS_ONLY_FILE);
   await fs.writeFile(marker, "", { mode: 0o644 });
   await assert.rejects(gpt(plain.home), { message: `${INVENTED_JOURNALS_ONLY_FILE} must give group and others no permission (chmod 600 does). Nothing was changed.` });
   // No permission for group or others is what is asked: one only its owner may read, and none may write, sets the folder apart too.
   await fs.chmod(marker, 0o400);
-  // A folder a runner starts from (one holding the icon's launcher.json), wherever it is and even with the file: refused before any call.
-  const launcherFile = path.join(plain.home, LAUNCHER_SETTINGS_FILE);
-  await fs.writeFile(launcherFile, "{}", { mode: 0o600 });
-  await assert.rejects(gpt(plain.home), notSetApart);
-  await fs.rm(launcherFile);
   // Set apart, but the copy doesn't hold the sentinel: refused before any call, from the publication the test reads.
-  await assert.rejects(gpt(plain.home), { message: /^This copy's first passage, if it has one, isn't a passage a reply may quote whose words are exactly the invented-journal sentinel, so GPT's questions don't run on it: they run only on an invented journal until a consent in its new words names them\. Nothing was sent, and this test gave no receipt; as at the start of any test, the receipt the copy had before it started is gone\.$/u });
+  await assert.rejects(gpt(plain.home), { message: /^This copy's first passage, if it has one, isn't a passage a reply may quote whose words are exactly the invented-journal sentinel, so GPT's questions don't run on it: this trial folder is set apart for invented journals\. Nothing was sent, and this test gave no receipt; as at the start of any test, the receipt the copy had before it started is gone\.$/u });
   assert.deepEqual([idle.sent.length, unasked.sent.length], [0, 0]);
   await absent(plain.receiptPath);
   // A questions file runs as before, in a folder set apart as in any other.
@@ -2121,28 +2141,7 @@ test("--gpt-questions: refused before any call with codex, outside a trial folde
   await fs.rm(marker);
   assert.equal((await plain.coldTest(using())).passed, true);
 
-  // The default trial folder, the one the owner's runner uses, even with the file: refused before any call. HOME is the test's own here,
-  // so that folder is a temporary one.
-  const home = await temporaryFolder(t, "home");
-  const before = process.env.HOME;
-  process.env.HOME = home;
-  try {
-    const defaultHome = defaultTrialHome();
-    assert.ok(defaultHome.startsWith(`${home}${path.sep}`), "the default trial folder is the test's");
-    await prepareTrialFolder({ home: defaultHome, provider: "codex" });
-    await addClient({ home: defaultHome, label: "Synthetic client 1" });
-    await setJournalConsent({ home: defaultHome, number: 1, action: "confirm" });
-    await fs.writeFile(path.join(defaultHome, INVENTED_JOURNALS_ONLY_FILE), "", { mode: 0o600 });
-    await assert.rejects(gpt(defaultHome), notSetApart);
-    // Named through a link, it is the same folder.
-    const link = path.join(home, "another-name");
-    await fs.symlink(defaultHome, link);
-    await assert.rejects(gpt(link), notSetApart);
-  } finally {
-    if (before === undefined) delete process.env.HOME;
-    else process.env.HOME = before;
-  }
-  assert.deepEqual([idle.sent.length, unasked.sent.length], [0, 0]);
+
 });
 
 test("--gpt-questions on an invented journal: GPT writes the run's questions from the copy, the test runs on them, a pass gives the receipt with author openai, and the command prints numbers only", async (t) => {
@@ -2239,4 +2238,36 @@ test("with GPT's questions too: a withdrawal before any kind of packet stops the
   await assert.rejects(small.gptTest(idle, unasked), { message: /^The questions tool stopped: the copy has fewer than 24 passages to draw from \(those a reply may quote, less the invented-journal sentinel's and those held back\), the tool's floor \(COLD_QUESTIONS_TOO_FEW_PASSAGES\)\. No test ran, and no receipt was given\. Its counts: \{/u });
   assert.deepEqual([idle.sent.length, unasked.sent.length], [0, 0]);
   await absent(small.receiptPath);
+});
+
+test("whole PR: GPT's questions stop between packets and cannot hold back after consent or attempt changes", async (t) => {
+  const { home, cases: [caseId], receiptPath, gptTest } = await inventedClient(t);
+  const folder = clientJournalFolder(home, caseId);
+  const held = path.join(folder, "questions-held-back.json");
+  const changeConsent = async () => {
+    await setJournalConsent({ home, number: 1, action: "withdraw" });
+    await setJournalConsent({ home, number: 1, action: "confirm" });
+  };
+  const cases = [
+    ["between packets", changeConsent, false, /consent or copy changed during the cold test/u],
+    ["before a held-back write", changeConsent, true, /consent or copy changed during the cold test/u],
+    ["after the attempt marker goes away", () => fs.unlink(path.join(folder, COLD_TEST_ATTEMPT_FILE)), true, /marker of this cold test's start is gone/u]
+  ];
+  for (const [label, change, refuse, expected] of cases) {
+    await t.test(label, async () => {
+      const writer = questionWriter({ reply: async (count, _request, usual) => {
+        if (count === 1) {
+          await change();
+          if (refuse) throw Object.assign(new Error("Invented refusal"), { code: "REFUSED" });
+        }
+        return usual();
+      } });
+      const workers = gptAnswers();
+      await assert.rejects(gptTest(writer, workers), expected);
+      assert.equal(writer.sent.length, 1);
+      assert.equal(workers.sent.length, 0);
+      await absent(receiptPath);
+      await absent(held);
+    });
+  }
 });

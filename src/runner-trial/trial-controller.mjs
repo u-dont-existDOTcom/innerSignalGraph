@@ -1,3 +1,6 @@
+import { createRequire } from "node:module";
+import { SealedCodexWorker } from "./sealed-codex.mjs";
+import { createSubprocessRegistry } from "../core/subprocess.mjs";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
 import { loadRunnerRules, runnerTrialDirectory } from "./released-rules.mjs";
 import { RUNNER_LOG_FILE, createRunnerLogWriter, runnerClientLogFile, runnerLogFromRecord } from "./run-log.mjs";
@@ -10,6 +13,7 @@ import { DEFAULT_RUNNER_SETTINGS, createRunnerTrialRuntime } from "./runtime.mjs
 import { JOURNAL_SEARCH_TIMEOUT_MS, createRunnerJournalGate } from "./journal-gate.mjs";
 import { RUNNER_TRIAL_SETTING, createRunnerWorkerFactory, loadRunnerTrialSettings, runnerArrangement } from "./settings.mjs";
 import { createRunnerWorkGate } from "./work-gate.mjs";
+const require = createRequire(import.meta.url);
 
 // What the server builds when INNER_SIGNAL_RUNNER_TRIAL is on (docs/superpowers/specs/2026-11-21-runner-trial-design.md, sections
 // 8 and 11): the turn controller over the trial's runtime, and the hub that carries the runtime's events to the page's stream.
@@ -88,7 +92,7 @@ export function isRunnerEventHub(value) {
 // failure as well only when INNER_SIGNAL_RUNNER_FIXED_MESSAGE_ON_ANY_FAILURE is too (config.runnerFixedMessageOnAnyFailureEnabled).
 // `clientCaseIds`: the clients' cases the start script gave a grant (the design for clients, point 2); each has its own run log file
 // and journal folder, which "Delete this case" removes with the case.
-export function createRunnerTrialController({ privateCaseSource, config = {}, clientCaseIds = [], settings = null, parts = null, workerFor = null, events = null, now = undefined } = {}) {
+export function createRunnerTrialController({ privateCaseSource, config = {}, clientCaseIds = [], settings = null, parts = null, workerFor = null, events = null, now = undefined, createJournalStepAccess = null, workerForReading = null, parseJournalFile, startupSweep = false } = {}) {
   if (!privateCaseSource) {
     throw new RuntimeError(`${RUNNER_TRIAL_SETTING} is on, but encrypted private case storage isn't configured: the runner trial needs a vault of its own.`, { code: "BAD_CONFIG" });
   }
@@ -108,8 +112,8 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   const clientCases = new Set(clientCaseIds);
   // The gate exists whenever there are clients, so a case that read its journal stops when the gate closes even with response
   // evidence off; the reader is attached only with it on.
-  const journalGate = clientCases.size > 0 && trialDirectory && typeof privateCaseSource.inspectJournalCorpus === "function"
-    ? createRunnerJournalGate({ trialDir: trialDirectory, caseAccessService: privateCaseSource })
+  const journalGate = (clientCases.size > 0 || config.runnerTrialCaseId) && trialDirectory && typeof privateCaseSource.inspectJournalCorpus === "function"
+    ? createRunnerJournalGate({ trialDir: trialDirectory, caseAccessService: privateCaseSource, ownCaseId: config.runnerTrialCaseId ?? null })
     : null;
   const runtime = createRunnerTrialRuntime({
     privateCaseSource,
@@ -154,9 +158,9 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   // Without the lock nothing is deleted. Once the case is gone from the vault it is deleted, whatever becomes of the rest: what couldn't be
   // cleared is named in the result, and deleting again clears it (the vault's deletion finds nothing of the case any more and goes on). A
   // deletion that fails is told by the vault's own error, which also names the lock when that can't be let go either. The owner's own case
-  // has the vault's part alone.
+  // gets the same journal cleanup, keeping its consent.
   const deletingSource = Object.create(privateCaseSource, { deletePrivateCase: { value: async (caseId, ...rest) => {
-    if (!clientCases.has(caseId) || !trialDirectory) return deleteFromVault(caseId, ...rest);
+    if ((!clientCases.has(caseId) && caseId !== config.runnerTrialCaseId) || !trialDirectory) return deleteFromVault(caseId, ...rest);
     const lock = await acquireTrialFolderLock(trialDirectory, { waitMs: DELETE_LOCK_WAIT_MS });
     let deleted;
     try { deleted = await deleteFromVault(caseId, ...rest); } catch (error) {
@@ -173,6 +177,17 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   // The runtime retries each worker itself (never after a plan limit, a lapsed sign-in or a refusal), so the controller tries once.
   const controller = createPrivateTherapyTurnController({ privateCaseSource: deletingSource, modelRuntime: runtime, runnerConfig, maximumInvocationAttempts: 1,
     ...(evidenceOn ? { responseEvidence: { enforced: true, journalTimeoutMs: JOURNAL_SEARCH_TIMEOUT_MS } } : {}), ...(evidenceOn && journalGate ? { journalEvidenceProvider: journalGate } : {}) });
+  // What the page's Restart and Stop wait for (src/runner-trial/work-gate.mjs): every turn, reconcile and deletion is counted from the
+  // moment it is admitted, its wait in the case's queue included, until it ends; once the gate closes for one of them, no new one starts.
+  // One gate for the controller, so both of the server's listeners (src/server/listen-loopback.mjs) count into it.
+  const workGate = createRunnerWorkGate();
+  const subprocesses = createSubprocessRegistry();
+  // Load the journal steps only when this runner has a trial folder.
+  // The server factory is synchronous, including callers that embed the runner.
+  const journalSteps = trialDirectory ? require("./journal-steps.mjs").createRunnerJournalSteps({ trialDir: trialDirectory, ownCaseId: config.runnerTrialCaseId ?? null, grantedCaseIds: [...clientCases],
+    inCaseQueue: controller.inCaseQueue, parseFile: parseJournalFile, createStepAccess: createJournalStepAccess, startupSweep, subprocesses,
+    workerForReading: workerForReading ?? new SealedCodexWorker({ command: config.codexCommand ?? "codex", effort: "medium" }),
+    runReading: (operation) => workGate.run("reading", operation), runCopy: (operation) => workGate.run("copy", operation) }) : null;
   const logWriters = new Map();
   const logWriterFor = (caseId) => {
     const fileName = clientCases.has(caseId) ? runnerClientLogFile(caseId) : RUNNER_LOG_FILE;
@@ -180,36 +195,38 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     return logWriters.get(fileName);
   };
   const logWriter = logWriterFor(config.runnerTrialCaseId ?? null);
-  // What the page's Restart and Stop wait for (src/runner-trial/work-gate.mjs): every turn, reconcile and deletion is counted from the
-  // moment it is admitted, its wait in the case's queue included, until it ends; once the gate closes for one of them, no new one starts.
-  // One gate for the controller, so both of the server's listeners (src/server/listen-loopback.mjs) count into it.
-  const workGate = createRunnerWorkGate();
+  const runReply = (input, operation) => workGate.run("reply", () => {
+    if (journalSteps?.deleting(input.caseId)) {
+      throw new RuntimeError("This case is being deleted.", { code: "RUNNER_JOURNAL_CASE_DELETING" });
+    }
+    return subprocesses.run({ caseId: input.caseId, kind: "reply" }, async () => {
+      try { return await operation(input); }
+      finally { logWriterFor(input.caseId).schedule(input.caseId, input.authContext); }
+    });
+  });
   const loggedController = Object.freeze({
     ...controller,
     workGate,
-    async run(input) {
-      return workGate.run("reply", async () => {
-        try { return await controller.run(input); }
-        finally { logWriterFor(input.caseId).schedule(input.caseId, input.authContext); }
-      });
-    },
-    async reconcile(input) {
-      return workGate.run("reply", async () => {
-        try { return await controller.reconcile(input); }
-        finally { logWriterFor(input.caseId).schedule(input.caseId, input.authContext); }
-      });
-    },
+    run: (input) => runReply(input, (request) => controller.run(request)),
+    reconcile: (input) => runReply(input, (request) => controller.reconcile(request)),
+    shutdown: () => journalSteps ? journalSteps.shutdown() : subprocesses.drain(),
     // What the runtime remembers of the case and its own run log go with it (a client's place on the list and journal folder go in
-    // deletingSource above).
+    // deletingSource above). Delete wins (design of 26 Nov 2026, 4.1 and 4.10): the case's journal work is stopped and waited for before
+    // the case's queue is taken, and none is admitted until the deletion is over.
     async deleteCase(input) {
       return workGate.run("deletion", async () => {
-        const deleted = await controller.deleteCase(input);
-        const left = [];
-        await clearOrName(left, "RUNTIME_STATE", () => runtime.forgetCase(input.caseId));
-        await clearOrName(left, "RUN_LOG", () => logWriterFor(input.caseId).remove());
-        return withCleanupLeft(deleted, left);
+        const release = journalSteps ? await journalSteps.stopForDeletion(input?.caseId) : () => {};
+        try {
+          if (!journalSteps) await subprocesses.drain({ caseId: input?.caseId });
+          const deleted = await controller.deleteCase(input);
+          const left = [];
+          await clearOrName(left, "RUNTIME_STATE", () => runtime.forgetCase(input.caseId));
+          await clearOrName(left, "RUN_LOG", () => logWriterFor(input.caseId).remove());
+          return withCleanupLeft(deleted, left);
+        } finally { release(); }
       });
     },
+    journalSteps,
     // Only with the kept plan on, as the server asks of a controller (src/server/create-server.mjs).
     ...(typeof controller.deleteKeptPlan === "function" ? { deleteKeptPlan: (input) => workGate.run("deletion", () => controller.deleteKeptPlan(input)) } : {}),
     async runLog({ caseId, authContext }) { return runnerLogFromRecord(await loadExisting(caseId, authContext)); },
@@ -223,5 +240,5 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   // Every case's log writes queued so far, the owner's and each client's (for a caller that must wait for them, such as a test that
   // then removes the trial folder).
   const flushLogs = async () => { await Promise.all([...logWriters.values()].map((writer) => writer.flush())); };
-  return Object.freeze({ controller: loggedController, events: hub, runtime, settings: trialSettings, runnerRules: rules.runnerRules, logWriter, flushLogs, workGate });
+  return Object.freeze({ controller: loggedController, events: hub, runtime, settings: trialSettings, runnerRules: rules.runnerRules, logWriter, flushLogs, workGate, journalSteps });
 }

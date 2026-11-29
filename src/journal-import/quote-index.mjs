@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
 import { TextDecoder } from "node:util";
 import { ValidationError } from "../core/errors.mjs";
 import { adaptExtractionToGraph } from "./graph.mjs";
@@ -231,7 +232,7 @@ export function entryDateLine(line, { numericOrder = QUOTE_DATE_DEFAULTS.numeric
 // next year when it would fall more than a month before the context's day: journals run forward, and
 // late December is followed by January. With no year read yet, or a day the year doesn't have, such an
 // entry has no date.
-function resolveEntryDate(entry, context) {
+export function resolveEntryDate(entry, context) {
   if (entry.kind === "date") {
     const { kind, ...date } = entry;
     return { date, context: { year: Number(date.from.slice(0, 4)), day: date.precision === "day" ? date.from : `${date.from}-01` } };
@@ -253,7 +254,7 @@ function resolveEntryDate(entry, context) {
 }
 
 // A date's first day, as YYYY-MM-DD: a year alone starts on 1 January and a month on its first day.
-function firstDayOf(date) {
+export function firstDayOf(date) {
   return date.from.length === 4 ? `${date.from}-01-01` : date.from.length === 7 ? `${date.from}-01` : date.from;
 }
 
@@ -307,7 +308,7 @@ const TIME_ORDER_YEARS = Object.freeze({ first: 1900, last: 2100 });
  * and keeps at most as many runs, in typed arrays (Codex: expanding every earlier run for each yearless line grew without
  * bound).
  */
-export function timeOrderRun(lines) {
+function* timeOrderWork(lines) {
   const kept = new Set(), days = new Map();
   if (!lines.some((entry) => entry.yearless === undefined)) return { kept, days };
   const { first: firstYear, last: lastYear } = TIME_ORDER_YEARS;
@@ -364,7 +365,8 @@ export function timeOrderRun(lines) {
   const lastDated = lines.findLastIndex((entry) => entry.yearless === undefined);
   const pendingRuns = new Int32Array(4 * 2 * (lastYear - firstYear + 1));
   let end = -1;
-  lines.forEach((entry, index) => {
+  for (const [index, entry] of lines.entries()) {
+    yield;
     if (entry.yearless === undefined) {
       const weight = lineWeight(entry), position = place(entry.day);
       const open = upTo(OPENING, position), go = upTo(GOING, position);
@@ -372,7 +374,7 @@ export function timeOrderRun(lines) {
       const run = go !== -1 && best[go] + weight >= begins ? found(index, position, best[go] + weight, go) : found(index, position, begins, open);
       add(GOING, run);
       if (end === -1 || best[run] >= best[end]) end = run;
-      return;
+      continue;
     }
     const { month, day } = entry.yearless;
     const years = yearsHolding(month, day);
@@ -403,9 +405,10 @@ export function timeOrderRun(lines) {
       add(kind, run);
       if (kind === GOING && best[run] >= best[end]) end = run;
     }
-  });
+  }
   const path = [];
-  for (let run = end; run !== -1; run = previous[run]) path.unshift(run);
+  for (let run = end; run !== -1; run = previous[run]) path.push(run);
+  path.reverse();
   const lineOf = (run) => (line[run] >= 0 ? line[run] : -1 - line[run]);
   // The yearless lines before the run's first date line, back from it.
   const opener = path.findIndex((run) => line[run] >= 0);
@@ -430,6 +433,29 @@ export function timeOrderRun(lines) {
     before = value;
   }
   return { kept, days };
+}
+
+export function timeOrderRun(lines) {
+  const work = timeOrderWork(lines);
+  let step = work.next();
+  while (!step.done) step = work.next();
+  return step.value;
+}
+
+const TIME_ORDER_SLICE = 64;
+
+export async function timeOrderRunInSlices(lines, check, budget = TIME_ORDER_SLICE) {
+  const work = timeOrderWork(lines);
+  let step = work.next();
+  while (!step.done) {
+    if (--budget === 0) {
+      await setImmediate();
+      check();
+      budget = TIME_ORDER_SLICE;
+    }
+    step = work.next();
+  }
+  return { ...step.value, budget };
 }
 
 const monthKey = (number) => `${String(Math.floor(number / 12)).padStart(4, "0")}-${pad((number % 12) + 1)}`;
@@ -459,17 +485,15 @@ function countUnreadDateShapes(text, numericOrder, counts) {
 }
 
 // The lines of a text as byte ranges without their newline, with whether each is blank.
-function lines(bytes) {
-  const result = [];
+function* lines(bytes) {
   for (let start = 0; start <= bytes.length;) {
     let end = bytes.indexOf(NEWLINE, start);
     if (end < 0) end = bytes.length;
     const text = utf8.decode(bytes.subarray(start, end));
-    result.push({ start, end, text, blank: /^\s*$/u.test(text) });
+    yield { start, end, text, blank: /^\s*$/u.test(text) };
     if (end === bytes.length) break;
     start = end + 1;
   }
-  return result;
 }
 
 // The byte range without leading and trailing whitespace (spaces, tabs, carriage returns, newlines,
@@ -495,14 +519,28 @@ function sentenceBreaks(text) {
 // Splits one paragraph's byte range into pieces no longer than the maximum, cutting after a sentence
 // where it can and on a character boundary otherwise. Each piece is trimmed, so pieces are exact
 // spans with no whitespace at either end.
-function splitLong(bytes, start, end, maximumBytes) {
-  const pieces = [];
+function* splitLong(bytes, start, end, maximumBytes, keepFinalWhitespace, addPiece) {
   let cursor = start;
   while (cursor < end) {
-    const range = trimmed(bytes, cursor, end);
-    if (!range) break;
-    cursor = range.start;
-    if (end - cursor <= maximumBytes) { pieces.push(trimmed(bytes, cursor, end)); break; }
+    // Scan leading whitespace in bounded pieces so a long line doesn't decode its entire
+    // remaining suffix again for each passage.
+    while (cursor < end) {
+      const limit = boundaryBefore(bytes, Math.min(end, cursor + maximumBytes), cursor);
+      const head = utf8.decode(bytes.subarray(cursor, limit));
+      const spaces = head.length - head.trimStart().length;
+      if (spaces < head.length) {
+        cursor += Buffer.byteLength(head.slice(0, spaces), "utf8");
+        break;
+      }
+      yield limit - cursor;
+      cursor = limit;
+    }
+    if (cursor === end) break;
+    if (end - cursor <= maximumBytes) {
+      const final = keepFinalWhitespace ? { start: cursor, end } : trimmed(bytes, cursor, end);
+      if (final) addPiece(final);
+      break;
+    }
     const text = utf8.decode(bytes.subarray(cursor, boundaryBefore(bytes, cursor + maximumBytes, cursor)));
     const breaks = sentenceBreaks(text).filter((offset) => offset >= Math.floor(text.length / 3));
     let cut;
@@ -512,10 +550,10 @@ function splitLong(bytes, start, end, maximumBytes) {
       cut = cursor + Buffer.byteLength(space > text.length / 3 ? text.slice(0, space) : text, "utf8");
     }
     const piece = trimmed(bytes, cursor, cut);
-    if (piece) pieces.push(piece);
+    if (piece) addPiece(piece);
+    yield cut - cursor;
     cursor = cut;
   }
-  return pieces.filter(Boolean);
 }
 
 function boundaryBefore(bytes, offset, lowerBound) {
@@ -532,64 +570,94 @@ function boundaryBefore(bytes, offset, lowerBound) {
  * sentence; a short paragraph joins the next one when both fit. Whitespace between units is not in any
  * unit; every other byte is in exactly one.
  */
-export function splitQuoteUnits({ representationId, text, maximumBytes = QUOTE_UNIT_DEFAULTS.maximumBytes, minimumBytes = QUOTE_UNIT_DEFAULTS.minimumBytes,
-  headingMaximumBytes = QUOTE_UNIT_DEFAULTS.headingMaximumBytes, numericOrder = QUOTE_DATE_DEFAULTS.numericOrder }) {
+function* quoteUnitWork({ representationId, text, maximumBytes = QUOTE_UNIT_DEFAULTS.maximumBytes, minimumBytes = QUOTE_UNIT_DEFAULTS.minimumBytes,
+  headingMaximumBytes = QUOTE_UNIT_DEFAULTS.headingMaximumBytes, numericOrder = QUOTE_DATE_DEFAULTS.numericOrder,
+  keepFinalWhitespace = false, readEntryLine = entryDateLine }) {
   invariant(typeof representationId === "string" && representationId.length > 0, "REPRESENTATION_ID_INVALID");
   invariant(typeof text === "string" && text.isWellFormed(), "REPRESENTATION_TEXT_INVALID");
   invariant(Number.isSafeInteger(maximumBytes) && maximumBytes >= 200 && Number.isSafeInteger(minimumBytes) && minimumBytes >= 0
     && minimumBytes < maximumBytes && Number.isSafeInteger(headingMaximumBytes) && headingMaximumBytes > 0, "QUOTE_UNIT_BOUNDS_INVALID");
   const order = checkedOrder(numericOrder);
   const bytes = Buffer.from(text, "utf8");
-  // Paragraphs: runs of non-blank lines. A short entry line stands alone.
-  const paragraphs = [];
-  let open = null;
-  const close = () => { if (open) { paragraphs.push(open); open = null; } };
-  for (const line of lines(bytes)) {
-    if (line.blank) { close(); continue; }
-    // A line that opens an entry starts a new one, so it never continues the paragraph above.
-    const entry = entryDateLine(line.text, { numericOrder: order });
-    if (entry) close();
-    const range = trimmed(bytes, line.start, line.end);
-    if (entry && range.end - range.start <= headingMaximumBytes) {
-      paragraphs.push({ start: range.start, end: range.end, entry, heading: true });
-      continue;
-    }
-    if (!open) open = { start: line.start, end: line.end, entry, heading: false };
-    else open.end = line.end;
-  }
-  close();
-  // Exact pieces, long paragraphs cut, short ones joined to the next when both fit.
-  const pieces = [];
-  for (const paragraph of paragraphs) {
-    if (paragraph.heading) { pieces.push(paragraph); continue; }
-    const split = splitLong(bytes, paragraph.start, paragraph.end, maximumBytes);
-    split.forEach((range, index) => pieces.push({ ...range, entry: index === 0 ? paragraph.entry : null, heading: false }));
-  }
-  const merged = [];
-  for (const piece of pieces) {
-    const previous = merged.at(-1);
-    if (previous && !previous.heading && !piece.heading && !piece.entry && previous.end - previous.start < minimumBytes
-      && piece.end - previous.start <= maximumBytes) {
-      previous.end = piece.end;
-      continue;
-    }
-    merged.push({ ...piece });
-  }
-  return Object.freeze(merged.map((piece) => {
-    const core = bytes.subarray(piece.start, piece.end);
+  const units = [];
+  let previous = null;
+  const finishPiece = () => {
+    if (!previous) return;
+    const { start, end, entry, heading } = previous;
+    const core = bytes.subarray(start, end);
     const digest = sha256(core);
-    return Object.freeze({
-      unit_id: `unit:${sha256(Buffer.from(`${QUOTE_UNIT_NAMESPACE}\0${representationId}\0${piece.start}\0${piece.end}\0${digest}`, "utf8")).slice(0, 32)}`,
+    units.push(Object.freeze({
+      unit_id: `unit:${sha256(Buffer.from(`${QUOTE_UNIT_NAMESPACE}\0${representationId}\0${start}\0${end}\0${digest}`, "utf8")).slice(0, 32)}`,
       representation_id: representationId,
-      start_byte: piece.start,
-      end_byte: piece.end,
+      start_byte: start,
+      end_byte: end,
       utf8_byte_length: core.byteLength,
       sha256: digest,
       text: utf8.decode(core),
-      entry_line: piece.entry ? Object.freeze({ ...piece.entry }) : null,
-      heading: piece.heading
+      entry_line: entry ? Object.freeze({ ...entry }) : null,
+      heading
+    }));
+  };
+  const addPiece = (piece) => {
+    if (previous && !previous.heading && !piece.heading && !piece.entry && previous.end - previous.start < minimumBytes
+      && piece.end - previous.start <= maximumBytes) {
+      previous.end = piece.end;
+    } else {
+      finishPiece();
+      previous = piece;
+    }
+  };
+  // Paragraphs are runs of non-blank lines. A short entry line stands alone.
+  let open = null;
+  function* closeParagraph() {
+    if (!open) return;
+    let entry = open.entry;
+    yield* splitLong(bytes, open.start, open.end, maximumBytes, keepFinalWhitespace, (range) => {
+      addPiece({ ...range, entry, heading: false });
+      entry = null;
     });
-  }));
+    open = null;
+  }
+  for (const line of lines(bytes)) {
+    yield line.end - line.start + 1;
+    if (line.blank) { yield* closeParagraph(); continue; }
+    const entry = readEntryLine(line.text, { numericOrder: order });
+    if (entry) {
+      yield* closeParagraph();
+      const range = trimmed(bytes, line.start, line.end);
+      if (range.end - range.start <= headingMaximumBytes) {
+        addPiece({ ...range, entry, heading: true });
+        continue;
+      }
+    }
+    if (!open) open = { start: line.start, end: line.end, entry };
+    else open.end = line.end;
+  }
+  yield* closeParagraph();
+  finishPiece();
+  return Object.freeze(units);
+}
+
+export function splitQuoteUnits(options) {
+  const work = quoteUnitWork(options);
+  let step = work.next();
+  while (!step.done) step = work.next();
+  return step.value;
+}
+
+const QUOTE_SLICE_BYTES = 256 * 1024;
+
+export async function splitQuoteUnitsInSlices(options, check, budget = QUOTE_SLICE_BYTES) {
+  const work = quoteUnitWork(options);
+  let remaining = budget;
+  for (let step = work.next(); ; step = work.next()) {
+    if (step.done) return { units: step.value, remaining };
+    remaining -= Math.max(128, step.value);
+    if (remaining > 0) continue;
+    await setImmediate();
+    check();
+    remaining = QUOTE_SLICE_BYTES;
+  }
 }
 
 const EMPTY_EXTRACTION = (units) => ({
@@ -727,6 +795,7 @@ export function buildQuoteGeneration({ caseId, corpusId, generation, originalObj
         media_type: mediaType,
         byte_length: Buffer.byteLength(text, "utf8"),
         parse_status: parseStatus,
+        joins_previous: representation.joins_previous,
         page
       },
       units,

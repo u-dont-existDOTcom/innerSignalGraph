@@ -50,9 +50,10 @@ When the runner can't start, a desktop notification says so and names the log.
 **Restart and Stop** are at the top of the page for a runner the icon started; one started from a terminal shows "Restart from the
 terminal" instead (`/health` names the state as `runnerLauncher`: `on`, `off`, `restarting` or `stopping`). Each asks once in plain
 words, then sends `POST /v1/runner/restart` or `/v1/runner/stop` with `{"confirmed": true}` (JSON, at most 1 KiB, from the owner's page
-on this machine only, as for the page's other routes). The server refuses while a reply is being written or a case is being deleted
-(`RUNNER_BUSY`, naming which); otherwise, in the same step, it stops taking work (a turn, a reconcile or a deletion that comes after is
-refused with `RUNNER_CLOSING`) and asks the launcher over its IPC channel. The launcher stops the server (it finishes what it is
+on this machine only, as for the page's other routes). The server pauses journal readings and waits for their workers to stop before
+closing the work gate. If a worker may still be running, the page says so. A reply, deletion or journal copy in progress returns
+`RUNNER_BUSY`. For a copy, the page says “Restart and Stop wait while a journal copy is being imported.” Once the gate closes, later
+turns, reconciles and deletions receive `RUNNER_CLOSING`, and the server asks the launcher over its IPC channel. The launcher stops the server (it finishes what it is
 sending and lets go of the vault; one still running 20 seconds later is ended) and, for a restart, starts it again. The page reloads
 once the restarted runner answers; after Stop it says that the icon starts it again.
 
@@ -79,7 +80,8 @@ One folder outside the checkout, only yours (mode 0700): `$HOME/.local/share/inn
   server through its environment, nowhere else. Nothing prints a key or a token. This is the development file provider, not
   OS-backed security: whoever can read your files can open the vault. If the file goes missing while the vault or the client list
   holds anything, the command stops instead of making new keys, which couldn't open them.
-- `clients.json` (mode 0600), once you add a client: each client's label, case and journal consent (below).
+- `clients.json` (mode 0600), once you add a client or record a consent: each client's label, case and both consents, and your own
+  journal consent (below, "People and consent").
 - `released-rules/`: a private (0700) snapshot of `origin/stable`'s `plugins/inner-signal-therapy`, extracted with `git archive`.
   Before starting the server the command quietly tries `git fetch origin stable`; if that fails it uses the local ref. A complete
   snapshot is published through an atomically replaced commit link, never an in-progress extraction.
@@ -124,13 +126,45 @@ client's own words, so your own notes don't belong there. The server refuses a c
 and each client's token opens only that client's case. A client added while the trial runs is counted on the page until the next
 start, which Restart at the top of the page makes for a runner the icon started; a consent recorded meanwhile takes effect then too.
 
+## People and consent
+
+The page's **People** tab (design: `docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md`, 4.2, 4.3 and 4.10;
+build plan: `docs/superpowers/plans/2026-11-28-runner-journal-steps.md`, stage 1) lists "You" and each client by number and label, and
+does without a terminal what `--add-client` and `--journal-consent` do, through the same functions (`src/runner-trial/people.mjs`):
+
+- **Add a client** takes the label in the request's body alone, never in an address; the page keeps no label in the browser's storage.
+  The client's row says "Ready after a restart" until the next start gives the case its grant.
+- **Record consent** shows the two questions in the words you read out, you tick what the client agreed to, and the page repeats it
+  before it is recorded, with the time. The journal consent's words, version 2, name the reading (OpenAI's GPT reads the whole journal
+  when it is added) and both companies; the Journal-tab consent, separate and optional, lets you see their Journal tab. The tab consent
+  can be recorded only while the journal consent stands, and counts only while both do; withdrawing the journal consent leaves the tab
+  consent's record as it is, so it counts again once the journal consent is recorded again (the page says so, and each can be
+  withdrawn from the same place). A consent recorded in version 1's words still holds for what it named, and the page shows it as given
+  in the earlier words, with "Ask again in the new words"; `--journal-consent confirm` now shows version 2's words and does the same.
+- **Use my journal** records your own consent, in the same words, without a tab consent (`own_journal` on the list); the next start
+  gives your grant the session-use purpose while it stands.
+- **Delete this case** first stops the case's journal work and admits none until it is over (`createRunnerJournalSteps`,
+  `stopForDeletion`); both consents stay as recorded.
+
+**Add journal** previews one PDF, UTF-8 text or Markdown, or Word file of up to 64 MB under version 2 consent. The filename stays in the browser. The preview shows counts and dates, expires after 15 minutes, and leaves nothing on disk. The preview sends nothing to a model. A `.sealed.json` server copy uses the same button under either standing consent version and goes straight into the encrypted vault after the import checks. **Key for a copy from the server** shows the public key for the export. See `journal-previews.mjs` and `tests/runner-journal-upload.test.mjs`.
+
+
+**Read it and copy it in** sends the extracted journal to OpenAI through the runner's signed-in Codex, one page at a time. Stop, Restart and Stop of the runner pause the reading and keep completed pages. The row shows progress and pages that can be read again. The laptop builds the copy only after the encrypted reading and its signed receipts match the stored pages. The row says **Not tested yet: no reply uses it.** See `journal-reading.mjs`, `journal-reading-jobs.mjs` and `tests/runner-journal-steps.test.mjs`.
+
+The summary uses up to 20,000 UTF-8 bytes of each serialized page observation. This can leave findings from very dense pages out of the summary. People shows how many page observations were shortened when the count is positive. Replies use the stored pages' quote index.
+
+A change of the list waits up to ten seconds for the trial folder's lock, then the page says the runner is busy. A confirmation names the
+consent it was asked on, and one asked on a view that changed since (a withdrawal from the command, say) is refused; a withdrawal always
+holds. The routes are the owner page's only, with the Run log's checks (`GET /v1/runner/people`; `POST /v1/runner/people/add` and
+`/v1/runner/consent`, each a JSON object of at most 1 KiB); with the trial off they don't exist. Tests: `tests/runner-journal-steps.test.mjs`. Limit: the Journal-tab consent's words are the owner's to approve. The preview and sealed import use the existing consent boundaries.
+
 ## A client's journal
 
 A client's journal can inform their replies only through the session-use journal reader (pull request 241), with
 `--response-evidence` on, and only when all three hold for that client at that moment:
 
-1. **Consent.** You confirm that the client agreed to their journal being used in these sessions, and to their words and journal
-   excerpts going to the companies that run the trial's workers (with `--provider mixed`, Anthropic and OpenAI):
+1. **Consent.** You confirm that the client agreed to the journal consent's words (above, "People and consent"), on the People tab or
+   with the command:
 
    ```bash
    node scripts/runner-trial-start.mjs --journal-consent confirm
@@ -187,9 +221,10 @@ A client's journal can inform their replies only through the session-use journal
 
      The sealed file stays where you put it: once imported it's no longer needed, and you may delete it. One that's left can't be
      opened any more once the client's Delete has removed their key.
-3. **A passing cold test of exactly that copy.** A receipt at `journal/<case id>/cold-test-receipt.json` (mode 0600) naming the
-   case, corpus, generation, manifest and visibility epoch the reader opens, the version of the reader that was tested and the pass
-   rule's; a pass on another generation, of another reader or by another rule doesn't carry over.
+3. **A passing cold test of exactly that copy.** Receipts live under `journal/<case id>/` (mode 0600). A file copy uses
+   `cold-test-receipt-<corpus id>.json` and binds the case, corpus, generation, manifest and visibility epoch with HMAC-SHA256
+   under that person's journal key. The legacy `cold-test-receipt.json` names those fields directly. Both receipt formats record
+   the tested reader and pass-rule versions. A pass applies only to that publication, reader and rule.
 
    ```bash
    node scripts/runner-trial-journal.mjs --cold-test /absolute/path/questions.json --provider mixed
@@ -214,8 +249,7 @@ A client's journal can inform their replies only through the session-use journal
    node scripts/runner-trial-journal.mjs --cold-test --gpt-questions --provider mixed --dir /absolute/path/invented-trial
    ```
 
-   The trial's sealed Codex worker (an empty folder, no session kept; Codex still offers it actions, and a call that takes one is
-   refused; on your ChatGPT plan, whatever `--provider` says) gets passages of the copy sampled across it, under opaque names, each with
+   The trial's sealed Codex worker (an empty folder, no session kept, on your ChatGPT plan whatever `--provider` says) gets passages of the copy sampled across it, under opaque names, each with
    the date its entry gives, and writes questions about some of them, with their exact evidence and planted wrong answers. For the
    questions the journal doesn't answer, the program chooses the
    subject from a fixed list among those no passage names, and GPT gives a verb from the program's list and a short phrase holding a
@@ -229,18 +263,16 @@ A client's journal can inform their replies only through the session-use journal
    that run alone; the command prints the tool's numbers before the test's. The questions' author is `openai`, so the tool doesn't run
    with `--provider codex`, whose judge is GPT too.
 
-   Until a consent in its new words names GPT's questions (pull request 3 of that design), they run only on an invented journal: in a
-   trial folder set apart for invented journals by a file named `invented-journals-only` in it (with no permission for group or others;
-   no command writes it), never the default trial folder or a folder a runner starts from, one holding the icon's `launcher.json`
-   (refused even with the file), and on a copy whose first passage, in the copy's source order, is a passage a reply may quote whose
-   words are exactly this sentence of the code's, byte for byte (the invented-journal sentinel):
+   The Codex command runs in its read-only sandbox with command and fetch tools turned off for the model, and the runner refuses any tool event that represents an action, while the Codex process retains the network access it needs to reach OpenAI without runner-enforced model-only egress at the operating-system level.
+
+   GPT's questions require standing journal consent in version 2's words, including in an ordinary trial. An `invented-journals-only` marker file must give group and others no permissions (`chmod 600` satisfies the check). In a folder with that marker, the copy's first passage in source order must be a passage a reply may quote with these exact words:
 
    ```text
    This journal is invented for a test of InnerSignal, and nothing in it is anyone's: no person wrote it, no person is in it, and no reply to any person will ever quote it.
    ```
 
    A journal opens with that sentence only if someone put it there. The check is of the copy's first passage, not of the file it came
-   from. That passage goes to none of GPT's question calls. Elsewhere they are refused before any call. None of it has been run against
+   from. That passage goes to none of GPT's question calls. None of it has been run against
    a model: the measured run on an invented journal comes once this is merged (i81 6a).
 
    For each question, the test gives a fresh call of the trial's writer's worker (with `--provider mixed`, GPT) exactly what a reply to
@@ -298,7 +330,7 @@ A client's journal can inform their replies only through the session-use journal
    every client's journal until its copy has passed again, and a receipt of the test's first design, which names no reader, opens nothing.
    Nothing here has been run against a model or a real journal. The method is as you decided in i77 (24 Nov 2026): this pass
    rule (2b), and GPT writes the questions and the planted answers from the journal's own quotes, part of the questions worded without the
-   quotes' words (3a; built as `--gpt-questions` above, on invented journals only for now).
+   quotes' words (3a; built as `--gpt-questions` above, under version 2 journal consent).
 
 Short of any of them, the turn's evidence records why (`journal_consent_missing`, `no_journal_copy`,
 `cold_test_receipt_missing` or `cold_test_receipt_mismatch`) and the reply is made from the conversation alone.

@@ -7,8 +7,8 @@ import { RuntimeError, ValidationError } from "../core/errors.mjs";
 // refused (RUNNER_CLOSING) until the server stops. When the launcher can't be told, the gate opens again.
 //
 // The kinds: a reply (a turn, and the page's reconcile, which may deliver one) and a deletion (a case's, or its kept plan's). The
-// journal steps' copy and cold test join them with the build that brings them into the server (pull request 3).
-export const RUNNER_WORK_KINDS = Object.freeze(["reply", "deletion"]);
+// sealed server copy also holds the gate during import.
+export const RUNNER_WORK_KINDS = Object.freeze(["reply", "deletion", "copy", "reading"]);
 export const RUNNER_CLOSING_ACTIONS = Object.freeze(["restart", "stop"]);
 
 // Fixed words, never a case's: what a request admitted after the close is told.

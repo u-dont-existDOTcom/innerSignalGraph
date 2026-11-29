@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { questionsHoldFingerprint, withReadingKey } from "../src/runner-trial/journal-reading.mjs";
 import { ProviderError } from "../src/core/errors.mjs";
 import { QUOTE_UNIT_DEFAULTS } from "../src/journal-import/quote-index.mjs";
 import { evidenceWordsShared } from "../src/journal-import/retrieval.mjs";
@@ -825,10 +826,14 @@ test("from the copy itself: the passages a reply may quote at the publication te
   const file = path.join(clientJournalFolder(trialDir, CASE), QUESTIONS_HELD_BACK_FILE);
   assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
   const held = await readQuestionsHeldBack(trialDir, CASE);
-  assert.deepEqual([...held].sort(), [...new Set(failing.packets("answerable")[0].passages.map(({ words }) => passageDigest(words)))].sort());
+  const expected = await withReadingKey(trialDir, CASE, (key) => failing.packets("answerable")[0].passages
+    .map(({ words }) => questionsHoldFingerprint(key, passageDigest(words))));
+  assert.deepEqual([...held].sort(), [...new Set(expected)].sort());
   const after = questionWriter();
   assert.equal((await outcomeOf(run(after))).report.passages.held_back, 15);
-  for (const words of passagesSent(after)) assert.equal(held.has(passageDigest(words)), false, words);
+  const sentAgain = await withReadingKey(trialDir, CASE, (key) =>
+    [...passagesSent(after)].map((words) => questionsHoldFingerprint(key, passageDigest(words))));
+  assert.ok(sentAgain.every((digest) => !held.has(digest)));
 
   // Another publication than the one tested, and a reader that reads another or none: stopped, before any call or at the first question.
   const stale = questionWriter();
@@ -901,7 +906,7 @@ test("right before each packet of the questions tool leaves, the job's consent c
     try { return await operation(); } finally { holding = null; }
   };
   const seen = [];
-  const client = { case_id: CASE, journal: { corpus_id: CORPUS, consent: { withdrawn_at: null } } };
+  const client = { case_id: CASE, journal: { corpus_id: CORPUS, consent: { confirmed_at: "2026-11-28T08:00:00.000Z", withdrawn_at: null, words: 2 } } };
   const writer = questionWriter({ prepare: async () => { seen.push({ what: "packet", hold: holding }); } });
   const stopping = { async call() { throw Object.assign(new Error("A synthetic stop after the questions."), { code: "SYNTHETIC_STOP" }); } };
   await assert.rejects(runColdTestJob({ trialDir, underLock, findClient: async () => client,

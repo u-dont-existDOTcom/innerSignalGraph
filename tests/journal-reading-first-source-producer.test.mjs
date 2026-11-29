@@ -109,6 +109,17 @@ test("full synthetic reading is chronological, source-cited, persisted and attes
   assert.equal(evidenceOf(f, 1).observation.review, undefined);
 });
 
+test("reading evidence references allow 320 Unicode code points through attestation", async () => {
+  const refPrefix = "🏮".repeat(319);
+  const f = argumentsFor({
+    persistEvidence: async ({ page }) => ({ private_reference: refPrefix + (page ?? "s") })
+  });
+  const outcome = await produceReadingFirstJournal(f.params);
+  assert.equal(outcome.status, "SOURCE_SYNTHESIZED");
+  assert.equal(verify(outcome, 3).reviewed_pages, 3);
+  assert.equal(outcome.provisional_synthesis_ref, refPrefix + "s");
+});
+
 test("an image-only source stays pending without sending the picture to a text model, and nothing is synthesized or signed", async () => {
   const text = pages[0];
   const imgs = [{ page: 2, source_page_sha256: sha("image bytes"),

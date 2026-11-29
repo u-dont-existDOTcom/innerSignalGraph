@@ -10,9 +10,63 @@ const invariant = (ok, code) => { if (!ok) throw new ValidationError(code, { cod
 const MAX_SOURCE_TEXT = 60_000;
 const MAX_SYNTHESIS_INPUT = 42_000;
 const MAX_GROUP = 12;
+export const RUNNER_PAGE_OBSERVATION_BYTES = 20_000;
+const MAX_CHILD_SUMMARY_BYTES = 20_000;
+const jsonBytes = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
+
+export function runnerSynthesisCallUpperBound(pageCount) {
+  let calls = 0;
+  // A runner packet always fits two bounded items and its routing fields.
+  // Greedy packing can leave one singleton at the end of each level.
+  for (let items = pageCount; items > 0;) {
+    items = Math.ceil(items / 2);
+    calls += items;
+    if (items === 1) break;
+  }
+  return calls;
+}
+
+function keepPrefix(record, field, limit) {
+  const entries = record[field];
+  record[field] = [];
+  let size = jsonBytes(record);
+  for (const entry of entries) {
+    size += jsonBytes(entry) + (record[field].length ? 1 : 0);
+    if (size > limit) break;
+    record[field].push(entry);
+  }
+}
+
+export function projectPageObservation(item, stored, limit) {
+  const observation = {
+    page: item.page, evidence_ref: item.private_reference, original_page_sha256: item.source_page_sha256,
+    source_specific_understanding: stored.source_specific_understanding, source_findings: stored.source_findings
+  };
+  if (limit !== null) keepPrefix(observation, "source_findings", limit);
+  return observation;
+}
+
+function boundChildSummary(child) {
+  const { summary, meaningful_changes } = child;
+  child.meaningful_changes = [];
+  if (jsonBytes(child) > MAX_CHILD_SUMMARY_BYTES) {
+    const characters = Array.from(summary);
+    let low = 0, high = characters.length;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      child.summary = characters.slice(0, middle).join("");
+      if (jsonBytes(child) <= MAX_CHILD_SUMMARY_BYTES) low = middle;
+      else high = middle - 1;
+    }
+    child.summary = characters.slice(0, low).join("");
+  }
+  child.meaningful_changes = meaningful_changes;
+  keepPrefix(child, "meaningful_changes", MAX_CHILD_SUMMARY_BYTES);
+  return child;
+}
 
 export function createReadingFirstPortAdapter({
-  port, grant, generation, sourceSha256, readEvidence, knownState = null
+  port, grant, generation, sourceSha256, readEvidence, knownState = null, maxPageObservationBytes = null
 }) {
   invariant(port && typeof port.invoke === "function" && typeof port.getCompletion === "function" &&
     typeof readEvidence === "function" && typeof generation === "string" &&
@@ -93,10 +147,36 @@ export function createReadingFirstPortAdapter({
     finalSynthesisDigests.set(output.provider_receipt.operation_key, sha(JSON.stringify(output)));
     return output;
   };
+  const sizeBounded = maxPageObservationBytes !== null;
+  const synthContent = (observations, prior_summaries, scope) => ({
+    observations, prior_summaries, known_state: knownState ?? {}, review_scope: scope
+  });
+  const synthPacketBytes = (content) => jsonBytes(buildPacket("source_synthesizer", content,
+    ["synthesis:" + content.review_scope], [], "reading-first:synth:" + "0".repeat(64)));
+
+  function boundedBatches(records, scopePrefix) {
+    const groups = [];
+    let group = [];
+    const room = () => MAX_SYNTHESIS_INPUT - synthPacketBytes(synthContent([], [], scopePrefix + groups.length));
+    let remaining = room();
+    for (const item of records) {
+      const size = jsonBytes(item);
+      if (group.length && (group.length === MAX_GROUP || size + 1 > remaining)) {
+        groups.push(group);
+        group = [];
+        remaining = room();
+      }
+      invariant(size <= remaining, "JOURNAL_READING_FIRST_SYNTHESIS_PACKET_TOO_LARGE");
+      remaining -= size + (group.length ? 1 : 0);
+      group.push(item);
+    }
+    if (group.length) groups.push(group);
+    return groups;
+  }
+
   async function synthCall({observations,prior_summaries,scope,allowedRefs,validChangeRefs=allowedRefs}) {
-    const content = { observations,prior_summaries,known_state:knownState??{},
-      review_scope:scope };
-    invariant(Buffer.byteLength(JSON.stringify(content),"utf8") <= MAX_SYNTHESIS_INPUT,
+    const content = synthContent(observations, prior_summaries, scope);
+    invariant((sizeBounded ? synthPacketBytes(content) : jsonBytes(content)) <= MAX_SYNTHESIS_INPUT,
       "JOURNAL_READING_FIRST_SYNTHESIS_PACKET_TOO_LARGE");
     const workId="reading-first:synth:"+sha(generation+"\0"+scope+"\0"+
       synthesisSequence+++"\0"+sha(JSON.stringify(content)));
@@ -117,6 +197,7 @@ export function createReadingFirstPortAdapter({
     synthesisReceipts.set(workId,{receipt:item.receipt, output_sha256:sha(JSON.stringify(output))});
     return { ...output, provider_receipt:{...item.receipt,operation_key:workId} };
   }
+  // The private import retains its existing packet keys so it can replay stored answers.
   // The room an aggregate request really has for its child summaries: the
   // whole limit minus the known state, the scope label and the JSON wrapper.
   // synthCall still checks every complete request against MAX_SYNTHESIS_INPUT.
@@ -154,15 +235,10 @@ export function createReadingFirstPortAdapter({
         stored?.page===item.page && stored?.observation &&
         sha(JSON.stringify(stored.observation))===item.observation_sha256,
         "JOURNAL_READING_FIRST_SOURCE_PERSISTENCE_FAILED");
-      items.push({
-        page:item.page,evidence_ref:item.private_reference,
-        original_page_sha256:item.source_page_sha256,
-        source_specific_understanding:stored.observation.source_specific_understanding,
-        source_findings:stored.observation.source_findings
-      });
+      items.push(projectPageObservation(item, stored.observation, maxPageObservationBytes));
     }
     const allowedRefs=new Set(items.map(x=>x.evidence_ref));
-    const chunks=batches(items);
+    const chunks=sizeBounded ? boundedBatches(items, "chronological_batch:") : batches(items);
     const outputs=[];
     for(const [i,group] of chunks.entries()){
       outputs.push(await synthCall({observations:group,prior_summaries:[],
@@ -194,8 +270,13 @@ export function createReadingFirstPortAdapter({
       // progress keeps exactly the same requests (and their stored answers).
       // Only when it cannot combine any two summaries does the level use the
       // room an aggregate request really has.
-      let groups=batches(packetItems);
-      if(groups.length>=current.length) groups=batches(packetItems,aggregateRoom(level));
+      let groups;
+      if (sizeBounded) {
+        groups = boundedBatches(packetItems.map(boundChildSummary), "chronological_aggregate:" + level + ":");
+      } else {
+        groups = batches(packetItems);
+        if (groups.length >= current.length) groups = batches(packetItems, aggregateRoom(level));
+      }
       invariant(groups.length<current.length,
         "JOURNAL_READING_FIRST_SYNTHESIS_NONPROGRESS");
       const next=[];
