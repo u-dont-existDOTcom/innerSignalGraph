@@ -3,6 +3,7 @@
 ## Venice transport for connector draft review — 29 November 2026
 
 - Owner Inbox i89 (12:09 UTC) requested his Venice API key for the connector's Claude calls. On `claude/draft-review-venice-20261129` from `8050a665a` (#257), `INNER_SIGNAL_SUPERVISOR_TRANSPORT=venice` routes Claude audit, repair, and rendering through Venice in API mode, along with extraction and the deeper drafting tiers' Claude calls for backend drafts. Anthropic remains the default. Both local spending caps still apply. Targeted tests use synthetic model responses. Local handoff is for Claude review. Deployment and hosted inbox readback are pending. [Configuration, retention, and spending limits](../docs/PRIVATE-CASE-CONTINUITY.md#connector-tools-for-reply-drafts-off-by-default).
+- Fix round 2 uses Venice's complete reported charge for HTTP 200 settlements and retains the hold when that charge is missing or incomplete. Private review, repair and backend drafting report malformed JSON with a fixed error and the completion length. Status polling returns a remembered provider refusal, including a Venice 402. A failed write for a $0 Venice settlement preserves the refusal and blocks later calls in the process.
 
 ## Anthropic spending caps for connector draft review — 28 November 2026
 
