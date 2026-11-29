@@ -1,3 +1,5 @@
+import { JOURNAL_WORKER_STILL_RUNNING_WORDS } from "../runner-trial/journal-reading-jobs.mjs";
+import { JOURNAL_SHUTDOWN_INCOMPLETE_WORDS } from "../runner-trial/journal-steps.mjs";
 import { loadConfig } from "../core/config.mjs";
 import { createProviders } from "../providers/factory.mjs";
 import { listenInnerSignalLoopback } from "../server/listen-loopback.mjs";
@@ -16,7 +18,10 @@ async function shutdown() {
 const stopServer = () => {
   if (closing) return;
   closing = true;
-  void shutdown().then(() => process.exit(0), () => process.exit(1));
+  void shutdown().then(() => process.exit(0), (error) => {
+    console.error(error?.code === "SUBPROCESS_GROUP_STILL_RUNNING" ? JOURNAL_WORKER_STILL_RUNNING_WORDS : JOURNAL_SHUTDOWN_INCOMPLETE_WORDS);
+    process.exit(1);
+  });
 };
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, stopServer);
 // The runner trial's launcher (scripts/runner-launcher.mjs), only with the trial and INNER_SIGNAL_RUNNER_LAUNCHER on: its IPC channel

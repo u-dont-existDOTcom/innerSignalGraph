@@ -5,7 +5,7 @@ import fsPromises from "node:fs/promises";
 import { Readable } from "node:stream";
 import { EventEmitter, once } from "node:events";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { SealedCodexWorker } from "../src/runner-trial/sealed-codex.mjs";
 import { runSubprocess } from "../src/core/subprocess.mjs";
 import { fork } from "node:child_process";
@@ -36,15 +36,16 @@ import { createStoredZip } from "../src/core/zip.mjs";
 import { exportJournalCopy, journalCopyCorpusId, openJournalCopy } from "../src/journal-import/journal-copy.mjs";
 import { hasSealedJournalCopyPrefix, MAX_SEALED_BYTES } from "../src/journal-import/sealed-copy-format.mjs";
 import { readGenerationDirectory } from "../src/journal-import/graph.mjs";
-import { readReadingObject, readingEvidenceId, readingPageId, READING_RECEIPTS } from "../src/runner-trial/journal-reading.mjs";
+import { readReadingObject, readReadingKey, readingEvidenceId, readingPageId, READING_RECEIPTS } from "../src/runner-trial/journal-reading.mjs";
 import { createRunnerJournalGate } from "../src/runner-trial/journal-gate.mjs";
 import { JOURNAL_GRAPH_CONTRACT } from "../src/journal-import/contracts.mjs";
 import { persistInventedJournal, inventedPages, inventedParagraphs } from "./helpers/invented-journal.mjs";
-import { clientJournalFolder, COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE } from "../src/runner-trial/clients.mjs";
+import { clientJournalFolder, coldTestReceiptFile, COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE } from "../src/runner-trial/clients.mjs";
 import { JOURNAL_STEP_WORDS, createRunnerJournalSteps, journalStepGrant } from "../src/runner-trial/journal-steps.mjs";
 import { recordRunnerConsentLocked } from "../src/runner-trial/people.mjs";
 import { addClient, prepareTrialFolder, runListCommand, serverEnvironment, setJournalConsent, trialSettings, withTrialFolderLock } from "../scripts/runner-trial-start.mjs";
 import { runClientColdTest } from "../scripts/runner-trial-journal.mjs";
+import { coldWorkers, plantOn, questionsFile, riddleWord } from "./helpers/cold-workers.mjs";
 
 // The journal steps' stage 1 (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, 4.1, 4.2, 4.3 and 4.10;
 // docs/superpowers/plans/2026-11-28-runner-journal-steps.md): the service's lock order and Delete wins, its one-time grants, adding a
@@ -1734,6 +1735,8 @@ if (process.argv.includes("--help")) {
     process.exit(0);
   }
   keepWaiting(null);
+} else if (process.argv.slice(2).join(" ") === "login status") {
+  console.error("Logged in using ChatGPT");
 } else {
   let packet = "";
   process.stdin.setEncoding("utf8");
@@ -1760,7 +1763,7 @@ function keepWaiting(packet) {
   } };
 }
 
-function serveTrialChild(t, s, { launcher, command = "/unused-invented-codex" }) {
+function serveTrialChild(t, s, { launcher, command = "/unused-invented-codex", setup = "" }) {
   const serve = new URL("../src/cli/serve.mjs", import.meta.url);
   const port = 19797;
   const base = `http://127.0.0.1:${port}`;
@@ -1798,6 +1801,7 @@ function serveTrialChild(t, s, { launcher, command = "/unused-invented-codex" })
         });
         await handler(req, res);
       });
+      ${setup}
       await import(${JSON.stringify(serve.href)});
     `]
   });
@@ -1817,7 +1821,7 @@ function serveTrialChild(t, s, { launcher, command = "/unused-invented-codex" })
     assert.equal(reply.id, id, stderr);
     return reply;
   }
-  return { child, exited, request, health: () => pollValue(async () => {
+  return { child, exited, request, stderr: () => stderr, health: () => pollValue(async () => {
     const reply = await request("/health");
     return reply.status === 200 ? reply.body : null;
   }, "The server did not answer /health while the launcher held the lock.") };
@@ -1889,8 +1893,9 @@ test("stage 3: the sealed reading sees only page and journal-only summary packet
   assert.equal((await journalStatus(s, caseId, { origin: "http://another.example" })).status, 403);
   assert.equal((await journalStatus(s, caseId, { authorization: "Bearer invented" })).status, 403);
   assert.equal((await journalStatus(s, CASE_A)).status, 404);
-  await setWords(s.home, stampConsent(2));
-  assert.equal((await post(s.base, READ, payload)).status, 202);
+  await setWords(s.home, { ...stampConsent(2), confirmed_at: "2026-11-28T09:00:00.000Z" });
+  assert.equal((await post(s.base, READ, payload)).json.code, "RUNNER_JOURNAL_PREVIEW_GONE");
+  await previewAndRead(s, caseId, bytes);
   await firstPage.promise;
   const reading = (await journalOf(s, caseId)).reading;
   const uploadDigest = createHash("sha256").update(bytes).digest("hex");
@@ -1909,14 +1914,21 @@ test("stage 3: the sealed reading sees only page and journal-only summary packet
   const keyPath = path.join(clientJournalFolder(s.home, caseId), "reading-key.json");
   assert.equal((await fs.stat(keyPath)).mode & 0o777, 0o600);
   const dir = privateJournalCorpusDirectory({ rootDir: access.root, caseId, corpusId: reading.corpus_id });
-  for (const name of await fs.readdir(dir)) assert.doesNotMatch(await fs.readFile(path.join(dir, name), "utf8"), /Readingzorb/u);
+  await assertCorpusFilesOmit(dir, ["Readingzorb", rawSha(sources[0])]);
   release.resolve();
   const finished = await waitJournal(s, caseId, ({ copy }) => Boolean(copy));
   assert.deepEqual(finished.copy, { state: "copied", pages: 13, passages: 26, tested: false });
   assert.doesNotMatch(JSON.stringify([status, finished]), /Readingzorb|Quillabrandt|journal-upload-|reading-[a-f0-9]{32}/u);
   const kept = await journalOf(s, caseId);
   assert.equal(kept.reading, undefined);
-  assert.deepEqual(kept.uploads, [uploadDigest]);
+  const key = await readReadingKey(s.home, caseId);
+  try {
+    const fingerprint = (domain, value) => createHmac("sha256", key).update(domain + "\0").update(value).digest("hex");
+    assert.deepEqual(kept.uploads, [fingerprint("upload", uploadDigest)]);
+    assert.equal(reading.source_sha256, fingerprint("source", sources.map(rawSha).join("")));
+  } finally { key.fill(0); }
+  const clearList = await fs.readFile(path.join(s.home, "clients.json"), "utf8");
+  assert.ok(!clearList.includes(uploadDigest) && !clearList.includes(rawSha(sources.map(rawSha).join(""))));
   const pagePackets = worker.calls.filter(({ packet }) => packet.page);
   assert.deepEqual(pagePackets.map(({ packet }) => packet.text), sources);
   const common = ["protocol_version", "output_schema_id", "assigned_core_ids", "source_locators", "expected_generation", "controller_provenance_tag", "grant_purpose"];
@@ -1942,6 +1954,11 @@ test("stage 3: the sealed reading sees only page and journal-only summary packet
     assert.deepEqual((await readGenerationDirectory(manifest, corpusStore)).archives, []);
     for (const name of ["quote_meta", "quote_months", "quote_terms", "reading_terms", "reading_meta"]) assert.ok(manifest.indexes[name].length, name);
     assert.ok((await readReadingObject(corpusStore, READING_RECEIPTS)).transitions.every(({ receipt }) => /^[a-f0-9]{64}$/u.test(receipt.attestation_hmac_sha256)));
+    const receipt = await readReadingObject(corpusStore, READING_RECEIPTS);
+    const summaryId = receipt.transitions[2].receipt.synthesis_evidence_ref;
+    const summary = await readReadingObject(corpusStore, summaryId);
+    const answer = await readReadingObject(corpusStore, readingEvidenceId(1));
+    await assertCorpusFilesOmit(dir, ["Readingzorb", rawSha(sources[0]), rawSha(JSON.stringify(answer)), rawSha(JSON.stringify(summary))]);
     const marks = await Promise.all([1, 2, 3].map(async (page) => (await readReadingObject(corpusStore, readingEvidenceId(page))).dying_mark));
     assert.deepEqual(marks, [[{ start_byte: Buffer.byteLength("March 1, 2020\n\nÉlan before the mark.\n\n"), end_byte: Buffer.byteLength(sources[0]) }], null, null]);
   }, access.auth);
@@ -1978,7 +1995,9 @@ test("stage 3: retry only absent evidence or a timed-out page, and hold refused 
   assert.deepEqual([...byPage], [[1, 3], [2, 2], [3, 2], [6, 1]]);
   const file = path.join(clientJournalFolder(s.home, caseId), "reading-held-back.json");
   assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
-  assert.doesNotMatch(await fs.readFile(file, "utf8"), /Readingzorb/u);
+  const held = await fs.readFile(file, "utf8");
+  assert.doesNotMatch(held, /Readingzorb/u);
+  assert.ok(!held.includes(rawSha(miniature(6).split("\n").at(-1))), "new held-back entries are keyed");
   assert.equal((await post(s.base, cancelRoute, { caseId })).status, 200);
   sources = ["An unrelated invented passage.\n\n" + miniature(1).split("\n").at(-1)];
   pictures = [];
@@ -2153,7 +2172,10 @@ test("stage 3: a chunk committed before Restart cannot block a different answer"
   assert.ok(finished.copy, JSON.stringify(finished.reading));
   assert.equal(pageCalls, 2);
   await access.service.withJournalCorpus(caseId, reading.corpus_id, {}, async ({ corpusStore }) => {
-    assert.match((await readReadingObject(corpusStore, readingEvidenceId(1))).observation.source_specific_understanding, /^Y/u);
+    const answer = await readReadingObject(corpusStore, readingEvidenceId(1));
+    assert.match(answer.observation.source_specific_understanding, /^Y/u);
+    const directory = privateJournalCorpusDirectory({ rootDir: access.root, caseId, corpusId: reading.corpus_id });
+    await assertCorpusFilesOmit(directory, [rawSha(JSON.stringify(answer))]);
   }, access.auth);
 });
 
@@ -3107,4 +3129,349 @@ test("stage 3: Cancel before publication prevents it, and a lost publication ack
       assert.equal((await journalOf(s, caseId)).corpus_id, null);
     });
   }
+});
+
+const rawSha = (value) => createHash("sha256").update(value).digest("hex");
+
+async function assertCorpusFilesOmit(directory, values) {
+  for (const name of await fs.readdir(directory)) {
+    const raw = await fs.readFile(path.join(directory, name), "utf8");
+    // The existing vault envelope writes this one plaintext checksum.
+    const outsideEnvelopeChecksum = raw.replace(/("payload"\s*:\s*\{[^{}]*?"sha256"\s*:\s*")[a-f0-9]{64}/u, "$1");
+    for (const value of values) {
+      assert.ok(!name.includes(value) && !outsideEnvelopeChecksum.includes(value), `Plain content or digest found in ${name}: ${value}`);
+    }
+  }
+}
+
+test("whole PR: an old preview expires on CLI withdrawal even if the client reconfirms", { timeout: 10_000 }, async (t) => {
+  const worker = readingWorker();
+  const s = await trialServer(t, { readingWorker: worker });
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const steps = s.trial.journalSteps;
+  const ticket = steps.admit(caseId);
+  const preview = async () => {
+    const answer = await upload(s.base, caseId, "text", Buffer.from(miniature(1)));
+    assert.equal(answer.status, 200);
+    return (await answer.json()).previewId;
+  };
+  const watched = await preview();
+  await commandConsent(s.home, "withdraw");
+  await pollValue(() => {
+    try { steps.getPreview(ticket, watched); }
+    catch (error) { if (error.code === "RUNNER_JOURNAL_PREVIEW_GONE") return true; throw error; }
+    return false;
+  }, "CLI withdrawal did not discard the ready preview.");
+  await commandConsent(s.home, "confirm");
+  assert.equal((await post(s.base, READ, { caseId, previewId: watched, dateOrder: "day_first", confirmed: true })).json.code, "RUNNER_JOURNAL_PREVIEW_GONE");
+
+  // Hide file notifications to verify the independent revision check on claim.
+  const unwatched = await preview();
+  const list = await readRunnerClients(s.home);
+  const old = list.clients[0].journal.consent.confirmed_at;
+  const previousRevision = consentRevision(list.clients[0]);
+  const watcher = t.mock.method(fsSync.default, "watch", () => Object.assign(new EventEmitter(), { close() {} }));
+  syncBuiltinESMExports();
+  try {
+    // Replace the first preview with one whose watcher deliberately misses the rename.
+    const stale = await preview();
+    assert.notEqual(stale, unwatched);
+    const clock = () => new Date(old);
+    await setJournalConsent({ home: s.home, number: 1, action: "withdraw", now: clock });
+    await setJournalConsent({ home: s.home, number: 1, action: "confirm", now: clock });
+    assert.notEqual(consentRevision((await readRunnerClients(s.home)).clients[0]), previousRevision, "same-tick reconfirmation advances the revision");
+    const rejected = await post(s.base, READ, { caseId, previewId: stale, dateOrder: "day_first", confirmed: true });
+    assert.equal(rejected.status, 404);
+    assert.equal(rejected.json.code, "RUNNER_JOURNAL_PREVIEW_GONE");
+    assert.equal((await journalOf(s, caseId)).reading, undefined);
+    assert.equal(worker.calls.length, 0);
+  } finally { watcher.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("whole PR: the sealed reading requires the exact ChatGPT sign-in line before handing off a page", { timeout: 14_000 }, async (t) => {
+  for (const [label, line, exit, allowed] of [
+    ["ChatGPT", "Logged in using ChatGPT", 0, true],
+    ["API key", "Logged in using an API key", 0, false],
+    ["signed out", "Not logged in", 1, false],
+    ["inexact line", "Reported: Logged in using ChatGPT", 0, false],
+    ["failed status", "Logged in using ChatGPT", 1, false]
+  ]) {
+    await t.test(label, async (t) => {
+      const dir = await tempDir(t, "reading-sign-in");
+      const command = path.join(dir, "stand-in-codex");
+      const record = path.join(dir, "records.jsonl");
+      await fs.writeFile(command, `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2).join(" ");
+if (args === "exec --help") {
+  console.log("--ephemeral --json --sandbox --skip-git-repo-check -c --output-schema --ignore-user-config --ignore-rules");
+} else {
+  let input = "";
+  process.stdin.setEncoding("utf8").on("data", (chunk) => { input += chunk; });
+  process.stdin.on("end", () => {
+    fs.appendFileSync(${JSON.stringify(record)}, JSON.stringify({
+      args: process.argv.slice(2, 4), cwd: process.cwd(), home: process.env.CODEX_HOME,
+      inheritedKey: !!process.env.OPENAI_API_KEY, input
+    }) + "\\n");
+    if (args === "login status") {
+      console.error(${JSON.stringify(line)});
+      process.exitCode = ${exit};
+    } else {
+      console.error("usage limit");
+      process.exitCode = 1;
+    }
+  });
+}
+`, { mode: 0o700 });
+      const worker = new SealedCodexWorker({ command, environment: { CODEX_HOME: dir, OPENAI_API_KEY: "invented" } });
+      const s = await trialServer(t, { readingWorker: worker });
+      const [caseId] = s.clientCases;
+      await setWords(s.home, stampConsent(2));
+      await previewAndRead(s, caseId, Buffer.from(miniature(1)), "text");
+      const reported = await waitJournal(s, caseId, ({ reading }) => Boolean(reading?.code));
+      assert.equal(reported.reading.code, allowed ? "PLAN_LIMIT" : "RUNNER_JOURNAL_CHATGPT_SIGN_IN_NEEDED");
+      const records = (await fs.readFile(record, "utf8")).trim().split("\n").map(JSON.parse);
+      assert.equal(records.length, allowed ? 2 : 1);
+      assert.deepEqual(records[0].args, ["login", "status"]);
+      assert.equal(records[0].input, "");
+      assert.equal(path.basename(records[0].home), "codex-home");
+      assert.notEqual(records[0].home, dir);
+      assert.equal(path.dirname(records[0].home), path.dirname(records[0].cwd));
+      assert.equal(records[0].inheritedKey, false);
+      if (label === "API key") {
+        const p = await peoplePage(t, { view: viewOf([ownEntry()]), answers: {
+          [`${STATUS}?caseId=${OWN}`]: [{ status: 200, body: reported }]
+        } });
+        await vm.runInContext("loadRunnerJournalStatuses()", p.context);
+        assert.match(p.document.querySelector(".runner-person-journal-progress").textContent,
+          /Reading a journal needs Codex signed in with a ChatGPT plan\./u);
+      }
+      if (allowed) {
+        assert.deepEqual([records[1].home, records[1].cwd], [records[0].home, records[0].cwd]);
+        assert.match(records[1].input, /Readingzorb/u);
+      }
+    });
+  }
+});
+
+async function groupAfterClose(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-normal-close-group-"));
+  const command = path.join(dir, "codex-with-descendant");
+  const marker = path.join(dir, "group.json");
+  const signalled = path.join(dir, "group-signalled");
+  await fs.writeFile(command, `#!${process.execPath}
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+const args = process.argv.slice(2).join(" ");
+if (args === "exec --help") {
+  console.log("--ephemeral --json --sandbox --skip-git-repo-check -c --output-schema --ignore-user-config --ignore-rules");
+} else if (args === "login status") {
+  console.error("Logged in using ChatGPT");
+} else {
+  process.stdin.resume();
+  process.stdin.on("end", () => {
+    if (fs.existsSync(${JSON.stringify(marker)})) return;
+    const descendant = spawn(process.execPath, ["-e", "setTimeout(() => {}, 8000)"], { stdio: "ignore" });
+    descendant.unref();
+    fs.writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ leader: process.pid, descendant: descendant.pid }));
+  });
+}
+`, { mode: 0o700 });
+  const keepGroup = `
+    const kill = process.kill;
+    process.kill = (pid, signal) => {
+      if (pid < 0 && signal === "SIGKILL" && fs.existsSync(${JSON.stringify(marker)})
+        && -pid === JSON.parse(fs.readFileSync(${JSON.stringify(marker)}, "utf8")).leader) {
+        fs.appendFileSync(${JSON.stringify(signalled)}, "kill\\n");
+        return true;
+      }
+      return kill(pid, signal);
+    };
+  `;
+  t.after(async () => {
+    const record = await fs.readFile(marker, "utf8").then(JSON.parse).catch(() => null);
+    if (record) {
+      try {
+        process.kill(-record.leader, 0);
+        process.kill(record.descendant, "SIGKILL");
+      }
+      catch (error) { if (error.code !== "ESRCH") throw error; }
+    }
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  return { command, marker, signalled, keepGroup };
+}
+
+async function waitForGroupLeaderToClose(group) {
+  const record = await pollValue(() => fs.readFile(group.marker, "utf8").then(JSON.parse).catch(() => null), "The stand-in did not start a descendant.");
+  await pollValue(() => {
+    try { process.kill(record.leader, 0); return false; }
+    catch (error) { if (error.code === "ESRCH") return true; throw error; }
+  }, "The group leader did not exit.");
+  assert.doesNotThrow(() => process.kill(-record.leader, 0));
+  assert.doesNotThrow(() => process.kill(record.descendant, 0));
+  return record;
+}
+
+test("whole PR: normal close verifies descendant exit, and Delete and direct shutdown surface a surviving group", { timeout: 16_000 }, async (t) => {
+  for (const action of ["normal close", "Delete", "direct shutdown"]) {
+    await t.test(action, async (t) => {
+      const group = await groupAfterClose(t);
+      if (action === "normal close") {
+        const kill = process.kill;
+        let signals = 0;
+        const mock = t.mock.method(process, "kill", (pid, signal) => {
+          if (pid < 0 && signal === "SIGKILL" && fsSync.existsSync(group.marker)
+            && -pid === JSON.parse(fsSync.readFileSync(group.marker, "utf8")).leader) {
+            signals += 1;
+            return true;
+          }
+          return kill(pid, signal);
+        });
+        try {
+          const running = runSubprocess({ command: group.command, timeoutMs: 3000 });
+          const result = assert.rejects(running, { code: "SUBPROCESS_GROUP_STILL_RUNNING" });
+          void result.catch(() => {});
+          await waitForGroupLeaderToClose(group);
+          await result;
+          assert.ok(signals > 1);
+        } finally { mock.mock.restore(); }
+        return;
+      }
+
+      const s = await trialServer(t);
+      const [caseId] = s.clientCases;
+      await setWords(s.home, stampConsent(2));
+      const cleanupFault = action === "Delete" ? `
+        const rm = fs.promises.rm;
+        fs.promises.rm = async (folder, ...args) => {
+          if (typeof folder === "string" && folder.startsWith(${JSON.stringify(path.join(s.home, "inner-signal-runner-codex-"))})) {
+            throw Object.assign(new Error("Invented worker cleanup failure."), { code: "EIO" });
+          }
+          return rm(folder, ...args);
+        };
+      ` : "";
+      const server = serveTrialChild(t, s, { launcher: false, command: group.command,
+        setup: `import fs from "node:fs"; ${group.keepGroup} ${cleanupFault}` });
+      await server.health();
+      await pollValue(async () => (await server.request(`${STATUS}?caseId=${caseId}`)).status === 200, "The journal startup sweep did not finish.");
+      const preview = await server.request(previewRoute, { method: "POST", headers: {
+        "content-type": "application/octet-stream", "x-runner-case": caseId, "x-runner-journal-kind": "text"
+      }, body: miniature(1) });
+      assert.equal(preview.status, 200);
+      const send = (route, body) => server.request(route, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      assert.equal((await send(READ, { caseId, dateOrder: "day_first", previewId: preview.body.previewId, confirmed: true })).status, 202);
+      await waitForGroupLeaderToClose(group);
+      await pollValue(() => fs.readFile(group.signalled, "utf8").catch(() => null), "Normal settlement never signalled the surviving group.");
+      const words = "The reading's worker may still be running. Try again in a moment.";
+      if (action === "Delete") {
+        const deleted = await send("/v1/case/delete", { caseId, confirmation: "DELETE" });
+        assert.deepEqual([deleted.status, deleted.body], [409, { error: words, code: "SUBPROCESS_GROUP_STILL_RUNNING" }]);
+        assert.equal((await server.request(`${STATUS}?caseId=${caseId}`)).status, 200, "the case and its deletion guard are still usable");
+        assert.ok((await journalOf(s, caseId)).reading);
+      } else {
+        server.child.kill("SIGTERM");
+        assert.deepEqual(await server.exited, [1, null]);
+        assert.equal(server.stderr().trim(), words);
+      }
+    });
+  }
+});
+
+test("whole PR: startup sweep retries two transient failures and closes journal steps after repeated failure", { timeout: 12_000 }, async (t) => {
+  for (const failures of [2, 20]) {
+    await t.test(failures === 2 ? "recovers" : "stays closed", async (t) => {
+      const s = await trialServer(t, { labels: [] });
+      const caseId = s.ownCase;
+      const lock = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
+      const tried = path.join(s.home, "sweep-tries");
+      const orphan = "journal-upload-" + "7".repeat(32);
+      const access = await stepAccess(t, s, caseId);
+      await access.service.createJournalCorpus(caseId, { corpusId: orphan, manifestObjectId: "synthetic:staging" }, access.auth);
+      await access.service.publishJournalGeneration(caseId, { corpusId: orphan, generation: "synthetic:generation", manifestObjectId: "synthetic:manifest" }, access.auth);
+      const server = serveTrialChild(t, s, { launcher: false, setup: `
+        import fs from "node:fs/promises";
+        const open = fs.open;
+        let attempts = 0;
+        fs.open = async (file, ...args) => {
+          if (file === ${JSON.stringify(lock)}) {
+            await fs.appendFile(${JSON.stringify(tried)}, String(Date.now()) + "\\n");
+            if (++attempts <= ${failures}) {
+              throw Object.assign(new Error("Invented sweep fault"), { code: attempts === 1 ? "RUNNER_FOLDER_LOCKED" : "EIO" });
+            }
+          }
+          return open(file, ...args);
+        };
+      ` });
+      await server.health();
+      const status = () => server.request(`${STATUS}?caseId=${caseId}`);
+      const finished = await pollValue(async () => {
+        const view = await status();
+        return view.body.code === "RUNNER_FOLDER_BUSY" ? null : view;
+      }, "The sweep never settled after its retry bound.");
+      const attempts = (await fs.readFile(tried, "utf8")).trim().split("\n").map(Number);
+      assert.equal(attempts.length, failures === 2 ? 3 : 4);
+      assert.ok(attempts[1] - attempts[0] >= 100);
+      assert.ok(attempts[2] - attempts[1] >= 225);
+      const { reference } = await access.service.inspectJournalCorpus(caseId, orphan, { requiredScope: "case:read", requiredPurpose: "session_use" }, access.auth);
+      if (failures === 2) {
+        assert.equal(finished.status, 200);
+        assert.equal(reference.active_generation, null);
+      } else {
+        const words = "The journal steps are closed until the runner is restarted.";
+        assert.deepEqual([finished.status, finished.body], [503, { code: "RUNNER_JOURNAL_SWEEP_FAILED", error: words }]);
+        assert.equal(reference.active_generation, "synthetic:generation");
+        const p = await peoplePage(t, { view: viewOf([ownEntry()]),
+          answers: { [`${STATUS}?caseId=${OWN}`]: [{ status: finished.status, body: finished.body }] } });
+        await vm.runInContext("loadRunnerJournalStatuses()", p.context);
+        assert.equal(p.document.querySelector(".runner-person-journal-progress").textContent, words);
+      }
+    });
+  }
+});
+
+test("whole PR: a file cold-test receipt binds the snapshot with the person's key and keeps raw content fingerprints out", { timeout: 22_000 }, async (t) => {
+  const words = Array.from({ length: 20 }, (_, i) => riddleWord(100 + i));
+  const sources = words.map((word) => `The invented journal records that I took the ${word} marker to the old library so I could leave it there for a colleague.`);
+  const s = await trialServer(t, { readingParser: async () => pdfFixture(sources), readingWorker: readingWorker(), provider: "claude" });
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  await previewAndRead(s, caseId);
+  await waitJournal(s, caseId, ({ copy }) => Boolean(copy));
+  const { corpus_id: corpusId } = await journalOf(s, caseId);
+  const questions = words.flatMap((word, i) => [
+    { id: `first-${i}`, question: `Where did I take the ${word} marker?`, answerable: true, evidence_quotes: [sources[i]], planted: plantOn(i) },
+    { id: `second-${i}`, question: `Why did I take the ${word} marker?`, answerable: true, evidence_quotes: [sources[i]] },
+    { id: `unknown-${i}`, question: `Who painted the ${word} marker?`, answerable: false }
+  ]);
+  const workers = coldWorkers({ script: Object.fromEntries(questions.filter(({ answerable }) => !answerable).map(({ question }) => [question, "not_found"])) });
+  const questionsPath = path.join(s.home, "invented-questions.json");
+  await fs.writeFile(questionsPath, JSON.stringify(questionsFile(questions)), { mode: 0o600 });
+  const result = await runClientColdTest({ home: s.home, number: 1, questionsPath, provider: "mixed", workerFor: workers.workerFor });
+  assert.equal(result.passed, true, JSON.stringify({ ...result.report, by_question: undefined }));
+  const access = await stepAccess(t, s, caseId);
+  const receiptPath = path.join(clientJournalFolder(s.home, caseId), coldTestReceiptFile(corpusId));
+  const raw = await fs.readFile(receiptPath, "utf8");
+  const { reference } = await access.service.inspectJournalCorpus(caseId, corpusId, { requiredScope: "case:read", requiredPurpose: "session_use" }, access.auth);
+  const answer = await access.service.withJournalCorpus(caseId, corpusId, {}, ({ corpusStore }) => readReadingObject(corpusStore, readingEvidenceId(1)), access.auth);
+  const snapshot = JSON.stringify([caseId, corpusId, reference.active_generation, reference.manifest_object_id, reference.visibility_epoch]);
+  for (const value of [sources[0], rawSha(sources[0]), rawSha(JSON.stringify(answer)), rawSha(snapshot), reference.active_generation, reference.manifest_object_id]) {
+    assert.ok(!raw.includes(value), `Plain content or snapshot field found in receipt: ${value}`);
+  }
+  const receipt = JSON.parse(raw);
+  const key = await readReadingKey(s.home, caseId);
+  try {
+    assert.equal(receipt.snapshot_hmac_sha256, createHmac("sha256", key).update("cold-test-snapshot\0").update(snapshot).digest("hex"));
+  } finally { key.fill(0); }
+  const gate = createRunnerJournalGate({ trialDir: s.home, caseAccessService: access.service });
+  const isOpen = () => gate.openNow({ caseId, authContext: access.auth });
+  const freeze = () => gate.freezeResponseEvidenceJournal({ caseId, authContext: access.auth, query: questions[0].question });
+  assert.equal(await isOpen(), true);
+  assert.equal((await freeze()).availability, "available");
+  assert.equal((await journalStatus(s, caseId)).body.copy.tested, true);
+  await fs.writeFile(receiptPath, JSON.stringify({ ...receipt, snapshot_hmac_sha256: rawSha(snapshot) }));
+  assert.equal(await isOpen(), false);
+  assert.equal((await freeze()).omissions[0].reason, "cold_test_receipt_mismatch");
+  assert.equal((await journalStatus(s, caseId)).body.copy.tested, false);
 });

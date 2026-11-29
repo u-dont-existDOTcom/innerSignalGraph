@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { randomBytes } from "node:crypto";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
 import { PRIVATE_CASE_SCOPES, PRIVATE_JOURNAL_PURPOSES } from "../storage/private-case-access.mjs";
@@ -20,6 +21,9 @@ import { addRunnerClientLocked, recordRunnerConsentLocked } from "./people.mjs";
 // Tests: tests/runner-journal-steps.test.mjs.
 
 export const JOURNAL_STEP_LOCK_WAIT_MS = 10_000;
+const SWEEP_BACKOFF_MS = [125, 250, 500];
+
+export const JOURNAL_SHUTDOWN_INCOMPLETE_WORDS = "The runner stopped waiting for journal work to finish.";
 
 // A grant made in this process for one step and one case alone, with a random token only this process knows. Nothing of it is written.
 // The command's import and cold test use it as well (scripts/runner-trial-journal.mjs).
@@ -51,6 +55,7 @@ export function journalStepGrant(caseId, step) {
 // Fixed words, never a case's, for what the page is told.
 export const JOURNAL_STEP_WORDS = Object.freeze({
   RUNNER_FOLDER_BUSY: "The runner is busy with another change: try again in a moment.",
+  RUNNER_JOURNAL_SWEEP_FAILED: "The journal steps are closed until the runner is restarted.",
   RUNNER_JOURNAL_CASE_DELETING: "This case is being deleted.",
   RUNNER_JOURNAL_CASE_DELETED: "This case was deleted meanwhile: nothing more of it is written."
 });
@@ -65,10 +70,14 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
   // Each case's deletion mark (how many deletions of it are under way), its deletion count, and the journal work it runs now.
   const cases = new Map();
   let sweeping = startupSweep && typeof createStepAccess === "function";
+  let sweepFailed = false;
+  const sweepStop = new AbortController();
+  let startupCheck;
   let closing = null;
   let shutdown;
   const requireOpen = () => {
     if (closing || shutdown) throw new RuntimeError("The runner is restarting or stopping.", { code: "RUNNER_CLOSING" });
+    if (sweepFailed) throw stepError("RUNNER_JOURNAL_SWEEP_FAILED");
     if (sweeping) throw new RuntimeError("The journal steps are busy checking for unfinished copies. Try again in a moment.", { code: "RUNNER_FOLDER_BUSY" });
   };
   const of = (caseId) => {
@@ -126,7 +135,7 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
   // Delete wins (design, 4.1 and 4.10): called by Delete before it takes the case's queue. Returns what lets the mark go once the deletion
   // is over, however it ended.
   async function stopForDeletion(caseId) {
-    if (sweeping) requireOpen();
+    if (sweeping || sweepFailed || shutdown) requireOpen();
     const entry = of(caseId);
     entry.deleting += 1;
     entry.count += 1;
@@ -136,7 +145,13 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     for (const work of running) {
       try { work.stop(); } catch { /* a stop that fails leaves the work to its next check */ }
     }
-    await Promise.all(running.map((work) => work.settled));
+    try {
+      await Promise.all(running.map((work) => work.settled));
+      readings.confirmWorkerStopped(caseId);
+    } catch (error) {
+      entry.deleting -= 1;
+      throw error;
+    }
     let released = false;
     return () => {
       if (released) return;
@@ -158,29 +173,54 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
 
   const readings = createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, admitSweep, current, check, track, inQueue, inRollback, underLock,
     previews, accessFor, runReading, runCopy, workerForReading, now: () => now().getTime() });
+  async function sweep(signal) {
+    if (typeof createStepAccess === "function") await readings.sweep(signal);
+    sweeping = false;
+  }
+
+  async function retryStartupSweep() {
+    for (let retry = 0; ; retry += 1) {
+      try {
+        await sweep(sweepStop.signal);
+        return;
+      } catch (error) {
+        if (sweepStop.signal.aborted) return;
+        if (retry === SWEEP_BACKOFF_MS.length) {
+          sweepFailed = true;
+          sweeping = false;
+          throw error;
+        }
+        await delay(SWEEP_BACKOFF_MS[retry], undefined, { signal: sweepStop.signal, ref: false }).catch(() => {});
+        if (sweepStop.signal.aborted) return;
+      }
+    }
+  }
+
   return Object.freeze({
     ...previews,
     read: readings.start,
     stopReading: readings.stop,
     copy: (input) => readings.start(input, { copyOnly: true }),
     status: readings.status,
-    async sweep() {
-      if (typeof createStepAccess === "function") await readings.sweep();
-      sweeping = false;
-    },
+    sweep,
+    startupSweep() { return startupCheck ??= retryStartupSweep(); },
     shutdown() {
       shutdown ??= (async () => {
         closing = "stop";
+        sweepStop.abort();
+        previews.dropAllPreviews();
         const running = [...cases.values()].flatMap((entry) => [...entry.work]);
         for (const work of running) {
           try { work.stop(); } catch { /* keep stopping the other jobs */ }
         }
         let deadline;
         try {
-          await Promise.race([
-            Promise.all(running.map((work) => work.settled)),
-            new Promise((resolve) => { deadline = setTimeout(resolve, 3000); })
+          const drained = await Promise.race([
+            Promise.all(running.map((work) => work.settled)).then(() => true),
+            new Promise((resolve) => { deadline = setTimeout(resolve, 3000, false); })
           ]);
+          readings.confirmAllWorkersStopped();
+          if (!drained) throw new RuntimeError(JOURNAL_SHUTDOWN_INCOMPLETE_WORDS, { code: "RUNNER_JOURNAL_SHUTDOWN_INCOMPLETE" });
         } finally { clearTimeout(deadline); }
       })();
       return shutdown;

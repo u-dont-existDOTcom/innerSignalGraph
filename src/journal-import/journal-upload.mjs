@@ -221,14 +221,15 @@ async function addMore(base, current, check) {
 
 function summarizeReading(pages) {
   const sendable = pages.filter((page) => !page.unavailable && !page.heldBack).length;
-  const calls = sendable + runnerSynthesisCallUpperBound(sendable);
+  const synthesis = sendable === pages.length && sendable > 0;
+  const calls = sendable + (synthesis ? runnerSynthesisCallUpperBound(sendable) : 0);
   return { pages: pages.length, unreadablePages: pages.filter((page) => page.unavailable).length,
     heldBackPages: pages.filter((page) => page.heldBack).length, calls,
-    minimumSeconds: (sendable + Number(sendable > 0)) * 30, maximumSeconds: calls * 90 };
+    minimumSeconds: (sendable + Number(synthesis)) * 30, maximumSeconds: calls * 90 };
 }
 
 // Content stays private to the preview and its eventual reading. Only summary and date alternatives cross the HTTP boundary.
-export async function inventoryJournalUpload(parsed, { base = null, heldBack = new Map(), questionFloor = 24, check = () => {} } = {}) {
+export async function inventoryJournalUpload(parsed, { base = null, heldBack = new Map(), holdCandidates = (digest) => [digest], questionFloor = 24, check = () => {} } = {}) {
   const pdf = parsed.source.format === "pdf";
   const sourceText = sourcesOf(parsed);
   const readings = {};
@@ -259,7 +260,7 @@ export async function inventoryJournalUpload(parsed, { base = null, heldBack = n
       const unavailable = piece.picture ? "visual_pending" : piece.noText ? "source_unavailable"
         : piece.text.length > READER_CHARACTERS ? "reader_unavailable" : null;
       const heldBackDigest = !unavailable && heldBack.size > 0
-        ? readingPageHoldDigests(piece.text, piece.units.map((unit) => unit.text)).find((sha256) => heldBack.has(sha256))
+        ? readingPageHoldDigests(piece.text, piece.units.map((unit) => unit.text)).flatMap(holdCandidates).find((sha256) => heldBack.has(sha256))
         : null;
       return { pageNumber: index + 1, text: piece.text, sha256: digest(piece.text), uncertain: piece.uncertain === true,
         unavailable, heldBack: heldBackDigest ? heldBack.get(heldBackDigest) : null,

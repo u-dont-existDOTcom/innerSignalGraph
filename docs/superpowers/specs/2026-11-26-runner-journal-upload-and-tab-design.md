@@ -404,7 +404,8 @@ and its reading pages are cut (4.6): the order allows segmentation and an invent
 generation, graph, word list or other index is built before the reading's receipts verify (4.7), and the counts below come from the
 segments and date lines alone. Nothing is written to disk and nothing goes to a model. The preview is held in memory under a random id bound to its
 person's case (a copy of it for another case is refused), for at most 15 minutes, one per person (a new one replaces it) and at most
-three at once; it is dropped on Cancel, on Delete and on a restart, and becomes the person's reading on "Read it and copy it in" (4.6).
+three at once. The preview belongs to the consent revision it was made under. Cancel, journal consent withdrawal, Delete and restart
+drop it. “Read it and copy it in” starts a reading only while that consent revision still matches (4.6).
 Its answer holds numbers and dates only:
 - the kind and the size; for a PDF, its pages, the pages without text, the pages with a picture, and the pages whose reading order may
   be off (read, but no date is carried across them);
@@ -416,8 +417,9 @@ Its answer holds numbers and dates only:
   date reader may leave undated, as out of the journal's order);
 - whether the questions tool can write a cold test from it (section 3.1's 24 passages);
 - the reading it takes (4.6): its pages, those it can't read (no text, a picture) and those it won't send (4.6, "Held back"), the
-  calls (one a page, and about one more for every twelve pages to sum them up) and roughly how long, at half a minute to a minute and
-  a half a page (a guess, not a measure; the reading's progress shows its own pace);
+  call estimate counts one call per sendable page. For a fully sendable preview, the low estimate includes one synthesis call and the
+  upper bound groups two items per packet at each synthesis level. A blocking page takes synthesis out of the estimate. The preview
+  uses 30 seconds per call for the low estimate and 90 for the upper one. The reading's progress uses its measured pace;
 - "Nothing is kept until you press Read it and copy it in. This step sends nothing anywhere."
 
 As built (pull request 3, stage 2). The preview gives the child bytes over IPC. All three child formats can read `parser-child.mjs`, `network-guard.mjs`, and their own adapter in `src/journal-import/parsers/`. The Word child can also read `src/core/zip.mjs`. The PDF child can also read `node_modules/` for PDF.js and its dependencies. The text and Markdown child reads only the two shared files and `text-adapter.mjs`. The parser's file-path caller also grants its one input file. Node permissions give all three children no file write grant. Before reading bytes, the child disables automatic diagnostic reports for signals, fatal errors and uncaught exceptions, and clears the report directory. The network guard blocks Node network modules through imports, CommonJS require, and `process.getBuiltinModule`. It also blocks `fetch` and `WebSocket`. The server preflight applies the import's 20,000-page ceiling separately to entries, date lines, paragraphs, and the estimated maximum number of quote pieces. Segmentation and date ordering both yield and check for a stop between slices.
@@ -436,12 +438,13 @@ live and under a journal consent in version 2's words, read again under the tria
 - **Stored before anything is sent.** The press makes the copy's corpus in the person's case (`journal-upload-` and 32 random
   hexadecimal characters, unpublished) and stores the reading pages' texts in it, encrypted, under the step's grant; inside the
   case's queue and then under the folder's lock, the list names it as the person's reading (`journal.reading`: the corpus, the reading
-  token, the ordered-page digest, the date order chosen, the number of pages and the media type). The attempt's timing stays in server memory. The uploaded file's byte digest
-  stays in the encrypted corpus until the list names the copy and records that digest in `journal.uploads`. The preview leaves memory
+  token, the keyed ordered-page digest, the date order chosen, the number of pages and the media type). The attempt's timing stays in server memory. The uploaded file's byte digest
+  stays in the encrypted corpus. When the list names the copy, it records a keyed fingerprint in `journal.uploads`. The preview leaves memory
   and the corpus stays unpublished until the copy is built (4.7).
 - **Who reads, and how.** GPT, through the trial's own signed-in Codex worker, sealed as for the questions (an empty folder, no
-  session kept, and a call that takes an action refused), on the owner's ChatGPT plan, at the trial writer's effort (medium); one
-  fresh call a page, one page at a time. GPT whatever the arrangement, since the import's reader is GPT (its two roles run on the
+  session kept, and a call that takes an action refused), on the owner's ChatGPT plan, at the trial writer's effort (medium). Before a
+  packet is sent, `codex login status` in the worker's own environment must succeed and report “Logged in using ChatGPT” as an exact line.
+  The runner leaves credential-file inspection to Codex. Each page gets a fresh call, one page at a time. GPT whatever the arrangement, since the import's reader is GPT (its two roles run on the
   standard tier alone); under `--provider claude` the page says so once more before the reading starts. The route is pinned: no
   setting sends the reading to another model or company. It is the import's own reading,
   `produceReadingFirstJournal` with `createReadingFirstPortAdapter`, over a port of the runner's (`src/runner-trial/journal-reading.mjs`)
@@ -564,7 +567,7 @@ the case's queue and then under the trial folder's lock, so the two are ordered.
 reading the list names (the same token) and its attempt (still the current one), and, for Add more, the copy it was built on (still
 the newest, at the same publication) are read again: if all stand, the list names the copy (`journal.corpus_id` for a first copy,
 `journal.pending_corpus_id` for Add more, i81 3a), takes off `journal.reading`, and keeps a digest of the file's bytes
-(`journal.uploads`, so the same file is refused for another person). Whatever fails or
+(`journal.uploads` holds keyed fingerprints so the same file is refused for another person). Whatever fails or
 stops after publication and before naming triggers rollback of the new corpus. Under the case queue and folder lock, the rollback checks
 that the generation and manifest still match and tombstones against the current epoch. It still runs when Delete is pending, before
 Delete takes the queue. After an abrupt stop or failed rollback, the
@@ -906,12 +909,14 @@ was asked as i84 and answered `1c` (see "What the owner decided"). No choice of 
 - The Codex command runs in its read-only sandbox with command and fetch tools turned off for the model, and the runner refuses any tool event that represents an action, while the Codex process retains the network access it needs to reach OpenAI without runner-enforced model-only egress at the operating-system level.
 - The copy is protected like the rest of the trial, by its development key file: whoever can read the owner's files can open the
   vault (and the digests of hidden passages, beside it).
+- The existing vault envelope stores an unkeyed SHA-256 of each object's plaintext, which lets someone who can read the envelope files confirm a guess of an object's exact content or see that two objects are equal without the key, and replacing it later will require keyed digests and a migration.
 - A preview's text stays in the server's memory until it is dropped (minutes); text in memory can't be wiped.
 - A replaced copy is tombstoned. Its encrypted objects stay until Delete, so each Add more adds a copy's size, as do a cancelled reading's stored text and readings. A stopped sealed import can erase the fresh, unnamed corpus it created.
 - Withdrawing journal consent closes the journal gate. A client case that has already read its journal stops as a whole. The named
   copy stays published and unused until consent is confirmed again or the case is deleted (owner decisions i77 4a and i75 2a).
 - If the rollback folder lock times out or the tombstone write fails, the publication stays active until a successful sweep at the
-  next start or a Delete. It stays unnamed even if Cancel clears the reading pointer, and replies never use it.
+  next start or a Delete. The startup sweep retries with bounded backoff and People reports that the journal steps are closed until
+  restart if the retries run out. The publication stays unnamed even if Cancel clears the reading pointer, and replies never use it.
 - The reading sends the whole journal to OpenAI and is a long run on the owner's ChatGPT plan (4.6: roughly one to three hours for 100
   reading pages, not measured). Its findings and summary are GPT's provisional reading, kept encrypted with the copy and shown nowhere
   in this slice. The summary's 20,000-byte limit per serialized page observation can leave out findings from very dense pages.
@@ -956,7 +961,8 @@ was asked as i84 and answered `1c` (see "What the owner decided"). No choice of 
 - The consent, the copy and the held-back list are read in one hold of the folder's lock right before each of the questions tool's
   packets leaves (3.7), and the packet leaves after the lock is released: a withdrawal, or another run's hold-back, committed in that
   instant doesn't stop that packet. A withdrawal then stops the run at its next packet, of the tool or of the test, or before the receipt
-  is written. A hold-back is read right before the tool's next packet, which it stops if that packet holds or guards the passage or,
+  is written, even if consent is reconfirmed in the meantime. The held-back write also checks that consent revision and that the attempt
+  still owns the marker. A hold-back is read right before the tool's next packet, which it stops if that packet holds or guards the passage or,
   when it is a passage of the copy, carries all its words; the packets prepared after that read leave the passage out. The test's
   packets and the receipt step don't read the held-back list: held-back passages reach the test as any passage does, as said above.
   Holding the lock through a call, which can take minutes, would stop every other action on the trial folder for that long, the

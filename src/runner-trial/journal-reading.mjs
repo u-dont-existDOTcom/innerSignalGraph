@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
 import { journalSchema, validateJournalSchema } from "../journal-import/contracts.mjs";
 import { readingPageHoldDigests } from "../journal-import/journal-upload.mjs";
@@ -28,18 +28,19 @@ export const readingPageId = (page) => `reading-first:source:${page}`;
 export const readingEvidenceId = (page) => `reading-first:page:${page}`;
 const sha = (value) => createHash("sha256").update(value).digest("hex");
 const jsonSha = (value) => sha(JSON.stringify(value));
-export const readingSourceDigest = (pages) => sha(pages.map((page) => page.sha256).join(""));
+export const readingContentDigest = (key, domain, value) => createHmac("sha256", key).update(domain).update("\0").update(value).digest("hex");
+const pageDigests = (pages) => pages.map((page) => page.sha256).join("");
 export const readingFailure = (code) => new RuntimeError(code, { code });
 const invariant = (condition, code) => { if (!condition) throw readingFailure(code); };
 
 export const READING_STORAGE = Object.freeze({ requiredScope: "case:write", requiredPurpose: "archive", resumeMatchingObjects: true });
 export const READING_READBACK = Object.freeze({ requiredScope: "case:read", requiredPurpose: "session_use" });
 
-export function newReading(preview, pages, dateOrder) {
+export function newReading(preview, pages, dateOrder, key) {
   return {
     token: `reading-${randomBytes(16).toString("hex")}`,
     corpus_id: `journal-upload-${randomBytes(16).toString("hex")}`,
-    source_sha256: readingSourceDigest(pages),
+    source_sha256: readingContentDigest(key, "source", pageDigests(pages)),
     pages: pages.length,
     date_order: dateOrder,
     media_type: preview.mediaType
@@ -65,11 +66,11 @@ export async function readReadingObject(store, objectId) {
   finally { bytes.fill(0); }
 }
 
-async function writeReadingObject(store, objectId, value, beforeWrite, signal) {
+async function writeReadingObject(store, objectId, value, beforeWrite, key, signal) {
   const encoded = Buffer.from(JSON.stringify(value), "utf8");
   try {
     if (encoded.length > JOURNAL_OBJECT_PAYLOAD_MAX_BYTES) {
-      const reading_chunks = await store.writeChunkedOriginal({ objectId: `${objectId}:data:${sha(encoded)}`, bytes: encoded, check: beforeWrite, signal });
+      const reading_chunks = await store.writeChunkedOriginal({ objectId: `${objectId}:data:${readingContentDigest(key, "chunks", encoded)}`, bytes: encoded, check: beforeWrite, signal });
       await beforeWrite();
       await store.writeJsonObject({ objectId, value: { reading_chunks }, signal });
     } else {
@@ -79,14 +80,14 @@ async function writeReadingObject(store, objectId, value, beforeWrite, signal) {
   } finally { encoded.fill(0); }
 }
 
-export async function storeReadingPages(store, reading, pages, uploadDigest, beforeWrite) {
+export async function storeReadingPages(store, reading, pages, uploadDigest, beforeWrite, key) {
   await writeReadingObject(store, READING_UPLOAD, {
     token: reading.token, source_sha256: reading.source_sha256, upload_sha256: uploadDigest
-  }, beforeWrite);
-  for (const page of pages) await writeReadingObject(store, readingPageId(page.pageNumber), page, beforeWrite);
+  }, beforeWrite, key);
+  for (const page of pages) await writeReadingObject(store, readingPageId(page.pageNumber), page, beforeWrite, key);
 }
 
-export async function readStoredPages(store, reading, check = () => {}) {
+export async function readStoredPages(store, reading, key, check = () => {}) {
   const pages = [];
   for (let number = 1; number <= reading.pages; number += 1) {
     check();
@@ -95,7 +96,8 @@ export async function readStoredPages(store, reading, check = () => {}) {
       "JOURNAL_READING_FIRST_PAGE_BINDING_INVALID");
     pages.push(page);
   }
-  invariant(readingSourceDigest(pages) === reading.source_sha256, "JOURNAL_READING_FIRST_PAGE_BINDING_INVALID");
+  const digests = pageDigests(pages);
+  invariant([readingContentDigest(key, "source", digests), sha(digests)].includes(reading.source_sha256), "JOURNAL_READING_FIRST_PAGE_BINDING_INVALID");
   return pages;
 }
 
@@ -124,14 +126,38 @@ async function readingKey(trialDir, caseId, { create = false } = {}) {
 export const ensureReadingKey = (trialDir, caseId) => readingKey(trialDir, caseId, { create: true });
 export const readReadingKey = (trialDir, caseId) => readingKey(trialDir, caseId);
 
+export async function withReadingKey(trialDir, caseId, operation) {
+  const key = await readReadingKey(trialDir, caseId);
+  try { return await operation(key); }
+  finally { key.fill(0); }
+}
+
+export const uploadFingerprint = (key, digest) => readingContentDigest(key, "upload", digest);
+
+export async function assertUniqueUpload(trialDir, list, caseId, digest) {
+  const people = [...list.clients, ...(list.own_journal ? [{ case_id: list.own_journal.case_id, journal: list.own_journal }] : [])];
+  for (const person of people) {
+    const uploads = person.journal.uploads;
+    if (person.case_id === caseId || !uploads?.length) continue;
+    if (uploads.includes(digest) || await withReadingKey(trialDir, person.case_id, (key) => uploads.includes(uploadFingerprint(key, digest)))) {
+      throw new RuntimeError("This file was already copied for another person.", { code: "RUNNER_JOURNAL_FILE_OTHER_CASE" });
+    }
+  }
+}
+
+export const readingHoldFingerprint = (key, digest) => readingContentDigest(key, "held-back", digest);
+export const readingHoldCandidates = (key, digest) => [readingHoldFingerprint(key, digest), digest];
+
 export function pageHoldDigests(page, numericOrder) {
   const units = splitQuoteUnits({ representationId: "reading-page", text: page.text, numericOrder });
   return readingPageHoldDigests(page.text, units.map(({ text }) => text));
 }
 
-async function holdPage(trialDir, caseId, page, reason, dateOrder) {
+async function holdPage(trialDir, caseId, page, reason, dateOrder, key) {
   const digests = await readReadingHeldBack(trialDir, caseId);
-  for (const digest of pageHoldDigests(page, dateOrder)) if (!digests.has(digest)) digests.set(digest, reason);
+  for (const digest of pageHoldDigests(page, dateOrder)) {
+    if (!readingHoldCandidates(key, digest).some((candidate) => digests.has(candidate))) digests.set(readingHoldFingerprint(key, digest), reason);
+  }
   invariant(digests.size <= 100_000, "JOURNAL_READING_HELD_BACK_FULL");
   await writePrivateTrialFile(path.join(clientJournalFolder(trialDir, caseId), READING_HELD_BACK_FILE),
     JSON.stringify({ schema_version: 1, kind: "runner_reading_held_back", digests: Object.fromEntries(digests) }) + "\n");
@@ -229,14 +255,13 @@ function readingReasonCanRetry({ reason, entries }) {
 // previously normalized observation again. Only this port knows whether the answer came from disk.
 export async function runJournalReading({ store, trialDir, caseId, reading, worker, mode, signal,
   check, withSend, commit, callStarted, callEnded, progress }) {
-  const pages = await readStoredPages(store, reading, check);
-  const ledger = await readPageLedger(store, pages, check);
-  const completed = new Map();
-  let last = null;
-  const report = () => progress(ledgerProgress(ledger));
-  report();
-  const signingKey = await readReadingKey(trialDir, caseId);
-  try {
+  return withReadingKey(trialDir, caseId, async (signingKey) => {
+    const pages = await readStoredPages(store, reading, signingKey, check);
+    const ledger = await readPageLedger(store, pages, check);
+    const completed = new Map();
+    let last = null;
+    const report = () => progress(ledgerProgress(ledger));
+    report();
     if (mode === "again") {
       const { toRead, pending } = ledgerProgress(ledger);
       invariant(toRead === 0 && pending.some(({ retryable }) => retryable), "RUNNER_JOURNAL_READING_NO_RETRY");
@@ -247,7 +272,7 @@ export async function runJournalReading({ store, trialDir, caseId, reading, work
       const item = ledger.get(page.pageNumber);
       if (item.reason === reason) return;
       await commit(async (guard) => {
-        if (REFUSALS.has(reason) && !alreadyHeld) await holdPage(trialDir, caseId, page, reason, reading.date_order);
+        if (REFUSALS.has(reason) && !alreadyHeld) await holdPage(trialDir, caseId, page, reason, reading.date_order, signingKey);
         guard();
         await store.writeJsonObject({ objectId: pendingId(page.pageNumber, item.entries + 1), value: { sha256: page.sha256, reason }, signal });
       });
@@ -279,7 +304,7 @@ export async function runJournalReading({ store, trialDir, caseId, reading, work
               const sent = await worker.call({
                 system: journalRoleInstruction(role) + (source ? "\n" + markInstruction : ""),
                 user: JSON.stringify(packet), schema: structuredClone(source ? sourceSchema : summarySchema),
-                stage: role, timeoutMs: 180_000, signal,
+                stage: role, timeoutMs: 180_000, signal, requireChatGpt: true,
                 withSend: (send) => withSend(page, () => {
                   callStarted(packet.page ?? null);
                   return send();
@@ -364,10 +389,10 @@ export async function runJournalReading({ store, trialDir, caseId, reading, work
           last = null;
           return { private_reference: readingEvidenceId(n) };
         }
-        const id = n ? readingEvidenceId(n) : `reading-first:summary:${jsonSha(value)}`;
+        const id = n ? readingEvidenceId(n) : `reading-first:summary:${readingContentDigest(signingKey, "summary", JSON.stringify(value))}`;
         const kept = n ? { ...value, dying_mark: spansFor(last.mark, value.observation, last.page.text),
           model_anchors: last.modelAnchors, worker_receipt: last.receipt } : value;
-        await commit((guard) => writeReadingObject(store, id, kept, guard, signal));
+        await commit((guard) => writeReadingObject(store, id, kept, guard, signingKey, signal));
         invariant(jsonSha(await readReadingObject(store, id)) === jsonSha(kept), "JOURNAL_READING_FIRST_SOURCE_PERSISTENCE_FAILED");
         if (n) {
           ledger.get(n).evidence = kept;
@@ -385,21 +410,22 @@ export async function runJournalReading({ store, trialDir, caseId, reading, work
     });
     await flushInvalid();
     if (result.status !== "SOURCE_SYNTHESIZED") return false;
-    await commit((guard) => writeReadingObject(store, READING_RECEIPTS, result.receipt_journal, guard, signal));
+    await commit((guard) => writeReadingObject(store, READING_RECEIPTS, result.receipt_journal, guard, signingKey, signal));
     return true;
-  } finally { signingKey.fill(0); }
+  });
 }
 
 export async function verifyStoredReading(store, reading, key, check) {
   const receiptJournal = await readReadingObject(store, READING_RECEIPTS);
   verifiedReadingFirstSynthesis({ sourceSha256: reading.source_sha256, generation: reading.token,
     pageCount: reading.pages, receiptJournal, attestationKey: key });
-  const pages = await readStoredPages(store, reading, check);
+  const pages = await readStoredPages(store, reading, key, check);
   const inventory = receiptJournal.transitions[0].receipt.source_pages;
   const dispositions = receiptJournal.transitions[1].receipt.page_dispositions;
   const summaryId = receiptJournal.transitions[2].receipt.synthesis_evidence_ref;
   const summary = await readReadingObject(store, summaryId);
-  invariant(summary && summaryId === `reading-first:summary:${jsonSha(summary)}`,
+  invariant(summary && [readingContentDigest(key, "summary", JSON.stringify(summary)), jsonSha(summary)]
+    .some((digest) => summaryId === `reading-first:summary:${digest}`),
     "JOURNAL_READING_FIRST_SOURCE_PERSISTENCE_FAILED");
   const observations = [];
   for (const page of pages) {

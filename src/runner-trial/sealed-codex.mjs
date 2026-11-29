@@ -89,11 +89,12 @@ export class SealedCodexWorker {
   // `beforeSend`, when given, is asked after the preparation (the capability check, the folder) and right before the packet leaves:
   // a check that must still hold then (the runner trial's journal gate) stops the call.
   // When supplied, `withSend` owns the handoff through stdin finish, then lets the worker run on its own.
-  async call({ system, user, schema, timeoutMs, stage, beforeSend = null, withSend = null, signal = null }) {
+  async call({ system, user, schema, timeoutMs, stage, beforeSend = null, withSend = null, signal = null, requireChatGpt = false }) {
     signal?.throwIfAborted();
     const capabilities = await this.capabilities(signal);
     signal?.throwIfAborted();
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-runner-codex-"));
+    let groupStillRunning = false;
     try {
       const work = path.join(folder, "work");
       await fs.mkdir(work, { mode: 0o700 });
@@ -106,6 +107,17 @@ export class SealedCodexWorker {
       await fs.writeFile(schemaPath, `${JSON.stringify(schema)}\n`, { mode: 0o600 });
       const started = Date.now();
       const environment = { ...sealedInferenceEnvironment(this.environment), CODEX_HOME: codexHome };
+      if (requireChatGpt) {
+        const login = await startSubprocess({ command: this.command, args: ["login", "status"], cwd: work, env: environment,
+          signal, timeoutMs: 10_000, label: "Runner Codex sign-in check" }).result.catch((error) => {
+          if (error?.code === "SUBPROCESS_GROUP_STILL_RUNNING") throw error;
+          signal?.throwIfAborted();
+          return null;
+        });
+        if (login?.code !== 0 || ![login.stdout, login.stderr].some((output) => output.split(/\r?\n/u).includes("Logged in using ChatGPT"))) {
+          throw new ProviderError("Reading a journal needs Codex signed in with a ChatGPT plan.", { code: "RUNNER_JOURNAL_CHATGPT_SIGN_IN_NEEDED" });
+        }
+      }
       if (beforeSend) await beforeSend();
       let child;
       const send = () => {
@@ -166,8 +178,13 @@ export class SealedCodexWorker {
           introspection_calls: introspection
         })
       };
+    } catch (error) {
+      groupStillRunning = error?.code === "SUBPROCESS_GROUP_STILL_RUNNING";
+      throw error;
     } finally {
-      await fs.rm(folder, { recursive: true, force: true });
+      await fs.rm(folder, { recursive: true, force: true }).catch((error) => {
+        if (!groupStillRunning) throw error;
+      });
     }
   }
 }

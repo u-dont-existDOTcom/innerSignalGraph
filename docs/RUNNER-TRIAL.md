@@ -50,9 +50,10 @@ When the runner can't start, a desktop notification says so and names the log.
 **Restart and Stop** are at the top of the page for a runner the icon started; one started from a terminal shows "Restart from the
 terminal" instead (`/health` names the state as `runnerLauncher`: `on`, `off`, `restarting` or `stopping`). Each asks once in plain
 words, then sends `POST /v1/runner/restart` or `/v1/runner/stop` with `{"confirmed": true}` (JSON, at most 1 KiB, from the owner's page
-on this machine only, as for the page's other routes). The server refuses while a reply is being written or a case is being deleted
-(`RUNNER_BUSY`, naming which); otherwise, in the same step, it stops taking work (a turn, a reconcile or a deletion that comes after is
-refused with `RUNNER_CLOSING`) and asks the launcher over its IPC channel. The launcher stops the server (it finishes what it is
+on this machine only, as for the page's other routes). The server pauses journal readings and waits for their workers to stop before
+closing the work gate. If a worker may still be running, the page says so. A reply, deletion or journal copy in progress returns
+`RUNNER_BUSY`. For a copy, the page says “Restart and Stop wait while a journal copy is being imported.” Once the gate closes, later
+turns, reconciles and deletions receive `RUNNER_CLOSING`, and the server asks the launcher over its IPC channel. The launcher stops the server (it finishes what it is
 sending and lets go of the vault; one still running 20 seconds later is ended) and, for a restart, starts it again. The page reloads
 once the restarted runner answers; after Stop it says that the icon starts it again.
 

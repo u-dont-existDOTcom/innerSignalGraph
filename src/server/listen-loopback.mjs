@@ -109,8 +109,8 @@ export async function listenInnerSignalLoopback({
   const journalSteps = sharedPrivateTherapyController?.journalSteps;
   // The launcher releases the folder lock after /health answers. Journal admissions
   // stay closed while the sweep waits for that lock and reconciles publication.
-  void runnerTrial?.journalSteps?.sweep().catch(() => {
-    console.error("The runner journal steps are busy: the startup check for unfinished copies could not finish.");
+  void runnerTrial?.journalSteps?.startupSweep().catch(() => {
+    console.error("The journal steps are closed until the runner is restarted.");
   });
 
   return {

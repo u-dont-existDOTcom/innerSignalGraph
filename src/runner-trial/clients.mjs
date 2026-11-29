@@ -322,17 +322,24 @@ export async function removeClientJournalFolder(trialDir, caseId) {
 // this copy it was (`run`). A receipt that is missing, malformed or not a pass counts as none, like a withdrawal: no journal is used. One of
 // the first form (schema version 1, of a test that searched another way than a reply does) names no reader, so it matches none.
 const RECEIPT_FIELDS = Object.freeze(["schema_version", "kind", "result", "case_id", "corpus_id", "generation", "manifest_object_id", "visibility_epoch", "tested_at"]);
+const PROTECTED_RECEIPT_FIELDS = RECEIPT_FIELDS.filter((field) => !["generation", "manifest_object_id"].includes(field));
 const RECEIPT_TEST_FIELDS = Object.freeze(["reader_version", "rule", "questions", "author", "consumer", "judge", "run"]);
 const PROVIDER = /^[a-z][a-z0-9-]{0,39}$/u;
 // A model's name, or the words a worker gives where the provider's CLI chooses it ("codex default").
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9 ._:-]{0,79}$/u;
 
 export function validateColdTestReceipt(value) {
-  exactKeys(value, value?.schema_version === 1 ? RECEIPT_FIELDS : [...RECEIPT_FIELDS, ...RECEIPT_TEST_FIELDS], "The cold-test receipt");
-  if (![1, 2].includes(value.schema_version) || value.kind !== "journal_cold_test" || value.result !== "pass") invalid("The cold-test receipt isn't a passing journal cold test.");
+  const protectedSnapshot = value?.schema_version === 3;
+  const fields = protectedSnapshot ? [...PROTECTED_RECEIPT_FIELDS, "snapshot_hmac_sha256"] : RECEIPT_FIELDS;
+  exactKeys(value, value?.schema_version === 1 ? fields : [...fields, ...RECEIPT_TEST_FIELDS], "The cold-test receipt");
+  if (![1, 2, 3].includes(value.schema_version) || value.kind !== "journal_cold_test" || value.result !== "pass") invalid("The cold-test receipt isn't a passing journal cold test.");
   if (typeof value.case_id !== "string" || !RUNNER_TRIAL_CASE_ID_PATTERN.test(value.case_id)) invalid("The cold-test receipt's case id is invalid.");
   if (typeof value.corpus_id !== "string" || !CORPUS_ID.test(value.corpus_id)) invalid("The cold-test receipt's corpus id is invalid.");
-  for (const field of ["generation", "manifest_object_id"]) if (typeof value[field] !== "string" || !ID.test(value[field])) invalid(`The cold-test receipt's ${field} is invalid.`);
+  if (protectedSnapshot) {
+    if (!UPLOAD_CORPUS_ID.test(value.corpus_id) || !DIGEST.test(value.snapshot_hmac_sha256)) invalid("The cold-test receipt's snapshot binding is invalid.");
+  } else {
+    for (const field of ["generation", "manifest_object_id"]) if (typeof value[field] !== "string" || !ID.test(value[field])) invalid(`The cold-test receipt's ${field} is invalid.`);
+  }
   if (!Number.isSafeInteger(value.visibility_epoch) || value.visibility_epoch < 0) invalid("The cold-test receipt's visibility epoch is invalid.");
   timestamp(value.tested_at, "The cold-test receipt's tested_at");
   if (value.schema_version === 1) return value;
@@ -465,11 +472,31 @@ export function coldTestReceiptNames(receipt, readerVersion) {
   return Boolean(receipt) && typeof readerVersion === "string" && receipt.reader_version === readerVersion && receipt.rule === COLD_TEST_RULE.version;
 }
 
-// Whether a receipt names exactly the snapshot a retrieval read (the same case, corpus, generation, manifest and epoch), the version of the
-// reader that read it and the pass rule as it is.
+// File copies bind the exact publication without writing its generation or manifest identifiers in the clear.
+async function fileCopySnapshotDigest(trialDir, caseId, corpusId, generation, manifestObjectId, visibilityEpoch) {
+  const { withReadingKey, readingContentDigest } = await import("./journal-reading.mjs");
+  return withReadingKey(trialDir, caseId, (key) =>
+    readingContentDigest(key, "cold-test-snapshot", JSON.stringify([caseId, corpusId, generation, manifestObjectId, visibilityEpoch])));
+}
+
+export async function protectFileCopyReceipt(trialDir, receipt) {
+  const { generation, manifest_object_id, ...fields } = receipt;
+  const snapshot_hmac_sha256 = await fileCopySnapshotDigest(trialDir, fields.case_id, fields.corpus_id, generation, manifest_object_id, fields.visibility_epoch);
+  return validateColdTestReceipt({ ...fields, schema_version: 3, snapshot_hmac_sha256 });
+}
+
+// Older receipts name the exact publication directly.
 export function coldTestReceiptMatches(receipt, { caseId, corpusId, generation, manifestObjectId, visibilityEpoch, readerVersion }) {
-  return coldTestReceiptNames(receipt, readerVersion) && receipt.case_id === caseId && receipt.corpus_id === corpusId && receipt.generation === generation
-    && receipt.manifest_object_id === manifestObjectId && receipt.visibility_epoch === visibilityEpoch;
+  return receipt?.schema_version !== 3 && coldTestReceiptNames(receipt, readerVersion) && receipt.case_id === caseId && receipt.corpus_id === corpusId
+    && receipt.visibility_epoch === visibilityEpoch && receipt.generation === generation && receipt.manifest_object_id === manifestObjectId;
+}
+
+export async function coldTestReceiptMatchesAt(receipt, { trialDir, caseId, corpusId, generation, manifestObjectId, visibilityEpoch, readerVersion }) {
+  if (receipt?.schema_version !== 3) return coldTestReceiptMatches(receipt, { caseId, corpusId, generation, manifestObjectId, visibilityEpoch, readerVersion });
+  if (!coldTestReceiptNames(receipt, readerVersion) || receipt.case_id !== caseId || receipt.corpus_id !== corpusId
+    || receipt.visibility_epoch !== visibilityEpoch) return false;
+  const digest = await fileCopySnapshotDigest(trialDir, caseId, corpusId, generation, manifestObjectId, visibilityEpoch).catch(() => null);
+  return receipt.snapshot_hmac_sha256 === digest;
 }
 
 // What the trial's page may show of the cases it can use: the owner's own case first, then each client the server has a grant

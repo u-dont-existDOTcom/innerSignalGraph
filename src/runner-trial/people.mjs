@@ -134,6 +134,11 @@ export async function recordRunnerConsentLocked({ trialDir, ownCaseId = null, ca
   }
   const journal = { ...found.entry.journal };
   const at = now().toISOString();
+  // A withdrawal and reconfirmation can happen within the same clock tick.
+  const nextConfirmation = (record) => {
+    const latest = Math.max(Date.parse(record?.withdrawn_at) || 0, Date.parse(record?.confirmed_at) || 0);
+    return record && Date.parse(at) <= latest ? new Date(latest + 1).toISOString() : at;
+  };
   let changed = false;
   for (const part of [...parts].sort((a, b) => CONSENT_PARTS.indexOf(a) - CONSENT_PARTS.indexOf(b))) {
     const field = part === "journal" ? "consent" : "tab_consent";
@@ -144,11 +149,11 @@ export async function recordRunnerConsentLocked({ trialDir, ownCaseId = null, ca
       journal[field] = { ...record, withdrawn_at: at };
     } else if (part === "journal") {
       if (journalConsentCurrent({ journal }, { words: JOURNAL_CONSENT_WORDS_VERSION })) continue;
-      journal.consent = { confirmed_at: at, withdrawn_at: null, words: JOURNAL_CONSENT_WORDS_VERSION };
+      journal.consent = { confirmed_at: nextConfirmation(record), withdrawn_at: null, words: JOURNAL_CONSENT_WORDS_VERSION };
     } else {
       if (!journalConsentCurrent({ journal })) throw fail("RUNNER_TAB_CONSENT_NEEDS_JOURNAL", "The Journal-tab consent can be recorded only while the journal consent stands.");
       if (tabConsentState({ journal }) === "confirmed") continue;
-      journal.tab_consent = { confirmed_at: at, withdrawn_at: null };
+      journal.tab_consent = { confirmed_at: nextConfirmation(record), withdrawn_at: null };
     }
     changed = true;
   }

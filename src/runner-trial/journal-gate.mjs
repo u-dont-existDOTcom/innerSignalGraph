@@ -1,4 +1,4 @@
-import { coldTestReceiptMatches, coldTestReceiptNames, journalConsentCurrent, readColdTestReceipt, readRunnerClients, runnerListEntry } from "./clients.mjs";
+import { coldTestReceiptMatchesAt, coldTestReceiptNames, journalConsentCurrent, readColdTestReceipt, readRunnerClients, runnerListEntry } from "./clients.mjs";
 
 // The runner trial's journal gate (docs/superpowers/specs/2026-11-23-runner-client-cases-design.md, point 5; the owner's answer 1a
 // to question i73): a client's journal reaches a turn only through pull request 241's session-use reader, and only when all three
@@ -70,13 +70,13 @@ export function createRunnerJournalGate({ trialDir, caseAccessService, ownCaseId
       const result = await reader.read({ caseId, query, questions, addsTo, maximumTokens, maximumBytes, authContext });
       if (result?.availability !== "available") return result;
       const read = result.receipts?.[0];
-      const matches = (named) => coldTestReceiptMatches(named, { caseId, corpusId: read.corpus_id, generation: read.generation, manifestObjectId: read.manifest_object_id,
+      const matches = (named) => coldTestReceiptMatchesAt(named, { trialDir, caseId, corpusId: read.corpus_id, generation: read.generation, manifestObjectId: read.manifest_object_id,
         visibilityEpoch: read.visibility_epoch, readerVersion: reader.version });
-      if (!read || !matches(receipt)) return closed("unavailable", "cold_test_receipt_mismatch");
+      if (!read || !(await matches(receipt))) return closed("unavailable", "cold_test_receipt_mismatch");
       // The consent and the receipt again, now that the read is done: one withdrawn or replaced during it keeps every quotation out.
       const after = await clientFor(caseId);
       if (!journalConsentCurrent(after) || after.journal.corpus_id !== client.journal.corpus_id) return closed("not_authorized", "journal_consent_missing");
-      if (!matches(await readColdTestReceipt(trialDir, caseId, client.journal.corpus_id))) return closed("unavailable", "cold_test_receipt_mismatch");
+      if (!(await matches(await readColdTestReceipt(trialDir, caseId, client.journal.corpus_id)))) return closed("unavailable", "cold_test_receipt_mismatch");
       return result;
     },
     // Whether the client's journal gate is open now (design, point 5): the owner's confirmation of the consent stands, the client
@@ -97,7 +97,7 @@ export function createRunnerJournalGate({ trialDir, caseAccessService, ownCaseId
       } catch { return false; }
       if (!reference?.active_generation) return false;
       const receipt = await readColdTestReceipt(trialDir, caseId, client.journal.corpus_id);
-      if (!coldTestReceiptMatches(receipt, { caseId, corpusId: client.journal.corpus_id, generation: reference.active_generation, manifestObjectId: reference.manifest_object_id,
+      if (!await coldTestReceiptMatchesAt(receipt, { trialDir, caseId, corpusId: client.journal.corpus_id, generation: reference.active_generation, manifestObjectId: reference.manifest_object_id,
         visibilityEpoch: reference.visibility_epoch, readerVersion: reader.version })) return false;
       const last = await clientFor(caseId);
       return journalConsentCurrent(last) && last.journal.corpus_id === client.journal.corpus_id;

@@ -2072,6 +2072,26 @@ const gptAnswers = ({ change = (value) => value, ...options } = {}) => coldWorke
   if (!isJudge(request) && ASKED_ABOUT_NOTHING.test(JSON.parse(request.user).question)) value = { ...value, answerability: "not_found", evidence_ids: [] };
   return change(value, request);
 } });
+test("whole PR: questions-file cold test ends after CLI withdrawal and reconfirmation", async (t) => {
+  const { home, cases: [caseId], receiptPath, coldTest } = await copiedClient(t);
+  const held = path.join(clientJournalFolder(home, caseId), "questions-held-back.json");
+  for (const [label, packet] of [["between packets", 1], ["before a passing receipt", CALLS]]) {
+    await t.test(label, async () => {
+      const workers = standIns({ reply: async (count, _request, usual) => {
+        if (count === packet) {
+          await setJournalConsent({ home, number: 1, action: "withdraw" });
+          await setJournalConsent({ home, number: 1, action: "confirm" });
+        }
+        return usual();
+      } });
+      await assert.rejects(coldTest(using(workers)), /consent or copy changed during the cold test/u);
+      assert.equal(workers.sent.length, packet);
+      await absent(receiptPath);
+      await absent(held);
+    });
+  }
+});
+
 async function inventedClient(t, { count = 80, sentinel = true, setApart = true } = {}) {
   const trial = await copiedClient(t, { server: await serverJournal(t, { journal: inventedJournal(count, sentinel) }) });
   if (setApart) await fs.writeFile(path.join(trial.home, INVENTED_JOURNALS_ONLY_FILE), "", { mode: 0o600 });
@@ -2217,4 +2237,36 @@ test("with GPT's questions too: a withdrawal before any kind of packet stops the
   await assert.rejects(small.gptTest(idle, unasked), { message: /^The questions tool stopped: the copy has fewer than 24 passages to draw from \(those a reply may quote, less the invented-journal sentinel's and those held back\), the tool's floor \(COLD_QUESTIONS_TOO_FEW_PASSAGES\)\. No test ran, and no receipt was given\. Its counts: \{/u });
   assert.deepEqual([idle.sent.length, unasked.sent.length], [0, 0]);
   await absent(small.receiptPath);
+});
+
+test("whole PR: GPT's questions stop between packets and cannot hold back after consent or attempt changes", async (t) => {
+  const { home, cases: [caseId], receiptPath, gptTest } = await inventedClient(t);
+  const folder = clientJournalFolder(home, caseId);
+  const held = path.join(folder, "questions-held-back.json");
+  const changeConsent = async () => {
+    await setJournalConsent({ home, number: 1, action: "withdraw" });
+    await setJournalConsent({ home, number: 1, action: "confirm" });
+  };
+  const cases = [
+    ["between packets", changeConsent, false, /consent or copy changed during the cold test/u],
+    ["before a held-back write", changeConsent, true, /consent or copy changed during the cold test/u],
+    ["after the attempt marker goes away", () => fs.unlink(path.join(folder, COLD_TEST_ATTEMPT_FILE)), true, /marker of this cold test's start is gone/u]
+  ];
+  for (const [label, change, refuse, expected] of cases) {
+    await t.test(label, async () => {
+      const writer = questionWriter({ reply: async (count, _request, usual) => {
+        if (count === 1) {
+          await change();
+          if (refuse) throw Object.assign(new Error("Invented refusal"), { code: "REFUSED" });
+        }
+        return usual();
+      } });
+      const workers = gptAnswers();
+      await assert.rejects(gptTest(writer, workers), expected);
+      assert.equal(writer.sent.length, 1);
+      assert.equal(workers.sent.length, 0);
+      await absent(receiptPath);
+      await absent(held);
+    });
+  }
 });

@@ -901,7 +901,7 @@ test("right before each packet of the questions tool leaves, the job's consent c
     try { return await operation(); } finally { holding = null; }
   };
   const seen = [];
-  const client = { case_id: CASE, journal: { corpus_id: CORPUS, consent: { withdrawn_at: null } } };
+  const client = { case_id: CASE, journal: { corpus_id: CORPUS, consent: { confirmed_at: "2026-11-28T08:00:00.000Z", withdrawn_at: null, words: 2 } } };
   const writer = questionWriter({ prepare: async () => { seen.push({ what: "packet", hold: holding }); } });
   const stopping = { async call() { throw Object.assign(new Error("A synthetic stop after the questions."), { code: "SYNTHETIC_STOP" }); } };
   await assert.rejects(runColdTestJob({ trialDir, underLock, findClient: async () => client,

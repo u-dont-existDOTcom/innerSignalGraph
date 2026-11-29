@@ -977,6 +977,7 @@ const RUNNER_READING_REASONS = Object.freeze({
   reader_unavailable: "The call didn't finish, or the page is too large"
 });
 const RUNNER_READING_FAILURES = Object.freeze({
+  RUNNER_JOURNAL_CHATGPT_SIGN_IN_NEEDED: "Reading a journal needs Codex signed in with a ChatGPT plan.",
   SUBPROCESS_GROUP_STILL_RUNNING: "The reading's worker may still be running. Try again in a moment.",
   PLAN_LIMIT: "The ChatGPT plan limit stopped the reading. Go on reading when it is available again.",
   SIGN_IN_NEEDED: "The runner's Codex sign-in has lapsed.",
@@ -1019,6 +1020,10 @@ function appendRunnerReadingStatus(target, person, status) {
     element.textContent = words;
     target.append(element);
   };
+  if (status?.code === "RUNNER_JOURNAL_SWEEP_FAILED") {
+    line("The journal steps are closed until the runner is restarted.");
+    return;
+  }
   if (status?.code === "RUNNER_FOLDER_BUSY") {
     line("The journal steps are busy checking for unfinished copies. Try again in a moment.");
     return;
@@ -1095,7 +1100,10 @@ async function loadRunnerJournalStatuses() {
         headers: { accept: "application/json" }, referrerPolicy: "same-origin", cache: "no-store"
       });
       if (response.ok) status = await response.json();
-      else if (response.status === 503 && (await response.json()).code === "RUNNER_FOLDER_BUSY") status = { code: "RUNNER_FOLDER_BUSY" };
+      else if (response.status === 503) {
+        const { code } = await response.json();
+        if (["RUNNER_FOLDER_BUSY", "RUNNER_JOURNAL_SWEEP_FAILED"].includes(code)) status = { code };
+      }
     } catch { /* the next status check can recover */ }
     if (request !== runnerJournalStatuses.request) return;
     const target = rows[index]?.querySelector(".runner-person-journal-progress");

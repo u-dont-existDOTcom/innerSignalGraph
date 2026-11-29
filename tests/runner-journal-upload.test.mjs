@@ -249,7 +249,7 @@ test("PDF keeps each native page once and counts empty, pictured and uncertain p
   ]);
   assert.equal(summary.dateOrders.month_first.entries, 3);
   assert.equal(summary.dateOrders.month_first.undatedEntries, 2);
-  assert.deepEqual(summary.dateOrders.month_first.reading, { pages: 4, unreadablePages: 2, heldBackPages: 0, calls: 3, minimumSeconds: 90, maximumSeconds: 270 });
+  assert.deepEqual(summary.dateOrders.month_first.reading, { pages: 4, unreadablePages: 2, heldBackPages: 0, calls: 2, minimumSeconds: 60, maximumSeconds: 180 });
 });
 
 test("text reading cuts only between passages, respects bytes, passage and last-quarter limits, retains the BOM, and tallies held-back pages and question floor", async () => {
@@ -265,7 +265,8 @@ test("text reading cuts only between passages, respects bytes, passage and last-
   assert.equal(pages.map((page) => page.text).join("\n\n"), text);
   assert.equal(pages[0].heldBack, "tool_refused");
   assert.equal(summary.dateOrders.month_first.questionFloorMet, true);
-  assert.equal(summary.dateOrders.month_first.reading.heldBackPages, 1);
+  assert.deepEqual(summary.dateOrders.month_first.reading, { pages: pages.length, unreadablePages: 0, heldBackPages: 1,
+    calls: pages.length - 1, minimumSeconds: (pages.length - 1) * 30, maximumSeconds: (pages.length - 1) * 90 });
   const short = await inventoryJournalUpload(await parse(Buffer.from("A tiny invented journal."), "text"));
   assert.equal(short.summary.dateOrders.month_first.questionFloorMet, false);
 

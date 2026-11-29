@@ -41,8 +41,8 @@ export function startSubprocess({
     let stdout = "";
     let stderr = "";
     let settled = false;
-    let aborting = false;
-    let deadlineGrace;
+    let settlement;
+    let timer;
     let captureError = null;
 
     const child = spawn(command, args, {
@@ -59,14 +59,13 @@ export function startSubprocess({
         if (process.platform === "win32" || !child.pid) child.kill("SIGKILL");
         else process.kill(-child.pid, "SIGKILL");
       } catch {
-        child.kill("SIGKILL");
+        try { child.kill("SIGKILL"); } catch { /* the settlement verifier reports a group that survives */ }
       }
     };
     const finish = (complete, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      clearTimeout(deadlineGrace);
       signal?.removeEventListener("abort", cancel);
       handedOff();
       complete(value);
@@ -87,42 +86,49 @@ export function startSubprocess({
       new ProviderError("The subprocess group did not stop.", { code: "SUBPROCESS_GROUP_STILL_RUNNING" }),
       { groupGone }
     );
-    const cancel = async () => {
-      aborting = true;
+    const settle = async (complete, value, graceMs, force = false, abort = false) => {
+      if (settled) return;
+      // Abort can supersede close or timeout while the same verifier is waiting.
+      if (settlement) {
+        if (abort) {
+          settlement.complete = reject;
+          settlement.value = signal.reason;
+          settlement.deadline = performance.now() + graceMs;
+          kill();
+          destroyPipes();
+        }
+        return;
+      }
       clearTimeout(timer);
-      clearTimeout(deadlineGrace);
-      const deadline = performance.now() + ABORT_GRACE_MS;
-      kill();
-      destroyPipes();
+      settlement = { complete, value, deadline: performance.now() + graceMs };
+      if (force) {
+        kill();
+        destroyPipes();
+      }
       while (!groupGone()) {
-        await delay(GROUP_POLL_MS);
-        if (groupGone()) break;
-        if (performance.now() >= deadline) {
+        if (performance.now() >= settlement.deadline) {
           finish(reject, groupStillRunning());
           return;
         }
         kill();
+        await delay(GROUP_POLL_MS);
       }
-      finish(reject, signal.reason);
+      finish(settlement.complete, settlement.value);
     };
-    const timer = setTimeout(() => {
-      captureError = new ProviderError(`${label} timed out after ${timeoutMs} ms.`, {
+    const cancel = () => { void settle(reject, signal.reason, ABORT_GRACE_MS, true, true); };
+    timer = setTimeout(() => {
+      const error = new ProviderError(`${label} timed out after ${timeoutMs} ms.`, {
         details: { command, args }
       });
-      kill();
-      deadlineGrace = setTimeout(() => {
-        destroyPipes();
-        finish(reject, groupGone() ? captureError : groupStillRunning());
-      }, TIMEOUT_GRACE_MS);
+      void settle(reject, error, TIMEOUT_GRACE_MS, true);
     }, timeoutMs);
     signal?.addEventListener("abort", cancel, { once: true });
 
     child.on("error", (cause) => {
-      if (aborting) return;
-      finish(reject, new ProviderError(`Could not start ${label}.`, {
+      void settle(reject, new ProviderError(`Could not start ${label}.`, {
         cause,
         details: { command, args }
-      }));
+      }), ABORT_GRACE_MS, true);
     });
 
     child.stdout.setEncoding("utf8");
@@ -148,10 +154,8 @@ export function startSubprocess({
     });
 
     child.on("close", (code, exitSignal) => {
-      if (aborting) return;
-      if (deadlineGrace !== undefined && !groupGone()) return;
-      if (captureError) finish(reject, captureError);
-      else finish(resolve, { code, signal: exitSignal, stdout, stderr });
+      if (captureError) void settle(reject, captureError, ABORT_GRACE_MS);
+      else void settle(resolve, { code, signal: exitSignal, stdout, stderr }, ABORT_GRACE_MS);
     });
 
     child.stdin.on("error", (error) => {

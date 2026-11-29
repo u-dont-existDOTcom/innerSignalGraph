@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
 import { hasSealedJournalCopyPrefix } from "../journal-import/sealed-copy-format.mjs";
-import { clientJournalFolder, journalConsentCurrent, removeColdTestReceipts,
+import { clientJournalFolder, consentRevision, journalConsentCurrent, removeColdTestReceipts,
   readReadingHeldBack, readRunnerClients, RUNNER_CLIENTS_FILE, runnerListEntry, syncFolder, writeRunnerClients } from "./clients.mjs";
 import { ensureJournalCopyKeyLocked, readJournalCopyKey } from "./journal-server-copy.mjs";
 
@@ -91,6 +91,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     if (!slot) return;
     slots.delete(caseId);
     clearTimeout(slot.timer);
+    slot.consentWatch?.close();
     slot.preview = null;
     slot.controller.abort(reason);
   }
@@ -302,7 +303,6 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     const uploadSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
     const slot = { controller, preview: null, expires: 0, timer: null };
     let admitted = false;
-    let consentWatch;
     const guard = () => { check(ticket); uploadSignal.throwIfAborted(); };
     if (uploadId !== undefined) requests.set(uploadId, { caseId, controller });
     try {
@@ -330,10 +330,10 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
               drop(caseId, failure?.code === "RUNNER_JOURNAL_CONSENT" ? failure : consentChanged());
             }
           };
-          consentWatch = watch(trialDir, { persistent: false }, (_event, filename) => {
+          slot.consentWatch = watch(trialDir, { persistent: false }, (_event, filename) => {
             if (filename === null || filename === RUNNER_CLIENTS_FILE) void rereadConsent().catch(stop);
           });
-          consentWatch.on("error", stop);
+          slot.consentWatch.on("error", stop);
           await rereadConsent();
         }
         guard();
@@ -351,14 +351,11 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
         }
         sniff(bytes, kind);
         const sourceSha256 = createHash("sha256").update(bytes).digest("hex");
-        function assertUnique(list) {
-          if (entries(list).some((person) => person.case_id !== caseId && person.journal.uploads?.includes(sourceSha256))) {
-            throw error("RUNNER_JOURNAL_FILE_OTHER_CASE", "This file was already copied for another person.");
-          }
-        }
+        const { assertUniqueUpload, withReadingKey, readingHoldCandidates } = await import("./journal-reading.mjs");
+        const assertUnique = (list) => assertUniqueUpload(trialDir, list, caseId, sourceSha256);
         const basis = await inQueue(ticket, async () => {
           const current = await rereadConsent();
-          assertUnique(current.list);
+          await assertUnique(current.list);
           if (current.found.entry.journal.source_sha256 || newest(current.found.entry) !== newest(found.entry)) throw baseChanged();
           return newest(current.found.entry);
         });
@@ -387,13 +384,15 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
           import("../journal-import/journal-upload.mjs"), import("./cold-questions.mjs")
         ]);
         guard();
-        const inventory = await inventoryJournalUpload(parsed, { base, heldBack, questionFloor: COLD_QUESTIONS_TOOL.floor, check: guard });
+        const inventoryFor = (holdCandidates) => inventoryJournalUpload(parsed, { base, heldBack, holdCandidates, questionFloor: COLD_QUESTIONS_TOOL.floor, check: guard });
+        const inventory = heldBack.size ? await withReadingKey(trialDir, caseId, (key) =>
+          inventoryFor((digest) => readingHoldCandidates(key, digest))) : await inventoryFor();
         if (!PARTITION_ORDER.some((order) => inventory.summary.dateOrders[order].passages)) {
           throw error("RUNNER_JOURNAL_FILE_INVALID", "This file has no passages to preview.");
         }
         return inQueue(ticket, async () => {
           const current = await rereadConsent();
-          assertUnique(current.list);
+          await assertUnique(current.list);
           if (current.found.entry.journal.source_sha256 || newest(current.found.entry) !== basis) throw baseChanged();
           if (base) {
             const reading = access(ticket, "preview", guard);
@@ -403,7 +402,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
           }
           guard();
           const previewId = randomBytes(32).toString("hex");
-          slot.preview = { previewId, sourceSha256, mediaType: parsed.source.mime_type, base: base?.reference ?? null, readings: inventory.readings, summary: inventory.summary };
+          slot.preview = { previewId, revision: consentRevision(current.found.entry), sourceSha256, mediaType: parsed.source.mime_type, base: base?.reference ?? null, readings: inventory.readings, summary: inventory.summary };
           slot.expires = now() + JOURNAL_PREVIEW_TTL_MS;
           slot.timer = expireAfterDelay(caseId, slot);
           return { previewId, ...inventory.summary };
@@ -417,18 +416,21 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
       if (Object.hasOwn(JOURNAL_UPLOAD_STATUS, failure?.code) || ["RUNNER_BODY_TOO_LARGE", "RUNNER_CASE_UNKNOWN", "RUNNER_CLOSING", "VALIDATION_ERROR", "RUNNER_FOLDER_BUSY"].includes(failure?.code)) throw failure;
       throw error("RUNNER_JOURNAL_FILE_INVALID", "The journal couldn't be previewed.");
     } finally {
-      consentWatch?.close();
       requests.delete(uploadId);
       if (admitted) active.delete(caseId);
       if (slots.get(caseId) === slot && (!slot.preview || uploadSignal.aborted)) drop(caseId);
     }
   }
 
-  function getPreview(ticket, previewId) {
+  function getPreview(ticket, previewId, revision) {
     check(ticket);
     expire();
     const slot = slots.get(ticket.caseId);
     if (typeof previewId !== "string" || !PREVIEW_ID.test(previewId) || slot?.preview?.previewId !== previewId) throw gone();
+    if (revision !== undefined && slot.preview.revision !== revision) {
+      drop(ticket.caseId);
+      throw gone();
+    }
     return slot.preview;
   }
 
@@ -464,5 +466,5 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     }, { lock: true }));
   }
 
-  return { preview, getPreview, cancel, copyKey, discardPreview, dropPreview: drop };
+  return { preview, getPreview, cancel, copyKey, discardPreview, dropPreview: drop, dropAllPreviews: () => { for (const caseId of slots.keys()) drop(caseId); } };
 }
