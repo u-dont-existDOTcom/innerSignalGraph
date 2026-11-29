@@ -4,9 +4,9 @@ import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
 import { hasSealedJournalCopyPrefix } from "../journal-import/sealed-copy-format.mjs";
-import { clientJournalFolder, consentRevision, journalConsentCurrent, removeColdTestReceipts,
+import { clientJournalFolder, journalConsentRevision, journalConsentCurrent, removeColdTestReceipts,
   readReadingHeldBack, readRunnerClients, RUNNER_CLIENTS_FILE, runnerListEntry, syncFolder, writeRunnerClients } from "./clients.mjs";
-import { ensureJournalCopyKeyLocked, readJournalCopyKey } from "./journal-server-copy.mjs";
+import { ensureJournalCopyKeyLocked, readJournalCopyKey, runnerJournalCopyCorpusId } from "./journal-server-copy.mjs";
 
 export const JOURNAL_UPLOAD_LIMIT = 64 * 1024 * 1024;
 export const JOURNAL_PREVIEW_TTL_MS = 15 * 60 * 1000;
@@ -59,7 +59,6 @@ const error = (code, words) => new RuntimeError(words, { code });
 const gone = () => error("RUNNER_JOURNAL_PREVIEW_GONE", "This preview expired, was replaced, or belongs to another person. Add the journal again.");
 const cancelled = () => error("RUNNER_JOURNAL_UPLOAD_CANCELLED", "The journal upload was cancelled.");
 const consentChanged = () => error("RUNNER_JOURNAL_CONSENT", "This person's journal consent changed. Start the upload again.");
-const journalConsentRevision = ({ journal: { consent } }) => JSON.stringify([consent.confirmed_at, consent.withdrawn_at, consent.words]);
 const baseChanged = () => error("RUNNER_JOURNAL_BASE_CHANGED", "This person's journal changed meanwhile. Add the journal again.");
 
 function checkKind(kind) {
@@ -140,7 +139,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
   }
 
   async function importSealed(ticket, bytes, guard, rereadConsent) {
-    const { importJournalCopy, journalCopyCorpusId, journalCopySourceDigest, openJournalCopy, parseSealedJournalCopy } =
+    const { importJournalCopy, journalCopySourceDigest, openJournalCopy, parseSealedJournalCopy } =
       await import("../journal-import/journal-copy.mjs");
     let sealed;
     try { sealed = parseSealedJournalCopy(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
@@ -156,7 +155,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
     }
     guard();
     const source = journalCopySourceDigest(bundle);
-    const corpusId = journalCopyCorpusId(bundle);
+    let corpusId;
     const { caseAccessService, authContext } = access(ticket, "copy", guard);
     const locked = (operation) => inQueue(ticket, async () => {
       const state = await rereadConsent();
@@ -229,6 +228,7 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
         checkSource(state);
         const { list, found } = state;
         const journal = found.entry.journal;
+        corpusId = await runnerJournalCopyCorpusId({ trialDir, caseId: ticket.caseId, bundle, caseAccessService, authContext });
         if (!journal.source_sha256) {
           reserved = { corpusId: journal.corpus_id, pendingId: journal.pending_corpus_id };
           await updateJournal(list, found, { ...journal, source_sha256: source }, guard);
@@ -402,12 +402,12 @@ export function createJournalPreviews({ trialDir, ownCaseId, granted, admit, tra
           }
           guard();
           const previewId = randomBytes(32).toString("hex");
-          slot.preview = { previewId, revision: consentRevision(current.found.entry), sourceSha256, mediaType: parsed.source.mime_type, base: base?.reference ?? null, readings: inventory.readings, summary: inventory.summary };
+          slot.preview = { previewId, revision: journalConsentRevision(current.found.entry), sourceSha256, mediaType: parsed.source.mime_type, base: base?.reference ?? null, readings: inventory.readings, summary: inventory.summary };
           slot.expires = now() + JOURNAL_PREVIEW_TTL_MS;
           slot.timer = expireAfterDelay(caseId, slot);
           return { previewId, ...inventory.summary };
         });
-      }, { stop: () => controller.abort() });
+      }, { kind: "preview", stop: () => controller.abort() });
       if (kind !== "sealed") guard();
       return result;
     } catch (failure) {

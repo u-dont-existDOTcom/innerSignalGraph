@@ -1,10 +1,11 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { randomBytes } from "node:crypto";
+import { createSubprocessRegistry } from "../core/subprocess.mjs";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
 import { PRIVATE_CASE_SCOPES, PRIVATE_JOURNAL_PURPOSES } from "../storage/private-case-access.mjs";
 import { readRunnerClients, runnerPeopleView } from "./clients.mjs";
 import { withTrialFolderLock } from "./folder-lock.mjs";
-import { createJournalReadingJobs } from "./journal-reading-jobs.mjs";
+import { createJournalReadingJobs, JOURNAL_WORKER_STILL_RUNNING_WORDS } from "./journal-reading-jobs.mjs";
 import { createJournalPreviews } from "./journal-previews.mjs";
 import { addRunnerClientLocked, recordRunnerConsentLocked } from "./people.mjs";
 
@@ -63,7 +64,7 @@ export const JOURNAL_STEP_WORDS = Object.freeze({
 const stepError = (code) => new RuntimeError(JOURNAL_STEP_WORDS[code], { code });
 
 export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCaseIds = [], inCaseQueue, lockWaitMs = JOURNAL_STEP_LOCK_WAIT_MS, now = () => new Date(), parseFile, createStepAccess, runCopy = (work) => work(),
-  runReading = (work) => work(), workerForReading, startupSweep = false } = {}) {
+  runReading = (work) => work(), workerForReading, startupSweep = false, subprocesses = createSubprocessRegistry() } = {}) {
   if (typeof trialDir !== "string" || !trialDir) throw new ValidationError("The journal steps need the trial folder.");
   if (typeof inCaseQueue !== "function") throw new ValidationError("The journal steps need the case's queue.");
   const granted = Object.freeze([...grantedCaseIds]);
@@ -107,13 +108,13 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
   }
 
   // Runs a piece of journal work, known to Delete until it ends however it ends: Delete calls `stop` and waits for it.
-  async function track(ticket, operation, { stop = () => {} } = {}) {
+  async function track(ticket, operation, { stop = () => {}, kind = "journal" } = {}) {
     check(ticket);
     const entry = of(ticket.caseId);
     let settle;
     const work = { stop, settled: new Promise((resolve) => { settle = resolve; }) };
     entry.work.add(work);
-    try { return await operation(); }
+    try { return await subprocesses.run({ caseId: ticket.caseId, kind }, operation); }
     finally {
       entry.work.delete(work);
       settle();
@@ -132,22 +133,36 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     });
   }
 
-  // Delete wins (design, 4.1 and 4.10): called by Delete before it takes the case's queue. Returns what lets the mark go once the deletion
-  // is over, however it ended.
+  function stopAndDrain(running, scope) {
+    for (const work of running) {
+      try { work.stop(); } catch { /* the work still has its own guard */ }
+    }
+    let deadline;
+    const timeout = new Promise((_, reject) => {
+      deadline = setTimeout(() => reject(new RuntimeError(JOURNAL_SHUTDOWN_INCOMPLETE_WORDS,
+        { code: "RUNNER_JOURNAL_SHUTDOWN_INCOMPLETE" })), 3000);
+    });
+    return Promise.race([
+      Promise.all([subprocesses.drain(scope), ...running.map((work) => work.settled)]),
+      timeout
+    ]).catch((error) => {
+      if (error?.code === "SUBPROCESS_GROUP_STILL_RUNNING") {
+        throw new RuntimeError(JOURNAL_WORKER_STILL_RUNNING_WORDS, { code: error.code });
+      }
+      throw error;
+    }).finally(() => clearTimeout(deadline));
+  }
+
+  // Stop the case's work before taking its queue. The deletion mark also
+  // keeps new journal and reply work out until deletion finishes.
   async function stopForDeletion(caseId) {
-    if (sweeping || sweepFailed || shutdown) requireOpen();
     const entry = of(caseId);
     entry.deleting += 1;
     entry.count += 1;
     previews.dropPreview(caseId);
     readings.forget(caseId);
-    const running = [...entry.work];
-    for (const work of running) {
-      try { work.stop(); } catch { /* a stop that fails leaves the work to its next check */ }
-    }
     try {
-      await Promise.all(running.map((work) => work.settled));
-      readings.confirmWorkerStopped(caseId);
+      await stopAndDrain([...entry.work], { caseId });
     } catch (error) {
       entry.deleting -= 1;
       throw error;
@@ -172,7 +187,7 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     createStepAccess, parseFile, runCopy, readingBusy: (caseId) => readings.running(caseId), now: () => now().getTime() });
 
   const readings = createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, admitSweep, current, check, track, inQueue, inRollback, underLock,
-    previews, accessFor, runReading, runCopy, workerForReading, now: () => now().getTime() });
+    previews, accessFor, runReading, runCopy, workerForReading, subprocesses, now: () => now().getTime() });
   async function sweep(signal) {
     if (typeof createStepAccess === "function") await readings.sweep(signal);
     sweeping = false;
@@ -209,19 +224,7 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
         closing = "stop";
         sweepStop.abort();
         previews.dropAllPreviews();
-        const running = [...cases.values()].flatMap((entry) => [...entry.work]);
-        for (const work of running) {
-          try { work.stop(); } catch { /* keep stopping the other jobs */ }
-        }
-        let deadline;
-        try {
-          const drained = await Promise.race([
-            Promise.all(running.map((work) => work.settled)).then(() => true),
-            new Promise((resolve) => { deadline = setTimeout(resolve, 3000, false); })
-          ]);
-          readings.confirmAllWorkersStopped();
-          if (!drained) throw new RuntimeError(JOURNAL_SHUTDOWN_INCOMPLETE_WORDS, { code: "RUNNER_JOURNAL_SHUTDOWN_INCOMPLETE" });
-        } finally { clearTimeout(deadline); }
+        await stopAndDrain([...cases.values()].flatMap((entry) => [...entry.work]));
       })();
       return shutdown;
     },
@@ -256,17 +259,26 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     },
     // 4.3: the list changes under the folder's lock alone: the gate reads the consents at every retrieval and before every output. The
     // page's confirmation names the consent revision it showed.
-    recordConsent({ caseId, action, parts, words = null, revision = null } = {}) {
-      requireOpen();
+    async recordConsent({ caseId, action, parts, words = null, revision = null } = {}) {
+      if (action !== "withdraw") requireOpen();
       if (action === "confirm" && (typeof revision !== "string" || !/^[0-9a-f]{16}$/u.test(revision))) throw new ValidationError("A confirmation names the consent it was asked on.");
-      return underLock(async () => {
-        const result = await recordRunnerConsentLocked({ trialDir, ownCaseId, caseId, action, parts, words, revision: action === "confirm" ? revision : null, now });
-        if (action === "withdraw" && parts.includes("journal")) {
+      let drained;
+      const result = await underLock(async () => {
+        const updated = await recordRunnerConsentLocked({ trialDir, ownCaseId, caseId, action, parts, words, revision: action === "confirm" ? revision : null, now });
+        if (action === "withdraw" && updated.changed) {
           readings.withdraw(caseId);
-          previews.dropPreview(caseId, new RuntimeError("This person's journal consent was withdrawn.", { code: "RUNNER_JOURNAL_CONSENT" }));
+          if (parts.includes("journal")) {
+            previews.dropPreview(caseId, new RuntimeError("This person's journal consent was withdrawn.", { code: "RUNNER_JOURNAL_CONSENT" }));
+          }
+          // Start the stop under the lock. Let cleanup take the folder lock
+          // again before waiting for the stopped work.
+          drained = stopAndDrain([...of(caseId).work], { caseId, kinds: ["journal", "preview"] });
+          void drained.catch(() => {});
         }
-        return result;
+        return updated;
       });
+      await drained;
+      return result;
     }
   });
 }

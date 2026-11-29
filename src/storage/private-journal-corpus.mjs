@@ -29,7 +29,7 @@ async function assertDirectory(directory) {
   await fs.chmod(directory, 0o700);
 }
 
-async function durableWrite(file, value, signal) {
+async function durableWrite(file, value, signal, commit) {
   const body = Buffer.from(`${JSON.stringify(value)}\n`, "utf8");
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
   let handle;
@@ -39,8 +39,11 @@ async function durableWrite(file, value, signal) {
     await handle.sync();
     await handle.close();
     handle = null;
-    signal?.throwIfAborted();
-    await fs.rename(temporary, file);
+    const rename = () => {
+      signal?.throwIfAborted();
+      return fs.rename(temporary, file);
+    };
+    await (commit ? commit(rename) : rename());
     const directory = await fs.open(path.dirname(file), "r");
     try { await directory.sync(); } finally { await directory.close(); }
   } finally {
@@ -88,7 +91,7 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     chunkIndex
   });
 
-  const writeObject = async ({ objectId, objectVersion = 1, chunkIndex = 0, plaintextBytes, signal }) => {
+  const writeObject = async ({ objectId, objectVersion = 1, chunkIndex = 0, plaintextBytes, signal, commit }) => {
     ensureOpen();
     const plaintext = bytes(plaintextBytes, "plaintextBytes");
     if (plaintext.byteLength > JOURNAL_OBJECT_PAYLOAD_MAX_BYTES) {
@@ -115,7 +118,7 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     const expectedDigest = digest(plaintext);
     const envelope = encryptJournalObject({ plaintextBytes: plaintext, corpusKey: key, ...identity });
     try {
-      await durableWrite(file, envelope, signal);
+      await durableWrite(file, envelope, signal, commit);
       const reopened = decryptJournalObject({ envelope: await readRegularJson(file), corpusKey: key, expected: identity });
       try {
         if (reopened.byteLength !== plaintext.byteLength || !timingSafeEqual(createHash("sha256").update(reopened).digest(), createHash("sha256").update(plaintext).digest())) {
@@ -139,7 +142,7 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     return decryptJournalObject({ envelope: await readRegularJson(objectFile(identity)), corpusKey: key, expected: identity });
   };
 
-  const writeChunkedOriginalStream = async ({ objectId, objectVersion = 1, chunks, check = () => {}, signal }) => {
+  const writeChunkedOriginalStream = async ({ objectId, objectVersion = 1, chunks, check = () => {}, signal, commit }) => {
     ensureOpen();
     if (!chunks || (typeof chunks[Symbol.asyncIterator] !== "function" && typeof chunks[Symbol.iterator] !== "function")) {
       throw new ValidationError("chunks must be an iterable of bytes.");
@@ -156,7 +159,7 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
       pending = remainder;
       try {
         await check();
-        refs.push(await writeObject({ objectId, objectVersion, chunkIndex, plaintextBytes: plaintext, signal }));
+        refs.push(await writeObject({ objectId, objectVersion, chunkIndex, plaintextBytes: plaintext, signal, commit }));
         chunkIndex += 1;
       } finally { plaintext.fill(0); }
     };
@@ -208,11 +211,11 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     corpusId: checkedCorpusId,
     writeObject,
     readObject,
-    async writeJsonObject({ objectId, objectVersion = 1, value, signal }) {
+    async writeJsonObject({ objectId, objectVersion = 1, value, signal, commit }) {
       let plaintext;
       try {
         plaintext = Buffer.from(JSON.stringify(value), "utf8");
-        return await writeObject({ objectId, objectVersion, plaintextBytes: plaintext, signal });
+        return await writeObject({ objectId, objectVersion, plaintextBytes: plaintext, signal, commit });
       } finally { plaintext?.fill(0); }
     },
     async readJsonObject({ objectId, objectVersion = 1 }) {
@@ -221,11 +224,11 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
       catch { throw new ValidationError("Journal JSON object is unreadable.", { code: "JOURNAL_JSON_INVALID" }); }
       finally { plaintext.fill(0); }
     },
-    async writeChunkedOriginal({ objectId, objectVersion = 1, bytes: originalBytes, check, signal }) {
+    async writeChunkedOriginal({ objectId, objectVersion = 1, bytes: originalBytes, check, signal, commit }) {
       ensureOpen();
       const original = bytes(originalBytes, "bytes");
       try {
-        return await writeChunkedOriginalStream({ objectId, objectVersion, chunks: [original], check, signal });
+        return await writeChunkedOriginalStream({ objectId, objectVersion, chunks: [original], check, signal, commit });
       } finally { original.fill(0); }
     },
     writeChunkedOriginalStream,

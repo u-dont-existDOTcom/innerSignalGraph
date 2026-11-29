@@ -8,6 +8,7 @@ import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, addQuestionsHeldBack, c
 import { inventedJournalOpening, readQuestionPassages, writeColdQuestions } from "./cold-questions.mjs";
 import { createSealedColdTestPort, runJournalColdTest } from "./journal-cold-test.mjs";
 import { openSessionUseReader } from "./journal-gate.mjs";
+import { ensureReadingKey, withReadingKey, questionsHoldFingerprint } from "./journal-reading.mjs";
 
 // The journal's cold-test job, one implementation for the command (scripts/runner-trial-journal.mjs, --cold-test) and, from pull request 4,
 // the runner's page (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, section 4.9). It was the command's own
@@ -163,7 +164,11 @@ export function createGptQuestionsWriter({ trialDir, worker, inventedOnly = true
     const { passages, keyPassages, wordList, openingId } = await readQuestionPassages({ service, auth, caseId, corpusId, before: tested });
     const opening = inventedJournalOpening({ passages, openingId });
     if (inventedOnly && !opening) refuse("COLD_QUESTIONS_NOT_INVENTED", COLD_TEST_JOB_WORDS.COLD_QUESTIONS_NOT_INVENTED);
-    const heldBack = await underLock(() => readHeld(trialDir, caseId));
+    const heldBack = await underLock(async () => {
+      await check?.();
+      await ensureReadingKey(trialDir, caseId);
+      return readHeld(trialDir, caseId);
+    });
     const reader = await readerFor({ caseAccessService: service, corpusId });
     const askReader = async (question) => {
       const part = await reader.read({ caseId, query: question, authContext: auth });
@@ -179,12 +184,14 @@ export function createGptQuestionsWriter({ trialDir, worker, inventedOnly = true
       if (check) await check();
       return readHeld(trialDir, caseId);
     });
-    return writeColdQuestions({ passages, keyPassages, wordList, worker, askReader, beforeSend: check ? null : beforeSend, heldBack,
+    return withReadingKey(trialDir, caseId, (key) => writeColdQuestions({
+      passages, keyPassages, wordList, worker, askReader, beforeSend: check ? null : beforeSend, heldBack,
+      fingerprint: (digest) => questionsHoldFingerprint(key, digest),
       holdBack: (digests) => underLock(async () => {
         await check?.();
         await checkAttempt?.();
         await addQuestionsHeldBack(trialDir, caseId, digests);
       }), readHeldBack,
-      exclude: new Set(opening ? [opening.id] : []), ...(random ? { random } : {}), ...(timeoutMs ? { timeoutMs } : {}) });
+      exclude: new Set(opening ? [opening.id] : []), ...(random ? { random } : {}), ...(timeoutMs ? { timeoutMs } : {}) }));
   };
 }

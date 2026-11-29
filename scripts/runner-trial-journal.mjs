@@ -16,15 +16,15 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { withOpenedRegularFile } from "../src/core/opened-regular-file.mjs";
 import { isOutside } from "../src/core/private-path.mjs";
-import { createJournalCopyKeyPair, importJournalCopy, journalCopyCorpusId, journalCopyRecipientDigest, journalCopySourceDigest, openJournalCopy, readSealedJournalCopy } from "../src/journal-import/journal-copy.mjs";
+import { createJournalCopyKeyPair, importJournalCopy, journalCopyRecipientDigest, journalCopySourceDigest, openJournalCopy, readSealedJournalCopy } from "../src/journal-import/journal-copy.mjs";
 import { MAX_SEALED_BYTES } from "../src/journal-import/sealed-copy-format.mjs";
-import { clientJournalFolder, journalConsentState, readRunnerClients, removeColdTestReceipts, syncFolder, writeRunnerClients } from "../src/runner-trial/clients.mjs";
+import { clientJournalFolder, journalConsentState, readRunnerClients, removeColdTestReceipts, writeRunnerClients } from "../src/runner-trial/clients.mjs";
 import { folderLockLeftNotice } from "../src/runner-trial/folder-lock.mjs";
 import { COLD_TEST_RULE } from "../src/runner-trial/cold-test-rule.mjs";
 import { COLD_QUESTIONS_TOOL } from "../src/runner-trial/cold-questions.mjs";
 import { COLD_TEST_JOB_WORDS, ColdTestJobError, createGptQuestionsWriter, runColdTestJob } from "../src/runner-trial/cold-test-job.mjs";
 import { validateColdQuestionsFile } from "../src/runner-trial/journal-cold-test.mjs";
-import { CLIENT_COPY_KEY_FILE } from "../src/runner-trial/journal-server-copy.mjs";
+import { CLIENT_COPY_KEY_FILE, runnerJournalCopyCorpusId } from "../src/runner-trial/journal-server-copy.mjs";
 import { JOURNAL_STEP_GRANTS, oneTimeGrant } from "../src/runner-trial/journal-steps.mjs";
 import { SealedCodexWorker } from "../src/runner-trial/sealed-codex.mjs";
 import { createRunnerWorkerFactory } from "../src/runner-trial/settings.mjs";
@@ -285,15 +285,14 @@ async function importOpenedCopy({ resolved, list, client, number, bundle }) {
     }
     try {
       await removeColdTestReceipts(clientJournalFolder(resolved, client.case_id));
-      // Also when an earlier import had removed them and couldn't make that durable.
-      await syncFolder(clientJournalFolder(resolved, client.case_id));
     } catch (error) {
       throw new StartError(`Client ${number}'s cold-test receipt couldn't be removed for good (${codeOf(error) ?? "failed"}); nothing was imported.`);
     }
     const grant = oneTimeGrant(client.case_id, JOURNAL_STEP_GRANTS.copy);
     const service = createPrivateCaseAccessService({ rootDir: providers.rootDir, heldRootDir: providers.rootDir, authorizationProvider: grant.authorizationProvider,
       keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true });
-    const result = await importJournalCopy({ caseAccessService: service, caseId: client.case_id, corpusId: journalCopyCorpusId(bundle), authContext: grant.authContext, bundle });
+    const corpusId = await runnerJournalCopyCorpusId({ trialDir: resolved, caseId: client.case_id, bundle, caseAccessService: service, authContext: grant.authContext });
+    const result = await importJournalCopy({ caseAccessService: service, caseId: client.case_id, corpusId, authContext: grant.authContext, bundle });
     client.journal = { ...client.journal, corpus_id: result.corpus_id };
     delete client.journal.copy_counts;
     delete client.journal.pending_corpus_id;

@@ -221,9 +221,10 @@ A client's journal can inform their replies only through the session-use journal
 
      The sealed file stays where you put it: once imported it's no longer needed, and you may delete it. One that's left can't be
      opened any more once the client's Delete has removed their key.
-3. **A passing cold test of exactly that copy.** A receipt at `journal/<case id>/cold-test-receipt.json` (mode 0600) naming the
-   case, corpus, generation, manifest and visibility epoch the reader opens, the version of the reader that was tested and the pass
-   rule's; a pass on another generation, of another reader or by another rule doesn't carry over.
+3. **A passing cold test of exactly that copy.** Receipts live under `journal/<case id>/` (mode 0600). A file copy uses
+   `cold-test-receipt-<corpus id>.json` and binds the case, corpus, generation, manifest and visibility epoch with HMAC-SHA256
+   under that person's journal key. The legacy `cold-test-receipt.json` names those fields directly. Both receipt formats record
+   the tested reader and pass-rule versions. A pass applies only to that publication, reader and rule.
 
    ```bash
    node scripts/runner-trial-journal.mjs --cold-test /absolute/path/questions.json --provider mixed

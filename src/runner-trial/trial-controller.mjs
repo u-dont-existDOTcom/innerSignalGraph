@@ -1,4 +1,5 @@
 import { SealedCodexWorker } from "./sealed-codex.mjs";
+import { createSubprocessRegistry } from "../core/subprocess.mjs";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
 import { loadRunnerRules, runnerTrialDirectory } from "./released-rules.mjs";
 import { RUNNER_LOG_FILE, createRunnerLogWriter, runnerClientLogFile, runnerLogFromRecord } from "./run-log.mjs";
@@ -179,10 +180,11 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   // moment it is admitted, its wait in the case's queue included, until it ends; once the gate closes for one of them, no new one starts.
   // One gate for the controller, so both of the server's listeners (src/server/listen-loopback.mjs) count into it.
   const workGate = createRunnerWorkGate();
+  const subprocesses = createSubprocessRegistry();
   // The journal steps' service (src/runner-trial/journal-steps.mjs; design of 26 Nov 2026, 4.1): only with the trial's folder, over the
   // case's queue of this controller.
   const journalSteps = trialDirectory ? createRunnerJournalSteps({ trialDir: trialDirectory, ownCaseId: config.runnerTrialCaseId ?? null, grantedCaseIds: [...clientCases],
-    inCaseQueue: controller.inCaseQueue, parseFile: parseJournalFile, createStepAccess: createJournalStepAccess, startupSweep,
+    inCaseQueue: controller.inCaseQueue, parseFile: parseJournalFile, createStepAccess: createJournalStepAccess, startupSweep, subprocesses,
     workerForReading: workerForReading ?? new SealedCodexWorker({ command: config.codexCommand ?? "codex", effort: "medium" }),
     runReading: (operation) => workGate.run("reading", operation), runCopy: (operation) => workGate.run("copy", operation) }) : null;
   const logWriters = new Map();
@@ -192,21 +194,21 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     return logWriters.get(fileName);
   };
   const logWriter = logWriterFor(config.runnerTrialCaseId ?? null);
+  const runReply = (input, operation) => workGate.run("reply", () => {
+    if (journalSteps?.deleting(input.caseId)) {
+      throw new RuntimeError("This case is being deleted.", { code: "RUNNER_JOURNAL_CASE_DELETING" });
+    }
+    return subprocesses.run({ caseId: input.caseId, kind: "reply" }, async () => {
+      try { return await operation(input); }
+      finally { logWriterFor(input.caseId).schedule(input.caseId, input.authContext); }
+    });
+  });
   const loggedController = Object.freeze({
     ...controller,
     workGate,
-    async run(input) {
-      return workGate.run("reply", async () => {
-        try { return await controller.run(input); }
-        finally { logWriterFor(input.caseId).schedule(input.caseId, input.authContext); }
-      });
-    },
-    async reconcile(input) {
-      return workGate.run("reply", async () => {
-        try { return await controller.reconcile(input); }
-        finally { logWriterFor(input.caseId).schedule(input.caseId, input.authContext); }
-      });
-    },
+    run: (input) => runReply(input, (request) => controller.run(request)),
+    reconcile: (input) => runReply(input, (request) => controller.reconcile(request)),
+    shutdown: () => journalSteps ? journalSteps.shutdown() : subprocesses.drain(),
     // What the runtime remembers of the case and its own run log go with it (a client's place on the list and journal folder go in
     // deletingSource above). Delete wins (design of 26 Nov 2026, 4.1 and 4.10): the case's journal work is stopped and waited for before
     // the case's queue is taken, and none is admitted until the deletion is over.
@@ -214,6 +216,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
       return workGate.run("deletion", async () => {
         const release = journalSteps ? await journalSteps.stopForDeletion(input?.caseId) : () => {};
         try {
+          if (!journalSteps) await subprocesses.drain({ caseId: input?.caseId });
           const deleted = await controller.deleteCase(input);
           const left = [];
           await clearOrName(left, "RUNTIME_STATE", () => runtime.forgetCase(input.caseId));

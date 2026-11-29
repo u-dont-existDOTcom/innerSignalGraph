@@ -180,6 +180,12 @@ export function tabConsentState(client) {
   return consent.withdrawn_at === null ? "confirmed" : "withdrawn";
 }
 
+// Uploads and readings bind the journal consent independently of the Journal tab.
+export function journalConsentRevision(entry) {
+  const consent = entry?.journal?.consent;
+  return JSON.stringify([consent?.confirmed_at ?? null, consent?.withdrawn_at ?? null, consent?.words ?? null]);
+}
+
 // The consent revision (design, 5.1: when the two consents were recorded): an opaque digest of both records, which changes with every
 // confirmation or withdrawal. A confirmation from the page names the revision it showed, so one made on a stale view is refused.
 export function consentRevision(entry) {
@@ -377,12 +383,16 @@ export async function readColdTestReceipt(trialDir, caseId, corpusId = null) {
 // The sealed import replaces the named copy without a test. Its callers hold the folder lock.
 export async function removeColdTestReceipts(folder, check = () => {}) {
   const files = await fs.readdir(folder).catch((error) => { if (error?.code !== "ENOENT") throw error; return []; });
-  const names = [COLD_TEST_RECEIPT_FILE, COLD_TEST_ATTEMPT_FILE,
-    ...files.filter((name) => /^cold-test-receipt-[A-Za-z0-9:_-]{1,160}\.json$/u.test(name))];
+  const names = [COLD_TEST_RECEIPT_FILE,
+    ...files.filter((name) => /^cold-test-receipt-[A-Za-z0-9:_-]{1,160}\.json$/u.test(name)),
+    COLD_TEST_ATTEMPT_FILE];
   for (const name of names) {
     check();
-    await fs.unlink(path.join(folder, name)).catch((error) => { if (error?.code !== "ENOENT") throw error; });
+    try { await fs.unlink(path.join(folder, name)); }
+    catch (error) { if (error?.code === "ENOENT") continue; throw error; }
+    await syncFolder(folder);
   }
+  // Also sync if a previous attempt removed the names without a durable sync.
   await syncFolder(folder).catch((error) => { if (error?.code !== "ENOENT") throw error; });
 }
 
@@ -437,7 +447,7 @@ export async function readQuestionsHeldBack(trialDir, caseId) {
   try { value = JSON.parse(text); } catch { invalid(`${QUESTIONS_HELD_BACK_FILE} isn't valid JSON.`); }
   exactKeys(value, ["schema_version", "kind", "digests"], QUESTIONS_HELD_BACK_FILE);
   if (value.schema_version !== 1 || value.kind !== "runner_questions_held_back" || !Array.isArray(value.digests) || value.digests.length > MAX_HELD_BACK
-    || !value.digests.every((digest) => typeof digest === "string" && DIGEST.test(digest))) invalid(`${QUESTIONS_HELD_BACK_FILE} isn't the questions tool's.`);
+    || !value.digests.every((digest) => typeof digest === "string" && DIGEST.test(digest.replace(/^hmac:/u, "")))) invalid(`${QUESTIONS_HELD_BACK_FILE} isn't the questions tool's.`);
   return new Set(value.digests);
 }
 
@@ -445,8 +455,12 @@ export async function readQuestionsHeldBack(trialDir, caseId) {
 // lock, and the client's journal folder exists.
 export async function addQuestionsHeldBack(trialDir, caseId, digests) {
   if (!Array.isArray(digests) || !digests.every((digest) => typeof digest === "string" && DIGEST.test(digest))) invalid("Held-back passages are digests.");
-  const all = new Set(await readQuestionsHeldBack(trialDir, caseId));
-  for (const digest of digests) all.add(digest);
+  const previous = await readQuestionsHeldBack(trialDir, caseId);
+  const { ensureReadingKey, withReadingKey, questionsHoldFingerprint } = await import("./journal-reading.mjs");
+  await ensureReadingKey(trialDir, caseId);
+  const all = await withReadingKey(trialDir, caseId, (key) => new Set(
+    [...previous, ...digests].map((digest) => digest.startsWith("hmac:") ? digest : questionsHoldFingerprint(key, digest))
+  ));
   if (all.size > MAX_HELD_BACK) invalid(`${QUESTIONS_HELD_BACK_FILE} would hold too many passages.`);
   const file = heldBackPath(trialDir, caseId);
   const temporary = `${file}.${randomUUID()}.tmp`;
@@ -474,9 +488,9 @@ export function coldTestReceiptNames(receipt, readerVersion) {
 
 // File copies bind the exact publication without writing its generation or manifest identifiers in the clear.
 async function fileCopySnapshotDigest(trialDir, caseId, corpusId, generation, manifestObjectId, visibilityEpoch) {
-  const { withReadingKey, readingContentDigest } = await import("./journal-reading.mjs");
+  const { withReadingKey, journalContentFingerprint } = await import("./journal-reading.mjs");
   return withReadingKey(trialDir, caseId, (key) =>
-    readingContentDigest(key, "cold-test-snapshot", JSON.stringify([caseId, corpusId, generation, manifestObjectId, visibilityEpoch])));
+    journalContentFingerprint(key, "cold-test-snapshot", JSON.stringify([caseId, corpusId, generation, manifestObjectId, visibilityEpoch])));
 }
 
 export async function protectFileCopyReceipt(trialDir, receipt) {

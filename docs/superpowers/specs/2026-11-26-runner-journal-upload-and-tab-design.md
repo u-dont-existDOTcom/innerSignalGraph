@@ -910,6 +910,10 @@ was asked as i84 and answered `1c` (see "What the owner decided"). No choice of 
 - The copy is protected like the rest of the trial, by its development key file: whoever can read the owner's files can open the
   vault (and the digests of hidden passages, beside it).
 - The existing vault envelope stores an unkeyed SHA-256 of each object's plaintext, which lets someone who can read the envelope files confirm a guess of an object's exact content or see that two objects are equal without the key, and replacing it later will require keyed digests and a migration.
+- File-copy cold-test receipts are readable JSON. They contain no journal content or unkeyed content digest. A purpose-specific
+  HMAC-SHA256 under the person's journal key binds the exact publication. New reading fingerprints, GPT-question holdbacks
+  and sealed-copy IDs use the same keyed function with separate purposes. The runner still recognizes earlier holdbacks and
+  existing sealed-copy IDs.
 - A preview's text stays in the server's memory until it is dropped (minutes); text in memory can't be wiped.
 - A replaced copy is tombstoned. Its encrypted objects stay until Delete, so each Add more adds a copy's size, as do a cancelled reading's stored text and readings. A stopped sealed import can erase the fresh, unnamed corpus it created.
 - Withdrawing journal consent closes the journal gate. A client case that has already read its journal stops as a whole. The named

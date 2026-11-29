@@ -402,3 +402,26 @@ test("file preview inventory works with generation, graph and word-list builders
   `], { cwd: new URL("..", import.meta.url), encoding: "utf8", timeout: 5000 });
   assert.equal(result.status, 0, result.stderr);
 });
+
+test("round 2: a parser that replies but stays alive is reaped before the parent returns its result", { timeout: 5000 }, async () => {
+  const fork = childProcess.fork;
+  let child;
+  childProcess.fork = (module, args, options) => {
+    child = fork(module, args, {
+      ...options,
+      execArgv: ["--eval", "process.on('message', () => { process.send({ok:true,result:{parser:{}, marker:'invented'}}); setInterval(() => {}, 1000); });"]
+    });
+    return child;
+  };
+  syncBuiltinESMExports();
+  try {
+    const parsed = await parse(Buffer.from("Invented parser input."), "text");
+    assert.equal(parsed.marker, "invented");
+    assert.equal(child.signalCode, "SIGKILL");
+    assert.throws(() => process.kill(-child.pid, 0), { code: "ESRCH" });
+  } finally {
+    child?.kill("SIGKILL");
+    childProcess.fork = fork;
+    syncBuiltinESMExports();
+  }
+});

@@ -2,7 +2,7 @@ import { watch } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
 import { runnerSynthesisCallUpperBound } from "../journal-import/reading-first-port-adapter.mjs";
-import { coldTestReceiptMatchesAt, consentRevision, journalConsentCurrent, journalConsentState, journalConsentWords, readColdTestReceipt, readReadingHeldBack,
+import { coldTestReceiptMatchesAt, journalConsentRevision, journalConsentCurrent, journalConsentState, journalConsentWords, readColdTestReceipt, readReadingHeldBack,
   readRunnerClients, RUNNER_CLIENTS_FILE, runnerListEntry, UPLOAD_CORPUS_ID, updateRunnerJournal } from "./clients.mjs";
 
 const fail = (code, message) => new RuntimeError(message, { code });
@@ -14,7 +14,6 @@ const workerStillRunning = () => fail("SUBPROCESS_GROUP_STILL_RUNNING", JOURNAL_
 const missing = () => fail("RUNNER_JOURNAL_READING_GONE", "There is no reading for this person.");
 const consent = () => fail("RUNNER_JOURNAL_CONSENT_WORDS", "Ask again in the new words before reading a file.");
 const badPage = "JOURNAL_READING_FIRST_PAGE_BINDING_INVALID";
-const journalRevision = (entry) => JSON.stringify(entry.journal.consent);
 
 export const JOURNAL_READING_STATUS = Object.freeze({
   SUBPROCESS_GROUP_STILL_RUNNING: 409,
@@ -47,12 +46,12 @@ const tombstoneInput = (reference) => ({
 // Owns the transient attempts. The list owns the durable reading identity, and the corpus
 // owns its page ledger. Any attempt must still own both identities at a send or commit.
 export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, admitSweep, current, check, track, inQueue, inRollback, underLock,
-  previews, accessFor, runReading, runCopy, workerForReading, now }) {
+  previews, accessFor, runReading, runCopy, workerForReading, subprocesses, now }) {
   const attempts = new Map();
   const outcomes = new Map();
   const pausedSnapshots = new Map();
   const liveReads = new Set();
-  const unsettledGroups = new Map();
+
 
   async function person(caseId) {
     const list = await readRunnerClients(trialDir);
@@ -72,12 +71,10 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
   }
 
   function confirmWorkerStopped(caseId) {
-    const failure = unsettledGroups.get(caseId);
-    if (!failure) return;
-    if (!failure.groupGone?.()) throw workerStillRunning();
-    unsettledGroups.delete(caseId);
+    try { subprocesses.confirmStopped({ caseId, kinds: ["journal"] }); }
+    catch { throw workerStillRunning(); }
     const outcome = outcomes.get(caseId);
-    if (outcome?.code === failure.code) outcome.code = "RUNNER_JOURNAL_READING_STOPPED";
+    if (outcome?.code === "SUBPROCESS_GROUP_STILL_RUNNING") outcome.code = "RUNNER_JOURNAL_READING_STOPPED";
   }
 
   async function pauseReadings() {
@@ -88,7 +85,8 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
   }
 
   function confirmAllWorkersStopped() {
-    for (const caseId of unsettledGroups.keys()) confirmWorkerStopped(caseId);
+    try { subprocesses.confirmStopped({ kinds: ["journal"] }); }
+    catch { throw workerStillRunning(); }
   }
 
   async function start({ caseId, previewId, dateOrder, confirmed, mode = "continue" }, { copyOnly = false } = {}) {
@@ -128,7 +126,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       const state = await person(caseId);
       guard();
       if (!state.ready) throw fail("RUNNER_JOURNAL_NOT_READY", "This person is ready after a restart.");
-      if (!journalConsentCurrent(state.found.entry, { words: 2 }) || revision !== undefined && journalRevision(state.found.entry) !== revision) throw consent();
+      if (!journalConsentCurrent(state.found.entry, { words: 2 }) || revision !== undefined && journalConsentRevision(state.found.entry) !== revision) throw consent();
       const journal = state.found.entry.journal;
       if (named && journal.reading?.token !== reading.token) throw missing();
       expectFirstCopy(journal);
@@ -223,14 +221,14 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       let claimed, pages;
       await queued(async () => {
         const { found, list } = await permitted({ named: false });
-        revision = journalRevision(found.entry);
+        revision = journalConsentRevision(found.entry);
         if (!fresh) {
           reading = found.entry.journal.reading;
           if (!reading) throw missing();
           return;
         }
         if (found.entry.journal.reading) throw busy();
-        claimed = previews.getPreview(ticket, previewId, consentRevision(found.entry));
+        claimed = previews.getPreview(ticket, previewId, journalConsentRevision(found.entry));
         if (claimed.base) throw fail("RUNNER_JOURNAL_ADD_MORE_LATER", "Add more comes with the next build.");
         await readingModule.assertUniqueUpload(trialDir, list, caseId, claimed.sourceSha256);
         const selected = claimed.readings[dateOrder];
@@ -250,7 +248,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       // The page withdraws in this process. The command atomically replaces the list from another process.
       const refreshConsent = async () => {
         const { found } = await person(caseId);
-        if (!journalConsentCurrent(found.entry, { words: 2 }) || journalRevision(found.entry) !== revision) throw consent();
+        if (!journalConsentCurrent(found.entry, { words: 2 }) || journalConsentRevision(found.entry) !== revision) throw consent();
       };
       consentWatch = watch(trialDir, { persistent: false }, (_event, filename) => {
         if (filename === null || filename === RUNNER_CLIENTS_FILE) void refreshConsent().catch(() => endAttempt(attempt, consent()));
@@ -259,17 +257,18 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       await refreshConsent();
       const { caseAccessService: service, authContext: auth } = access;
       if (claimed) {
-        const beforeStagingWrite = () => underLock(async () => {
+        const commitStagingWrite = (rename) => underLock(async () => {
           const { found } = await permitted({ named: false });
-          if (found.entry.journal.reading || previews.getPreview(ticket, previewId, consentRevision(found.entry)) !== claimed) throw changed();
+          if (found.entry.journal.reading || previews.getPreview(ticket, previewId, journalConsentRevision(found.entry)) !== claimed) throw changed();
           guard();
+          await rename();
         });
         await service.withJournalCorpus(caseId, reading.corpus_id, readingModule.READING_STORAGE,
           ({ corpusStore }) => readingModule.withReadingKey(trialDir, caseId, (key) =>
-            readingModule.storeReadingPages(corpusStore, reading, pages, claimed.sourceSha256, beforeStagingWrite, key)), auth);
+            readingModule.storeReadingPages(corpusStore, reading, pages, claimed.sourceSha256, guard, key, signal, commitStagingWrite)), auth);
         await queued(async () => {
           const { list, found } = await permitted({ named: false });
-          if (found.entry.journal.reading || previews.getPreview(ticket, previewId, consentRevision(found.entry)) !== claimed) throw changed();
+          if (found.entry.journal.reading || previews.getPreview(ticket, previewId, journalConsentRevision(found.entry)) !== claimed) throw changed();
           await readingModule.assertUniqueUpload(trialDir, list, caseId, claimed.sourceSha256);
           await updateRunnerJournal(trialDir, list, found, { ...found.entry.journal, reading }, {
             check: guard, onRenamed: () => previews.discardPreview({ caseId, previewId })
@@ -327,14 +326,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
       else outcomes.set(caseId, { token: reading.token, pending: true, progress: attempt.progress, calls: attempt.calls, elapsed: now() - attempt.started });
     }
 
-    attempt.settled = track(ticket, async () => {
-      try { return await runReading(work); }
-      catch (error) {
-        // Record the helper's settlement before Delete or shutdown sees the work as drained.
-        if (error?.code === "SUBPROCESS_GROUP_STILL_RUNNING") unsettledGroups.set(caseId, error);
-        throw error;
-      }
-    }, {
+    attempt.settled = track(ticket, () => runReading(work), {
       stop: () => endAttempt(attempt, stopped())
     }).catch((error) => {
       if (attempts.get(caseId) === attempt && current(ticket)) {
@@ -470,7 +462,7 @@ export function createJournalReadingJobs({ trialDir, ownCaseId, granted, admit, 
     }
   }
 
-  return { start, status, sweep, pauseReadings, confirmWorkerStopped, confirmAllWorkersStopped,
+  return { start, status, sweep, pauseReadings,
     stop: (input) => changeAttempt(input, false), cancel: (input) => changeAttempt(input, true),
     running: (caseId) => attempts.has(caseId),
     withdraw: (caseId) => endAttempt(attempts.get(caseId), consent()),

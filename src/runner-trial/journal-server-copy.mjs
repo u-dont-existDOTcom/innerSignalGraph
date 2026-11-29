@@ -52,3 +52,23 @@ export async function ensureJournalCopyKeyLocked(trialDir, caseId, check) {
   }, null, 2)}\n`);
   return pair.publicKey;
 }
+
+// Called under the trial-folder lock. Keep an existing pre-keyed corpus
+// addressable so repeating an older import checks the same publication.
+export async function runnerJournalCopyCorpusId({ trialDir, caseId, bundle, caseAccessService, authContext }) {
+  const { journalCopyCorpusId } = await import("../journal-import/journal-copy.mjs");
+  const legacy = journalCopyCorpusId(bundle);
+  const existing = await caseAccessService.inspectJournalCorpus(caseId, legacy, {
+    requiredScope: "case:read", requiredPurpose: "session_use"
+  }, authContext).catch((error) => {
+    if (error?.code !== "PRIVATE_CASE_NOT_FOUND") throw error;
+    return null;
+  });
+  if (existing?.reference) return legacy;
+  const { ensureReadingKey, withReadingKey, journalContentFingerprint } = await import("./journal-reading.mjs");
+  await ensureReadingKey(trialDir, caseId);
+  return withReadingKey(trialDir, caseId, (key) => {
+    const identity = JSON.stringify([bundle.source, bundle.exported_at, bundle.content_sha256]);
+    return `journal-copy-${journalContentFingerprint(key, "server-copy", identity).slice(0, 32)}`;
+  });
+}

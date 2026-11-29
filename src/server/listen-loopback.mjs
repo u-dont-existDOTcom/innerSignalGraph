@@ -120,7 +120,8 @@ export async function listenInnerSignalLoopback({
     ipv6Available: Boolean(ipv6),
     servers: [ipv4, ...(ipv6 ? [ipv6] : [])],
     async close() {
-      await Promise.all([journalSteps?.shutdown(), closeServer(ipv4, Boolean(journalSteps)), closeServer(ipv6, Boolean(journalSteps))]);
+      const shutdown = sharedPrivateTherapyController?.shutdown;
+      await Promise.all([shutdown?.() ?? journalSteps?.shutdown(), closeServer(ipv4, Boolean(shutdown || journalSteps)), closeServer(ipv6, Boolean(shutdown || journalSteps))]);
     }
   };
 }
