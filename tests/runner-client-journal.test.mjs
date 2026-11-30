@@ -928,7 +928,7 @@ test("the timed emergency line can finish while a guarded reply write holds the 
   const schedule = globalThis.setTimeout;
   t.mock.method(globalThis, "setTimeout", (callback, ...args) => {
     if (!callback.toString().includes("fallbackLine(caseId, runtimeTurn.id")) return schedule(callback, ...args);
-    fallbackArmed.resolve(callback);
+    fallbackArmed.resolve(AsyncLocalStorage.bind(callback));
     return { unref() {} };
   });
   const lock = path.join(j.home, TRIAL_FOLDER_LOCK_FILE);

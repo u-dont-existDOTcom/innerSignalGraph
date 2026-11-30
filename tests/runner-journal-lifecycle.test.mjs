@@ -380,8 +380,12 @@ for (const [runnerTrialEnabled, timesOut] of [[true, false], [true, true], [fals
     let settled = false;
     void closed.then(() => { settled = true; }, () => { settled = true; });
     try {
-      if (timesOut) await assert.rejects(closed, { code: "RUNNER_JOURNAL_SHUTDOWN_INCOMPLETE" });
-      else {
+      if (timesOut) {
+        await Promise.race([
+          assert.rejects(closed, { code: "RUNNER_JOURNAL_SHUTDOWN_INCOMPLETE" }),
+          new Promise((resolve) => setTimeout(resolve, 350)).then(() => assert.fail("runner shutdown missed its deadline"))
+        ]);
+      } else {
         if (runnerTrialEnabled) {
           await trial.controller.shutdown();
           await setImmediate();
