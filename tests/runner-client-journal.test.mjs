@@ -12,7 +12,7 @@ import { JSDOM } from "jsdom";
 import { loadConfig } from "../src/core/config.mjs";
 import { createProviders } from "../src/providers/factory.mjs";
 import { loadTherapyProtocol } from "../src/protocol/therapy-protocol.mjs";
-import { createInnerSignalServer } from "../src/server/create-server.mjs";
+import { listenInnerSignalLoopback } from "../src/server/listen-loopback.mjs";
 import { createPrivateCaseAccessService, loadDevelopmentPrivateCaseProviders, PRIVATE_JOURNAL_PURPOSES } from "../src/storage/private-case-access.mjs";
 import { persistGraphGeneration } from "../src/journal-import/graph.mjs";
 import { SESSION_USE_READER_VERSION } from "../src/journal-import/response-evidence-journal.mjs";
@@ -92,12 +92,6 @@ function fakeWorkers(byRole) {
   };
 }
 
-async function listen(t, server) {
-  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  return `http://127.0.0.1:${server.address().port}`;
-}
-
 async function respond(base, caseId, exchangeId, userMessage = MESSAGE) {
   const response = await fetch(`${base}/v1/therapy/respond`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ caseId, exchangeId, userMessage }) });
   return { status: response.status, json: await response.json().catch(() => null) };
@@ -117,9 +111,15 @@ async function syntheticJournal(caseId, corpusId = CORPUS) {
 // `configured` adds to the trial's config (a switch of its own).
 async function journalTrial(t, { evidence = true, consent = true, receipt = "match", workers = script(), checkerMode = "whole", configured = {} } = {}) {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-runner-journal-"));
-  // Each case's run log is written after its turn; the folder goes only once every trial's writes are done.
+  // Reconcile can publish its response before it releases the folder lock. Close the listeners and
+  // drain their admitted work before flushing deferred run logs and removing the trial folder.
   const trials = [];
-  t.after(async () => { await Promise.all(trials.map((trial) => trial.flushLogs())); await fs.rm(home, { recursive: true, force: true }); });
+  const listeners = [];
+  t.after(async () => {
+    await Promise.all(listeners.map((listener) => listener.close()));
+    await Promise.all(trials.map((trial) => trial.flushLogs()));
+    await fs.rm(home, { recursive: true, force: true });
+  });
   await prepareTrialFolder({ home, provider: "codex" });
   await addClient({ home, label: "Synthetic client one" });
   await addClient({ home, label: "Synthetic client two" });
@@ -216,8 +216,11 @@ async function journalTrial(t, { evidence = true, consent = true, receipt = "mat
     async serve(source = service) {
       const trial = makeTrial(source);
       trials.push(trial);
-      const base = await listen(t, createInnerSignalServer({ config, providers: createProviders(config), privateCaseAccessService: service, privateAuthContext: ownAuth, privateCaseAuthContexts: caseAuthContexts, privateTherapyController: trial.controller, runnerTrialEvents: trial.events }));
-      return { trial, base };
+      const listener = await listenInnerSignalLoopback({ config, providers: createProviders(config), port: 0,
+        privateCaseAccessService: service, privateAuthContext: ownAuth, privateCaseAuthContexts: caseAuthContexts,
+        privateTherapyController: trial.controller, runnerTrialEvents: trial.events });
+      listeners.push(listener);
+      return { trial, base: listener.ipv4Url };
     },
     record: (caseId) => service.loadPrivateRuntimeCase(caseId, caseId === prepared.caseId ? ownAuth : caseAuthContexts.get(caseId)),
     // A synthetic fixture: the case's record written into the vault as given, as another build would have stored it.
