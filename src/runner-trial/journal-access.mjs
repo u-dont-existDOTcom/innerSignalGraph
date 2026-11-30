@@ -1,20 +1,27 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
 import { RuntimeError } from "../core/errors.mjs";
 import {
   journalConsentCurrent, journalConsentRevision, journalConsentWords, readColdTestAttempt, readColdTestMarker, readColdTestReceipt, readQuestionsHeldBack,
   readReadingHeldBack, readRunnerClients, removeColdTestReceipts, runnerListEntry, runnerPeopleView, updateRunnerJournal,
-  addQuestionsHeldBack, clientJournalFolder as journalFolder
+  addQuestionsHeldBack, clientJournalFolder as journalFolder, readPrivateFile
 } from "./clients.mjs";
 import { withTrialFolderLock } from "./folder-lock.mjs";
 import { assertUniqueUpload, ensureJournalFingerprintKey, withJournalFingerprintKey } from "./journal-fingerprints.mjs";
 import { ensureJournalCopyKeyLocked, readJournalCopyKey, runnerJournalCopyCorpusId } from "./journal-server-copy.mjs";
-import { addRunnerClientLocked, recordRunnerConsentLocked } from "./people.mjs";
+import { addRunnerClientLocked, recordRunnerConsentLocked, writePrivateTrialFile } from "./people.mjs";
+import { RUNNER_TRIAL_CASE_ID_PATTERN } from "./switch.mjs";
+
+const DELETION_GENERATIONS_FILE = "case-deletion-generations.json";
+const DELETION_GENERATION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 
 const refusal = (reason) => {
   const [message, code] = {
     unknown: ["This case isn't one of the runner trial's clients.", "RUNNER_CASE_UNKNOWN"],
     missing: ["Record this person's journal consent first.", "RUNNER_JOURNAL_CONSENT"],
     words: ["Ask again in the new words before continuing.", "RUNNER_JOURNAL_CONSENT_WORDS"],
+    deleted: ["This case was deleted meanwhile: nothing more of it is written.", "RUNNER_JOURNAL_CASE_DELETED"],
     changed: ["This person's journal consent changed. Start the journal work again.", "RUNNER_JOURNAL_CONSENT"]
   }[reason];
   return new RuntimeError(message, { code });
@@ -37,8 +44,34 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
     }, options);
   };
 
-  async function admit(caseId, { minimumWords = 1, optional = false, revision, changed = refusal, signal } = {}) {
+  const generationFile = path.join(trialDir, DELETION_GENERATIONS_FILE);
+
+  async function deletionGenerations() {
+    const invalid = () => new RuntimeError("The trial's case deletion generations can't be read.", { code: "RUNNER_DELETION_GENERATIONS_INVALID" });
+    const contents = await readPrivateFile(generationFile, DELETION_GENERATIONS_FILE);
+    if (contents === null) return {};
+    let generations;
+    try { generations = JSON.parse(contents); } catch { throw invalid(); }
+    if (!generations || Object.getPrototypeOf(generations) !== Object.prototype || Object.entries(generations).some(([id, generation]) =>
+      !RUNNER_TRIAL_CASE_ID_PATTERN.test(id) || typeof generation !== "string" || !DELETION_GENERATION.test(generation))) throw invalid();
+    return generations;
+  }
+
+  // The generation outlives the encrypted case, the client journal folder and the source tie.
+  // Replace it durably before Delete changes the vault, while holding the same lock as ticket commits.
+  function withDeletion(caseId, operation, options) {
     return lock(async () => {
+      if (!RUNNER_TRIAL_CASE_ID_PATTERN.test(caseId)) throw refusal("unknown");
+      const generations = await deletionGenerations();
+      generations[caseId] = randomUUID();
+      await writePrivateTrialFile(generationFile, `${JSON.stringify(generations, null, 2)}\n`);
+      return operation();
+    }, options);
+  }
+
+  async function admit(caseId, { minimumWords = 1, optional = false, revision, changed = refusal, signal, checkDeletion = () => {} } = {}) {
+    return lock(async () => {
+      checkDeletion();
       const found = runnerListEntry(await readList(), caseId);
       const entry = found?.kind === "client" ? found.entry : null;
       const reason = !entry ? "unknown" : !journalConsentCurrent(entry) ? "missing"
@@ -48,21 +81,26 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
         throw changed(revision === undefined ? reason : "changed");
       }
       if (revision !== undefined && revision !== journalConsentRevision(entry)) throw changed("changed");
-      return makeTicket(caseId, entry, { minimumWords, changed, signal });
+      const generation = (await deletionGenerations())[caseId] ?? null;
+      checkDeletion();
+      return makeTicket(caseId, entry, { minimumWords, changed, signal, generation, checkDeletion });
     }, { signal });
   }
 
-  function makeTicket(caseId, entry, { minimumWords, changed, signal }) {
+  function makeTicket(caseId, entry, { minimumWords, changed, signal, generation, checkDeletion }) {
     const protectedServices = new WeakSet();
     const revision = journalConsentRevision(entry);
     const words = journalConsentWords(entry);
     async function checked(minimum = minimumWords) {
       signal?.throwIfAborted();
+      checkDeletion();
       const list = await readList();
       const found = runnerListEntry(list, caseId);
       if (found?.kind !== "client" || !journalConsentCurrent(found.entry)
           || journalConsentRevision(found.entry) !== revision) throw changed("changed");
       if (!journalConsentCurrent(found.entry, { words: Math.max(minimum, minimumWords) })) throw changed("words");
+      if (((await deletionGenerations())[caseId] ?? null) !== generation) throw changed("deleted");
+      checkDeletion();
       signal?.throwIfAborted();
       return { list, found, entry: found.entry, ticket };
     }
@@ -82,7 +120,23 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
         await beforeCommit();
         return rename();
       }, { signal: stop });
+      // The atomic client list gives readers a current snapshot without taking the
+      // withdrawal lock for every shard. The enclosing read checks under the lock
+      // again before returning any of the verified material.
+      const beforeRead = async () => {
+        stop?.throwIfAborted();
+        await checked();
+        stop?.throwIfAborted();
+      };
+      const guardedRead = (method) => async (input) => {
+        await beforeRead();
+        return store[method](input);
+      };
       return { ...store,
+        readObject: guardedRead("readObject"),
+        readJsonObject: guardedRead("readJsonObject"),
+        iterateOriginal: (manifest) => store.iterateOriginal(manifest, { beforeRead }),
+        reassembleOriginal: (manifest) => store.reassembleOriginal(manifest, { beforeRead }),
         writeObject: (input) => store.writeObject({ ...input, signal: stop, commit: atRename }),
         writeJsonObject: (input) => store.writeJsonObject({ ...input, signal: stop, commit: atRename }),
         writeChunkedOriginal: (input) => store.writeChunkedOriginal({ ...input, signal: stop, commit: atRename }),
@@ -124,7 +178,7 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
     const clearColdTest = (checkBefore = () => {}) => commit(() => removeColdTestReceipts(clientJournalFolder(), checkBefore));
     const clientJournalFolder = () => journalFolder(trialDir, caseId);
     const ticket = Object.freeze({
-      caseId, revision, words, check, commit, read, protectStore, protectService,
+      caseId, revision, words, generation, check, commit, read, protectStore, protectService,
       readCopyKey: () => read(() => readJournalCopyKey(trialDir, caseId)),
       copyKey: (checkBefore) => commit(() => ensureJournalCopyKeyLocked(trialDir, caseId, checkBefore)),
       copyCorpusId: (input) => commit(() => runnerJournalCopyCorpusId({ ...input, trialDir, caseId })),
@@ -230,7 +284,7 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
   }
 
   return Object.freeze({
-    lock, admit, rollbackSealedCopy,
+    lock, admit, withDeletion, rollbackSealedCopy,
     clientList: () => readList(),
     cleanupColdTestAttempt: (caseId, attempt, cleanup) => lock(async () => {
       const marked = await readColdTestAttempt(trialDir, caseId);

@@ -187,11 +187,12 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     } finally { pending.fill(0); }
   };
 
-  async function* iterateOriginal(manifest) {
+  async function* iterateOriginal(manifest, { beforeRead } = {}) {
     ensureOpen();
     const sourceDigest = createHash("sha256");
     let byteLength = 0;
     for (const ref of manifest.chunks) {
+      if (beforeRead) await beforeRead();
       const chunk = await readObject({ objectId: manifest.object_id, objectVersion: manifest.object_version, chunkIndex: ref.chunk_index });
       try {
         if (chunk.byteLength !== ref.byte_length || digest(chunk) !== ref.sha256) throw new ValidationError("Journal original chunk integrity failed.");
@@ -233,11 +234,11 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     },
     writeChunkedOriginalStream,
     iterateOriginal,
-    async reassembleOriginal(manifest) {
+    async reassembleOriginal(manifest, options) {
       ensureOpen();
       const chunks = [];
       try {
-        for await (const chunk of iterateOriginal(manifest)) chunks.push(Buffer.from(chunk));
+        for await (const chunk of iterateOriginal(manifest, options)) chunks.push(Buffer.from(chunk));
         const joined = Buffer.concat(chunks);
         if (joined.byteLength !== manifest.byte_length || digest(joined) !== manifest.sha256) {
           joined.fill(0);

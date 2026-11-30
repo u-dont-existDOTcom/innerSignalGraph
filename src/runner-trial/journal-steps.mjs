@@ -2,8 +2,10 @@ import { randomBytes } from "node:crypto";
 import { createSubprocessRegistry, subprocessSignal } from "../core/subprocess.mjs";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
 import { PRIVATE_CASE_SCOPES, PRIVATE_JOURNAL_PURPOSES } from "../storage/private-case-access.mjs";
-import { withTrialFolderLock } from "./folder-lock.mjs";
+import { createTrialFolderLockTracker } from "./folder-lock.mjs";
 import { createJournalAccess } from "./journal-access.mjs";
+import { COLD_TEST_RULE } from "./cold-test-rule.mjs";
+import { runnerCasesView } from "./clients.mjs";
 import { JOURNAL_SHUTDOWN_INCOMPLETE_WORDS, JOURNAL_WORKER_STILL_RUNNING_WORDS } from "./journal-work-status.mjs";
 import { createJournalPreviews } from "./journal-previews.mjs";
 
@@ -57,17 +59,29 @@ export const JOURNAL_STEP_WORDS = Object.freeze({
 
 const stepError = (code) => new RuntimeError(JOURNAL_STEP_WORDS[code], { code });
 
+export function createTrackedRunnerJournalAccess(trialDir, folderLocks, lockWaitMs = JOURNAL_STEP_LOCK_WAIT_MS) {
+  async function underLock(operation, options) {
+    try { return await folderLocks.withLock(trialDir, operation, { waitMs: lockWaitMs, ...options }); }
+    catch (error) {
+      if (error?.code === "RUNNER_FOLDER_LOCKED") throw stepError("RUNNER_FOLDER_BUSY");
+      throw error;
+    }
+  }
+  return createJournalAccess({ trialDir, underLock });
+}
+
 export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCaseIds = [], inCaseQueue, lockWaitMs = JOURNAL_STEP_LOCK_WAIT_MS, now = () => new Date(), parseFile, createStepAccess, runCopy = (work) => work(),
-  isClosing = () => false, subprocesses = createSubprocessRegistry() } = {}) {
+  isClosing = () => false, subprocesses = createSubprocessRegistry(), folderLocks = createTrialFolderLockTracker(),
+  journalAccess: sharedAccess } = {}) {
   if (typeof trialDir !== "string" || !trialDir) throw new ValidationError("The journal steps need the trial folder.");
   if (typeof inCaseQueue !== "function") throw new ValidationError("The journal steps need the case's queue.");
+  const journalAccess = sharedAccess ?? createTrackedRunnerJournalAccess(trialDir, folderLocks, lockWaitMs);
   const granted = Object.freeze([...grantedCaseIds]);
   // Count overlapping attempts separately. A failed drain leaves the case pending even when no attempt is in progress.
   const cases = new Map();
-  const peopleWrites = new Set();
   let shutdown;
-  function requireOpen({ withdrawal = false } = {}) {
-    if (shutdown || (!withdrawal && isClosing())) throw new RuntimeError("The runner is restarting or stopping.", { code: "RUNNER_CLOSING" });
+  function requireOpen({ duringClosing = false } = {}) {
+    if (shutdown || (!duringClosing && isClosing())) throw new RuntimeError("The runner is restarting or stopping.", { code: "RUNNER_CLOSING" });
   }
   const of = (caseId) => {
     if (!cases.has(caseId)) cases.set(caseId, { deleting: 0, pendingDeletion: false, count: 0, work: new Set() });
@@ -77,14 +91,6 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     const entry = cases.get(caseId);
     return Boolean(entry?.deleting || entry?.pendingDeletion);
   };
-
-  // The trial folder's lock for one change, waited for up to ten seconds; one still held then is told as the runner being busy. A lock
-  // left by a command that ended without finishing is told as it is, for the owner to remove.
-  async function underLock(operation, { signal } = {}) {
-    try { return await withTrialFolderLock(trialDir, operation, { waitMs: lockWaitMs, signal }); }
-    catch (error) { throw error?.code === "RUNNER_FOLDER_LOCKED" ? stepError("RUNNER_FOLDER_BUSY") : error; }
-  }
-  const journalAccess = createJournalAccess({ trialDir, underLock });
 
   // A piece of journal work is admitted only while its case isn't being deleted, and carries the case's deletion count from then on.
   function admit(caseId) {
@@ -109,14 +115,6 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
       entry.work.delete(work);
       settle();
     }
-  }
-
-  // Register before a folder write can begin waiting for the lock. Shutdown waits for the lock to release without aborting the write.
-  function trackPeopleWrite(operation, options) {
-    requireOpen(options);
-    const pending = Promise.resolve().then(operation);
-    peopleWrites.add(pending);
-    return pending.finally(() => peopleWrites.delete(pending));
   }
 
   // A step inside the case's queue and, with `lock`, then under the folder's lock; the deletion count is checked in each.
@@ -191,7 +189,7 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
       shutdown ??= (async () => {
         previews.dropAllPreviews();
         try { await stopAndDrain([...cases.values()].flatMap((entry) => [...entry.work])); }
-        finally { await Promise.allSettled(peopleWrites); }
+        finally { await folderLocks.drain(); }
       })();
       return shutdown;
     },
@@ -203,11 +201,30 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     underLock: journalAccess.lock,
     stopForDeletion,
     deleting,
+    conversationCases(publish) {
+      requireOpen({ duringClosing: true });
+      return journalAccess.lock(async () => {
+        const { clients } = await journalAccess.clientList();
+        const passed = new Set();
+        for (const client of clients) {
+          if (!granted.includes(client.case_id) || client.journal.corpus_id === null) continue;
+          const ticket = await journalAccess.admit(client.case_id, { optional: true }).catch(() => null);
+          const receipt = await ticket?.readColdTestReceipt().catch(() => null);
+          // A receipt naming another rule or copy does not open the journal.
+          if (receipt?.rule === COLD_TEST_RULE.version && receipt.corpus_id === client.journal.corpus_id) passed.add(client.case_id);
+        }
+        return publish(runnerCasesView({ ownCaseId, clients, grantedCaseIds: granted, receiptsFor: (caseId) => passed.has(caseId) }));
+      });
+    },
     // What the People tab shows, read from the list now (design, section 2).
-    people: () => journalAccess.people({ ownCaseId, grantedCaseIds: granted }),
+    people() {
+      requireOpen({ duringClosing: true });
+      return journalAccess.people({ ownCaseId, grantedCaseIds: granted });
+    },
     // 4.2: under the folder's lock alone, as the command does (a new client has no case yet, so no queue).
     addClient({ label } = {}) {
-      return trackPeopleWrite(() => journalAccess.addClient({ label, now }));
+      requireOpen();
+      return journalAccess.addClient({ label, now });
     },
     // 4.3: the list changes under the folder's lock alone: the gate reads the consents at every retrieval and before every output. The
     // page's confirmation names the consent revision it showed.
@@ -215,7 +232,8 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
       const withdrawal = action === "withdraw";
       const admission = withdrawal ? null : admit(caseId);
       if (action === "confirm" && (typeof revision !== "string" || !/^[0-9a-f]{16}$/u.test(revision))) throw new ValidationError("A confirmation names the consent it was asked on.");
-      return trackPeopleWrite(() => journalAccess.lock(() => {
+      requireOpen({ duringClosing: withdrawal });
+      return journalAccess.lock(() => {
         if (admission) check(admission);
         return journalAccess.recordConsent({ caseId, action, parts, words, revision: action === "confirm" ? revision : null, now }, () => {
           if (withdrawal && parts.includes("journal")) {
@@ -224,7 +242,7 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
             void subprocesses.drain({ caseId, kinds: ["preview"] }).catch(() => {});
           }
         });
-      }), { withdrawal });
+      });
     }
   });
 }

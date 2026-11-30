@@ -225,7 +225,8 @@ A client's journal can inform their replies only through the session-use journal
    node scripts/runner-trial-journal.mjs --cold-test /absolute/path/questions.json --provider mixed
    ```
 
-   The test requires standing journal consent. The mixed and Codex providers and GPT's question writer require version 2 because they send passages to OpenAI.
+   The test requires standing journal consent. A questions-file test with `--provider claude` accepts either consent version.
+   `--provider mixed`, `--provider codex` and GPT's question writer require version 2 because they send passages to OpenAI.
    The questions file (mode 0600, outside the checkout) is `{"schema_version": 1, "kind": "journal_cold_questions", "author": ...,
    "questions": [...]}`. `author` is who wrote it: `anthropic`, `openai` or `person`; not the company whose model judges (with `mixed`,
    Anthropic), or the command refuses it. Up to 100 questions, each `{"id", "question", "answerable", "evidence_quotes", "planted"}`: the id
@@ -260,11 +261,10 @@ A client's journal can inform their replies only through the session-use journal
    that run alone; the command prints the tool's numbers before the test's. The questions' author is `openai`, so the tool doesn't run
    with `--provider codex`, whose judge is GPT too.
 
-   Until a consent in its new words names GPT's questions (pull request 3 of that design), they run only on an invented journal: in a
-   trial folder set apart for invented journals by a file named `invented-journals-only` in it (with no permission for group or others;
-   no command writes it), never the default trial folder or a folder a runner starts from, one holding the icon's `launcher.json`
-   (refused even with the file), and on a copy whose first passage, in the copy's source order, is a passage a reply may quote whose
-   words are exactly this sentence of the code's, byte for byte (the invented-journal sentinel):
+   The terminal GPT questions command requires standing version 2 consent and an invented journal. It runs in a trial folder set
+   apart by a file named `invented-journals-only`, with no permission for group or others. The default trial folder and any folder
+   holding the icon's `launcher.json` are excluded. The copy's first passage in source order must be one a reply may quote and
+   match the invented-journal sentinel byte for byte.
 
    ```text
    This journal is invented for a test of InnerSignal, and nothing in it is anyone's: no person wrote it, no person is in it, and no reply to any person will ever quote it.
@@ -307,12 +307,10 @@ A client's journal can inform their replies only through the session-use journal
    when the newer one failed or was killed (it says that the newer one decides), and an earlier one that doesn't pass leaves the receipt
    the newer one gave. An earlier test runs on to its end, its packets included.
 
-   The test sends excerpts of the client's journal to the companies that run its two workers: with `mixed`, Anthropic and OpenAI; with
-   `claude`, Anthropic; with `codex`, OpenAI. So it needs the client's confirmed consent, read again under the trial folder's lock right
-   before each packet is handed to a worker's process, and before the receipt is written, with the copy: that the list names it and that the
-   vault has it as it was published when the test started (a Delete takes the case from the vault first, and may not get to the list). A
-   withdrawal, a Delete or another publication before that reading stops the packet; one after the hand-over is honoured at the next packet,
-   or before the receipt is written.
+   The test sends journal excerpts to Anthropic and OpenAI with `mixed`, Anthropic with `claude`, and OpenAI with `codex`. The runner
+   checks the original consent revision and the copy's publication under the trial folder's lock, then starts the worker and hands
+   its packet to stdin under that same lock. The lock is released while the worker runs. A withdrawal, Delete or replacement copy
+   prevents the next handoff or passing receipt.
 
    What it prints is numbers: how many questions of each kind, how many had their passages found and how many were answered right (each
    for the questions the rule counts and for the others), what was wrong (and how many answers were judged), disputed, incomplete or left
@@ -352,13 +350,12 @@ each draft, which kept leaving a way).
 
 **Once a client's case has read its journal, the case is used only while the gate is open.** The gate is open when the owner's
 confirmation of the consent stands, the client list names the copy, the client's current grant opens it for session use, and a
-passing cold-test receipt names exactly the copy's current publication, the reader in use and the pass rule. It is asked when a turn starts, before
-every call of a reader, the writer, a checker or the repair (each retry included), by the worker itself at the last moment before its
-packet leaves, before a provisional reply is shown (the fixed emergency line shows instead) and before a reply is delivered. The consent
-is read last in each check, so a withdrawal holds for everything that starts after it; a packet already past its last check, in
-the instant before it leaves, still goes. Each output to the person (a provisional reply, a delivered reply) in such a case is
-checked and made under the trial folder's lock, which `--journal-consent` takes too, so a withdrawal lands wholly before it (and
-nothing is shown) or wholly after it; a command waits up to ten seconds for that lock. The output is made when it is recorded in
+passing cold-test receipt names exactly the copy's current publication, the reader in use and the pass rule. The runner checks the
+gate at turn start, at every worker handoff, including retries, and before showing a provisional or delivered reply. In a case that
+has used its journal, every OpenAI worker handoff requires standing version 2 consent, even when that packet has no new journal
+quotes. The consent check, worker launch and stdin handoff use a single hold of the trial folder's lock. A withdrawal committed
+before handoff stops that packet. A withdrawal after handoff takes effect at the next check. The lock also orders a withdrawal
+against publication of a provisional or delivered reply. A command waits up to ten seconds for that lock. The output is made when it is recorded in
 the case as shown or delivered: a withdrawal after that moment doesn't recall it, so its answer to the page, and the page showing
 the conversation again later, still carry it. While it is closed (a withdrawal, a lost or replaced receipt, a changed publication, reader
 or rule, a grant without the purpose), that case makes no model call at all and delivers nothing: every turn closes as a failed check,

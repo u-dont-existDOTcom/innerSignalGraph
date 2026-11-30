@@ -102,6 +102,7 @@ export function createPrivateTherapyTurnController({
 
   const call = (method, args, authContext) => {
     requiredFunction(privateCaseSource[method], `privateCaseSource.${method}`);
+    modelRuntime.checkReplyDeletion?.(args[0]);
     const commitReply = modelRuntime.commitReply;
     if (commitReply && method === "recordPrivateRuntimeInvocationEvent") {
       const [caseId, turnId, event] = args;
@@ -286,12 +287,15 @@ export function createPrivateTherapyTurnController({
     return { ...prepared, closes };
   };
 
-  async function invoke({ caseId, runtimeTurn, operationKey, stage, inputIdentity, authContext, execute }) {
+  async function invoke({ caseId, runtimeTurn, operationKey, stage, inputIdentity, authContext, record, execute }) {
     let lastError = null;
     const inputSha256 = jsonHash(inputIdentity);
     const events = runtimeTurn.events.filter((event) => event.stage === stage && event.input_sha256 === inputSha256);
     const completed = [...events].reverse().find((event) => event.event_type === "INVOCATION_COMPLETED");
-    if (completed) return normalizeInvocationOutput(completed.details.output);
+    if (completed) {
+      await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { record, completed });
+      return normalizeInvocationOutput(completed.details.output);
+    }
     if (events.some((event) => event.event_type === "INVOCATION_FAILED" && event.details?.error_code === "PRIVATE_DISCRIMINATOR_EVIDENCE_BLOCKED")) {
       throw new RuntimeError("The discriminating question could not pass response evidence review. Nothing was delivered.", { code: "PRIVATE_DISCRIMINATOR_EVIDENCE_BLOCKED" });
     }
@@ -393,6 +397,11 @@ export function createPrivateTherapyTurnController({
     const closeTurn = async (runtimeTurn, reasonCode) => {
       await modelRuntime.closeTurn({ caseId, runtimeTurn, reasonCode, assistantTurnId, eventId: `runtime-event:${operationKey}:closed`, authContext });
     };
+    const loadReplyInput = async (runtimeTurn) => {
+      const record = await loadCase(caseId, authContext);
+      await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { record });
+      return record;
+    };
     // One step of the turn's lifecycle, from its stored state. On the runner trial's path, a failed check with no time left for a
     // repair, and the end of the repairs, close the turn instead of producing a discriminator.
     const advance = async (runtimeTurn) => {
@@ -400,9 +409,8 @@ export function createPrivateTherapyTurnController({
         // A candidate that already completed keeps the evidence it was produced with. Freezing again
         // after a restart could pick up a newer snapshot, miss the completed call, produce a second
         // candidate, and leave the audit with a different packet from the one the producer saw.
-        const record = await loadCase(caseId, authContext);
+        const record = await loadReplyInput(runtimeTurn);
         const owned = snapshotsFor(record, runtimeTurn);
-        await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { record });
         const governed = evidenceEnforced || owned.length > 0;
         const candidateCompleted = [...runtimeTurn.events].reverse().find(event => {
           if (event.event_type !== "INVOCATION_COMPLETED" || event.stage !== "candidate") return false;
@@ -434,6 +442,7 @@ export function createPrivateTherapyTurnController({
           stage: "candidate",
           inputIdentity: candidateInputIdentity(runtimeTurn, journalEvidence, snapshot),
           authContext,
+          record,
           execute: async (attemptContextId) => ({
             ...(await modelRuntime.produceCandidate({ caseId, runtimeTurn, userInput, journalEvidence, ...(evidence ? { responseEvidence: evidence } : {}), ...(readFirst ? { turnRead: true } : {}), authContext, attemptContextId })),
             journalEvidence
@@ -459,6 +468,7 @@ export function createPrivateTherapyTurnController({
       }
 
       if (runtimeTurn.state === "CANDIDATE_PENDING_AUDIT") {
+        if (modelRuntime.checkStoredReplyConsent) await loadReplyInput(runtimeTurn);
         await call("transitionPrivateRuntimeTurn", [caseId, runtimeTurnId, {
           eventId: `runtime-event:${operationKey}:audit:v${runtimeTurn.repair_cycle + 1}:started`,
           toState: "AUDITING",
@@ -468,8 +478,7 @@ export function createPrivateTherapyTurnController({
       }
 
       if (runtimeTurn.state === "AUDITING") {
-        const record = await loadCase(caseId, authContext);
-        await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { record });
+        const record = await loadReplyInput(runtimeTurn);
         const candidate = exactCandidate(record, runtimeTurn.current_candidate_id);
         let responseEvidenceInput = null;
         if (candidate.metadata.response_evidence) {
@@ -496,6 +505,7 @@ export function createPrivateTherapyTurnController({
           stage: "audit",
           inputIdentity: runtimeAuditInputIdentity(candidate, journalEvidence, responseEvidenceInput?.snapshot),
           authContext,
+          record,
           execute: (attemptContextId) => modelRuntime.auditCandidate({ caseId, candidateId: candidate.id, candidate, journalEvidence, ...(responseEvidenceInput ? { responseEvidence: responseEvidenceInput } : {}), authContext, attemptContextId })
         });
         if (audited.contextId === candidate.producer_context_id) throw new ValidationError("Candidate producer cannot audit the exact text it produced.");
@@ -517,6 +527,7 @@ export function createPrivateTherapyTurnController({
       }
 
       if (runtimeTurn.state === "REPAIR_REQUIRED") {
+        if (modelRuntime.checkStoredReplyConsent) await loadReplyInput(runtimeTurn);
         // The runner trial starts a repair only when a whole writer-and-checker round still fits in the turn's time.
         if (closesTurns && !(await modelRuntime.repairFits({ caseId, runtimeTurn }))) {
           await closeTurn(runtimeTurn, "checks_failed");
@@ -531,8 +542,7 @@ export function createPrivateTherapyTurnController({
       }
 
       if (runtimeTurn.state === "RECONSTRUCTING") {
-        const record = await loadCase(caseId, authContext);
-        await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { record });
+        const record = await loadReplyInput(runtimeTurn);
         const parent = exactCandidate(record, runtimeTurn.current_candidate_id);
         const sourceAudit = parent.audit_history.at(-1);
         const owned = snapshotsFor(record, runtimeTurn);
@@ -564,6 +574,7 @@ export function createPrivateTherapyTurnController({
           stage: "repair",
           inputIdentity: repairInputIdentity(parent, sourceAudit, journalEvidence, snapshot),
           authContext,
+          record,
           execute: (attemptContextId) => modelRuntime.repairCandidate({ caseId, candidate: parent, journalEvidence, ...(evidence ? { responseEvidence: evidence } : {}), authContext, attemptContextId })
         });
         await call("commitPrivateRuntimeCandidate", [caseId, {
@@ -710,7 +721,6 @@ export function createPrivateTherapyTurnController({
       }
 
       try {
-        if (runtimeTurn.state !== "APPROVED") await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn);
         await advance(runtimeTurn);
       } catch (error) {
         // A call whose response-evidence input changed under it is retried from the stored state.
@@ -733,7 +743,7 @@ export function createPrivateTherapyTurnController({
         input?.checkAdmission?.();
         return executeRun(input);
       });
-      return modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, run) : run();
+      return modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, run, input?.checkAdmission) : run();
     },
     // Only the runner trial's controller offers these: the turn's authorization, for the page's stream before it listens (it needs
     // no queue: it reads nothing of the case); its page's reconcile and "Delete this case", which wait for the case's queue; and the
@@ -746,7 +756,7 @@ export function createPrivateTherapyTurnController({
           checkAdmission?.();
           return reconcileCase({ caseId, afterExchangeId, currentConversation: currentConversation === true, authContext });
         });
-        return modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, reconcile) : reconcile();
+        return modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, reconcile, checkAdmission) : reconcile();
       },
       async deleteCase({ caseId, authContext } = {}) {
         return queued(caseId, () => call("deletePrivateCase", [caseId], authContext));

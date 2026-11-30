@@ -198,8 +198,9 @@ test reads, has as its first passage, in source order of all its passages (`open
 stored words are exactly the code's sentence, `INVENTED_JOURNAL_SENTINEL`, byte for byte (`inventedJournalOpening`; else
 `COLD_QUESTIONS_NOT_INVENTED`). A journal
 opens with that sentence only if someone put it there. The check is of the copy's first passage, not of the file it came from (section
-12), and that passage is never sampled. From pull request 3 the questions also run for a person whose consent stands in version 2's
-words, which names OpenAI and the questions whatever the arrangement. A questions file keeps working under either version, as today.
+12), and that passage is never sampled. The terminal GPT questions command requires standing version 2 consent for the invented
+journal. A test using a questions file accepts either standing version with `--provider claude` and requires version 2 with
+`--provider mixed` or `--provider codex`.
 
 **3.1 Sampling (R13, R41, R43).** The program draws at random, spread over the copy's source order, from the passages a reply may quote,
 short ones included, less the sentinel's and those held back (3.2): up to 60 places for answerable questions and up to 30 passages as
@@ -279,10 +280,11 @@ or the command's) for that run and go when it ends. Each run writes new ones, so
 The report keeps numbers only, which the command prints; the receipt is today's, with `author: "openai"`; the seed isn't kept; nothing is
 logged.
 
-**3.7 Consent before each packet (R19).** As in the cold test, the person's consent and copy are read again under the trial folder's lock
-right before each packet is handed to the worker, and for the tool's packets the held-back list in the same hold (`readHeldBack` in
-`createGptQuestionsWriter`), so that no other action under the lock comes between the two reads. A withdrawal, a Delete or another
-publication stops the run, with no receipt (`COLD_TEST_CHANGED`). The packet leaves after the lock is released (section 12).
+**3.7 Consent before each packet (R19).** The test checks the original consent revision and the copy's publication under the trial
+folder's lock. The questions tool also checks the held-back list in the same lock hold (`readHeldBack` in `createGptQuestionsWriter`).
+Once the checks pass, the runner starts the worker and hands the packet to its stdin while still holding the lock. It releases the
+lock while the worker runs. A withdrawal, Delete or change of publication before that handoff prevents it. A change after handoff
+takes effect at the next check, including the check before writing a passing receipt (section 12).
 
 **3.8 Calls (R41).** At most 20 calls of the GPT worker a run for the questions (3.1). Then the test's own, one at a time, on the owner's
 ChatGPT and Claude plans: two a question and two more a planted answer, as the guide counts them, so about 230 for a file of the tool's
@@ -319,10 +321,15 @@ registry shutdown drains. Work keeps the person's consent revision from admissio
 kept in memory and when an import commits. Withdrawal and Delete remain available during journal work. A failed drain keeps Delete pending on that runner until it can be retried.
 PR #259 uses the same consent ticket for the page, sealed copy imports, existing cold tests, and replies with journal material.
 It gets the ticket before joining a case queue and checks it at the protected write, publication, or worker handoff under the
-withdrawal lock. A reply stores its epoch with the first journal-bearing snapshot. Recovery and delivery refuse an epoch that
+withdrawal lock. The ticket includes the case's deletion generation. Delete advances the generation on disk under that lock before
+removing the vault case. A reply or reconcile checks the running server's Delete mark again at the encrypted case write. A reply
+stores its consent epoch with the first journal-bearing snapshot. Recovery and delivery refuse an epoch that
 is stale or missing when stored material could carry the journal. A case that has never read its journal can still reply without it.
-Files and model calls sending passages to OpenAI require consent in version 2's words. The page validation of a ready preview
-also uses its original ticket. It checks again on focus and periodically while the preview is open.
+File previews, cold tests that use OpenAI and OpenAI worker handoffs in a case that has used its journal require standing
+consent in version 2's words. Sealed-copy verification checks the ticket before each object or chunk read without holding the folder
+lock for the scan. The page checks a ready preview against its original ticket on focus and periodically while it is open.
+Shutdown waits through release for every server operation that takes the trial folder lock. A failed release stops the launcher
+with an error about the lock.
 The routes (`POST` with JSON unless said, and the preview with `application/octet-stream` alone, which a page of another site can't
 send here without a preflight the server never answers; no label, theme or file name ever goes in a URL):
 
@@ -357,11 +364,12 @@ may see their Journal tab on this page), each `{confirmed_at, withdrawn_at}`, an
 words it was confirmed in. The journal consent's words, version 2: "InnerSignal may use my journal in these sessions. When it is
 added, the whole journal goes to OpenAI, whose model (GPT) reads all of it before it is copied in; in the sessions and their tests,
 my words and excerpts of my journal go to Anthropic and OpenAI, whose models answer, check and write the test's questions." Version
-1 is today's ("their words and excerpts going to the companies running the workers"), which names neither the reading nor OpenAI
-apart from the arrangement, and whose record doesn't say which arrangement it was given under: a consent confirmed in it (by the
-command, before this build) still holds for what it named (the sessions, the cold test with a questions file, a copy from the
-server), and not for GPT's questions or the reading; the page shows it as given in the earlier words. One Add journal button takes both kinds: a file only under a consent in
-version 2's words, a sealed copy from the server under either. Under version 1 the page offers "Ask again in the new words", which
+1 says "their words and excerpts going to the companies running the workers", and its record leaves the arrangement unspecified.
+Either standing version permits sealed server-copy import, questions-file cold tests with `--provider claude` and Anthropic worker
+handoffs in sessions where the journal gate is open. File previews and the planned whole-journal reading require standing version 2
+consent, as do `--provider mixed` or `--provider codex` cold tests, GPT's terminal question writer and every OpenAI worker handoff
+in a case that has used its journal. The page displays version 1 as given in the earlier words. Under version 1 it offers
+"Ask again in the new words", which
 records a new confirmation in version 2's words over the standing one, after the owner has read them out and ticked them; from pull
 request 3 the command's `--journal-consent confirm` does the same for a standing version 1 consent (today it changes nothing when a
 consent stands), and changes nothing for a standing version 2 one. The page shows both questions
@@ -715,7 +723,7 @@ Stages 1 and 2 keep all new page operations local. The whole-journal reading bel
 | People and consent, Add journal, the preview, a server copy's import, building the file copy after stage 3 reading | nothing | | |
 | The reading ("Read it and copy it in", "Go on reading", "Read again"; Add more's new pages) | the whole journal, page by page: each reading page's exact text, number and digest, with the reader's fixed instruction and the adapter's routing fields; then, to the summary calls, either up to twelve pages' overviews and findings with their page numbers, digests and opaque references, or, a level up, the summaries below with their opaque references and meaningful changes (never a quotation array; a finding, a summary or a change is free text and may repeat the journal's words), compared within the journal alone | OpenAI (GPT through the trial's Codex, on the owner's ChatGPT plan; pinned) | i81 1b (the order of 18 Oct) |
 | The Journal tab | nothing | | the first slice: no model (it reads the reading's marks, kept with the copy: i83 1a) |
-| The questions tool, writing | up to 90 sampled passages in a run's first draws, 150 at most (exact words, entry dates), and the instructions | OpenAI (GPT through Codex, on the owner's ChatGPT plan; in pull request 1 on invented journals only, then under a consent in version 2's words: section 3) | i77 3a |
+| The questions tool, writing | up to 90 sampled passages in a run's first draws, 150 at most (exact words, entry dates), and the instructions | OpenAI (GPT through Codex, on the owner's ChatGPT plan; the terminal command requires an invented journal and version 2 consent, section 3) | i77 3a |
 | The questions tool, key checks | each answerable candidate (GPT's question, quote and planted answer) with its evidence passage, which was sampled already | OpenAI | i77 3a (part of the writing) |
 | The cold test, consumer | each question, with the at most six passages the replies' reader returns | the writer's worker (mixed: OpenAI) | i77, as built |
 | The cold test, judge | the question, its key quotes, those passages, the answer and the planted answers | the checker's worker (mixed: Anthropic) | i77, as built |
@@ -831,8 +839,8 @@ as pull request 245 did.
 | R15 | Each check of 3.3, and the program's drops before a key check (3.4) | "each of the program's checks drops a candidate that fails it, and counts it: …"; "a journal in French gets its questions in French: …"; "an evidence quote in more than three passages is dropped, …"; "while there are passages enough for the sixty places, …"; "a question whose evidence quote another passage holds too is dropped before its key check …"; "a question or a planted answer that holds all the words of a held-back passage of the copy goes to no key check: …" |
 | R16 | The key checks of 3.4: answerable keys by GPT on the evidence passage alone; unanswerable subjects chosen by the program, among those no usable passage names; unanswerable questions put together in the fixed shapes from parts that pass | "GPT checks each answerable key on its evidence passage alone: …"; "an unanswerable question asks about a subject of the program's list that no passage names, …"; "each of the program's checks …" |
 | R17 | Too few passages, or too few questions of any kind (the eight in other words included): no test; the file cut to its aims, planted answers first, kind by kind, and checked against the rule again | "too few passages, or too few questions of any kind, …"; "the file's cut keeps planted answers first, …"; "the file, cut to its aims, still meets the rule, …" |
-| R18 | The author is `openai`, refused when the judge is OpenAI; in pull request 1, GPT's questions only on an invented journal: in a trial folder set apart for invented journals, on a copy whose first passage is the invented-journal sentinel (3); from pull request 3, also under a version 2 consent | "--gpt-questions: refused before any call with codex, …" (the command's); "GPT's questions run only on a copy whose first passage, one a reply may quote, is exactly the code's sentence, …"; "a copy's first passage is the one first in source order of all its passages; …"; "a copy without the invented-journal sentinel: …" |
-| R19 | The consent and the copy read under the lock right before each packet of the tool and of the test, and, before each of the tool's, the held-back list in the same hold; a packet that holds or guards a passage held back meanwhile, or carries all the words of one that is a passage of the copy, stops the run, and passages guarded only aren't counted as sent | "right before each packet of the questions tool leaves, …"; "a caller that gives the writer no consent check of its own …"; "the job reads the client's held-back passages again …"; "a passage another run held back after this one read the list …"; "a key check is guarded against every passage …"; "a question or a planted answer that holds all the words of a held-back passage …"; "with GPT's questions too: …" (the command's) |
+| R18 | The author is `openai`, refused when the judge is OpenAI. The terminal GPT questions command needs both standing version 2 consent and an invented journal, in a folder set apart for invented journals, on a copy whose first passage is the invented-journal sentinel (3). | "--gpt-questions: refused before any call with codex, …" (the command's); "GPT's questions run only on a copy whose first passage, one a reply may quote, is exactly the code's sentence, …"; "a copy's first passage is the one first in source order of all its passages; …"; "a copy without the invented-journal sentinel: …" |
+| R19 | The tool and test check consent and the publication under the same lock hold used to start the worker and hand off its stdin packet. The tool reads the held-back list in that hold. A packet containing or guarding a held-back passage, or carrying all the words of one in the copy, stops the tool's run. Passages guarded only are excluded from sent counts. | "right before each packet of the questions tool leaves, …"; "a caller that gives the writer no consent check of its own …"; "the job reads the client's held-back passages again …"; "a passage another run held back after this one read the list …"; "a key check is guarded against every passage …"; "a question or a planted answer that holds all the words of a held-back passage …"; "with GPT's questions too: …" (the command's) |
 | R20 | Of tests of one copy that overlap, the newest decides (the command's attempt marker, kept by the shared job; the page adds one test a person at a time with pull request 4); a receipt only for a pass; numbers only | "of cold tests of one copy that overlap, the one started last decides: …", through the shared job; "with GPT's questions too: …"; "--gpt-questions on an invented journal: …" (all the command's) |
 | R21 | Two consent parts; the tab consent needs the journal consent; each withdrawal's effect | every order of confirming and withdrawing |
 | R22 | A client is in the tab's picker only with both consents; the owner's own journal needs no tab consent; the copy read is the newest, tested or not (i81 4a) | requests for a first copy and a pending copy without a receipt: both shown, the pending one when there is one; a reading that isn't a copy yet: nothing |
@@ -883,7 +891,7 @@ The owner split row 3 into two pull requests (i92 1a). Stages 1 and 2 come first
 
 | # | What | Waits for | Rough effort |
 |---|---|---|---|
-| 1 | The questions tool (section 3) and the cold test's job shared by the command and, later, the server (`cold-test-job.mjs`); the command runs a test with GPT's questions (`--cold-test --gpt-questions`), on invented journals only (section 3) until the consent in version 2's words comes with 3. Built in one pull request with this design, which it carries | the owner's yes to this design (i81, given) | 1.5 to 2 days |
+| 1 | The questions tool (section 3) and the cold test's job shared by the command and, later, the server (`cold-test-job.mjs`). The terminal GPT questions command remains limited to invented journals and requires version 2 consent with stages 1 and 2. | the owner's yes to this design (i81, given) | 1.5 to 2 days |
 | | **The measured run (i81 6a):** the tool and the test with the real models on an invented journal, about 200 calls on the owner's plans: how often a good copy passes, what the key check drops and how often an unanswerable question's subject is told of without being named (both against the journal's known contents), the calls and the minutes. The numbers come back to him, with the choice to keep 2b or loosen it (his i77 note) | 1 merged; the lane runs it | half a day, plus the calls |
 | 2 | IS24's rest: a launcher and the icon, Restart and Stop on the page, the owner's switches kept in the launcher's settings | built and merged as pull request 254 (26 Nov) | done |
 | 3, stages 1 and 2 | The People tab, adding a client, recording both parts of consent and withdrawing, Add journal (PDF, text, Markdown, Word, a server copy), and the file preview | 1 | |
@@ -924,6 +932,10 @@ approval.
   ID. The preview can occupy its slot until it expires 15 minutes after creation.
 - Withdrawing journal consent closes the journal gate. A client case that has already used its journal stops as a whole. The named
   copy stays published and unused until consent is confirmed again or the case is deleted (i77 4a and i75 2a).
+- The existing owner-only Turn Details page can still show an unsent stored draft and checker findings after a withdrawal. Those
+  records can contain journal wording. The Turn Details route checks owner and case access but has no journal-consent check.
+- Delete leaves a random generation keyed by the trial case ID in the private trial folder, so a terminal operation admitted before
+  Delete cannot recreate the case's source tie. The generation carries no journal content.
 - The encrypted objects of a previous sealed copy can remain until Delete. A stopped sealed import can remove the fresh, unnamed
   corpus it created. If rollback fails, the recovery steps in 4.4 apply.
 - Dates are read from date lines at the start of a line, in English and French. A journal dated another way or only by its file names
@@ -978,14 +990,11 @@ approval.
 - The invented-journal sentinel's check is of the copy's first passage, not of the file (3): different files can give that passage (the
   test "GPT's questions run only on a copy whose first passage …" shows three), all of them opening with the code's sentence, and a
   journal opens with it only if someone put it there.
-- The consent, the copy and the held-back list are read in one hold of the folder's lock right before each of the questions tool's
-  packets leaves (3.7), and the packet leaves after the lock is released: a withdrawal, or another run's hold-back, committed in that
-  instant doesn't stop that packet. A withdrawal then stops the run at its next packet, of the tool or of the test, or before the receipt
-  is written. A hold-back is read right before the tool's next packet, which it stops if that packet holds or guards the passage or,
-  when it is a passage of the copy, carries all its words; the packets prepared after that read leave the passage out. The test's
-  packets and the receipt step don't read the held-back list: held-back passages reach the test as any passage does, as said above.
-  Holding the lock through a call, which can take minutes, would stop every other action on the trial folder for that long, the
-  withdrawal itself included. The cold test's own packets have the same instant.
+- The trial lock covers the consent check, the publication check and the local worker's spawn and stdin handoff. For the questions
+  tool it also covers the held-back check (3.7). The runner releases the lock during the model call. A withdrawal after handoff
+  does not recall that packet. It stops the run before the next handoff or passing receipt. A newly held-back passage stops a later
+  question packet that holds, guards or, when the passage is in the copy, carries all its words. The cold test's own packets and
+  receipt check do not consult the held-back list.
 - A phrase of an unanswerable question is checked for its characters and words (3.2), not for its meaning: words alone, spaced or
   joined by hyphens, can still read as a second question ("after the abacus did I lend it"), which the key check doesn't see, since
   unanswerable questions have no model check (3.4).

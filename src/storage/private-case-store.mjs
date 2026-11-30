@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
@@ -640,7 +641,13 @@ function assertAppendOnly(previous, next, discardedCorpusId) {
   assertKeptPlansAppendOnly(previous.runner_kept_plans ?? [], next.runner_kept_plans ?? []);
 }
 
-async function durableEncryptedWrite(file, envelope) {
+const caseWriteGuard = new AsyncLocalStorage();
+
+export function withPrivateCaseWriteGuard(caseId, check, operation) {
+  return caseWriteGuard.run({ caseId, check }, operation);
+}
+
+async function durableEncryptedWrite(file, envelope, check) {
   const temporary = `${file}.tmp`;
   const body = Buffer.from(`${JSON.stringify(serializeVaultEnvelope(envelope))}\n`, "utf8");
   let handle;
@@ -650,6 +657,7 @@ async function durableEncryptedWrite(file, envelope) {
     await handle.sync();
     await handle.close();
     handle = null;
+    check?.();
     await fs.rename(temporary, file);
     const directory = await fs.open(path.dirname(file), "r");
     try { await directory.sync(); } finally { await directory.close(); }
@@ -787,7 +795,8 @@ export function createEncryptedPrivateCaseStore({
       }
       await fs.mkdir(rootDir, { recursive: true, mode: 0o700 });
       await fs.chmod(rootDir, 0o700);
-      await durableEncryptedWrite(fileFor(caseId), envelope);
+      const guard = caseWriteGuard.getStore();
+      await durableEncryptedWrite(fileFor(caseId), envelope, guard?.caseId === caseId ? guard.check : undefined);
     } finally { plaintext.fill(0); }
     return structuredClone(candidate);
   };

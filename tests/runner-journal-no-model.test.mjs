@@ -19,7 +19,8 @@ import { loadConfig } from "../src/core/config.mjs";
 import { createStoredZip } from "../src/core/zip.mjs";
 import { exportJournalCopy, journalCopyCorpusId, openJournalCopy } from "../src/journal-import/journal-copy.mjs";
 import { createProviders } from "../src/providers/factory.mjs";
-import { clientJournalFolder, readRunnerClients, runnerClientsPath } from "../src/runner-trial/clients.mjs";
+import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, clientJournalFolder, readRunnerClients, runnerClientsPath } from "../src/runner-trial/clients.mjs";
+import { TRIAL_FOLDER_LOCK_FILE } from "../src/runner-trial/folder-lock.mjs";
 import { journalStepGrant } from "../src/runner-trial/journal-steps.mjs";
 import { CLIENT_COPY_KEY_FILE } from "../src/runner-trial/journal-server-copy.mjs";
 import { SealedClaudeWorker } from "../src/runner-trial/sealed-claude.mjs";
@@ -67,6 +68,10 @@ function guardInference(t, providers) {
     }
   }
   const { fork, spawn } = childProcess;
+  // The parser starts in a separate process, so these parent-process probes
+  // cannot see its transports. The shared guard is exercised inside a child
+  // by "the running Word and text children restrict reads, reject
+  // writes, and block network loaders and globals" in runner-journal-upload.test.mjs.
   let parserRuns = 0;
   t.mock.method(childProcess, "fork", (file, ...args) => {
     if (file !== parserChild) return refuse("non-parser fork");
@@ -223,6 +228,15 @@ test("Production People, Add journal and all four file previews never call a mod
     initSupervisorPanel: (options) => initSupervisorPanel({ ...options, document, fetchImpl: pageFetch }),
     confirm: () => true, fetch: pageFetch
   });
+  let readyPreviewPoll;
+  let pollsScheduled = 0;
+  const setTimeout = dom.window.setTimeout.bind(dom.window);
+  t.mock.method(dom.window, "setTimeout", (callback, delay, ...args) => {
+    if (delay !== 2_000) return setTimeout(callback, delay, ...args);
+    pollsScheduled += 1;
+    readyPreviewPoll = callback;
+    return -1;
+  });
   // JSDOM does not load module scripts. Supply the actual imports above, then run the
   // entire production entry point, including its health startup and afterChange wiring.
   dom.window.eval(app.replace(/^import .+;\n/gmu, "").replace(/^export (?=function )/gmu, ""));
@@ -261,9 +275,13 @@ test("Production People, Add journal and all four file previews never call a mod
   await waitFor(() => assert.ok(action("Add journal"), "consent saved and upload available"));
   await waitFor(() => assert.equal(listLoads(), beforeConsent + 1, "recording consent refreshes the conversation case list"));
 
-  const beforePreview = await fileDigests(home);
+  const beforePreview = await waitFor(async () => {
+    const digests = await fileDigests(home);
+    assert.equal(Object.hasOwn(digests, TRIAL_FOLDER_LOCK_FILE), false);
+    return digests;
+  });
   const inputFiles = [
-    [new File(["20 March 2020\n\nAn invented blue paper boat sailed past Québec."], "invented.txt"), "2020-03-20", "blue paper boat"],
+    [new File(["20 March 2020\n\nAn invented blue paper boat sailed past Québec.\n\n03/04/2020\n\nThe boat returned."], "invented.txt"), "2020-03-20", "blue paper boat"],
     [new File(["# 21 March 2020\n\nAn invented green paper boat sails next."], "invented.md"), "2020-03-21", "green paper boat"],
     [new File([inventedPdf(["March 22, 2020", "An invented orange paper boat sails away."])], "invented.pdf"), "2020-03-22", "orange paper boat"],
     [new File([inventedWord(["23 March 2020", "An invented purple paper boat sails home."])], "invented.docx"), "2020-03-23", "purple paper boat"]
@@ -275,6 +293,34 @@ test("Production People, Add journal and all four file previews never call a mod
     assert.match($("#runner-journal-preview").textContent, /next build/iu);
     assert.equal($("#runner-journal-preview").textContent.includes(phrase), false, file.name);
     await waitFor(async () => assert.deepEqual(await fileDigests(home), beforePreview, `${file.name} preview left no files or changed content`));
+    if (file.name === "invented.txt") {
+      const countStatus = () => guard.pageRequests.filter((route) => route === "POST /v1/runner/journal/preview/status").length;
+      const dates = $("#runner-journal-date-order");
+      const counts = $("#runner-journal-counts");
+      assert.equal($("#runner-journal-date-choice").hidden, false);
+      assert.equal(dates.value, "day_first");
+      assert.match(counts.textContent, /Last date: 2020-04-03/u);
+      dates.value = "month_first";
+      dates.dispatchEvent(new Event("change"));
+      assert.doesNotMatch(counts.textContent, /Last date: 2020-04-03/u);
+      assert.match(counts.textContent, /Dates left out of order: 1/u);
+      guard.assertSafe();
+
+      const beforeChecks = countStatus();
+      assert.equal(typeof readyPreviewPoll, "function", "the ready preview schedules a poll");
+      const poll = readyPreviewPoll;
+      readyPreviewPoll = null;
+      await poll();
+      assert.equal(countStatus(), beforeChecks + 1, "the poll checks the live preview route");
+      assert.equal(typeof readyPreviewPoll, "function", "a successful status check schedules the next poll");
+      assert.equal($("#runner-journal-preview").hidden, false);
+      const beforeFocus = pollsScheduled;
+      dom.window.dispatchEvent(new Event("focus"));
+      await waitFor(() => assert.equal(countStatus(), beforeChecks + 2, "focus checks the live preview route"));
+      await waitFor(() => assert.equal(pollsScheduled, beforeFocus + 1, "focus confirms the ready preview is still active"));
+      assert.equal($("#runner-journal-preview").hidden, false);
+      await waitFor(async () => assert.deepEqual(await fileDigests(home), beforePreview, "date-order changes and status checks left no journal data on disk"));
+    }
     $("#runner-journal-cancel").click();
     await waitFor(() => assert.ok($("#runner-journal-preview").hidden));
   }
@@ -343,17 +389,61 @@ test("A sealed import persists no planted plaintext or unkeyed content fingerpri
   assert.ok(importedObjects > 0, "scanned the imported journal's encrypted object files");
 });
 
-test("The final sealed-copy list rename rechecks the consent ticket after staging and syncing its replacement", { timeout: 15_000 }, async (t) => {
-  const { fixture, sealed } = await sealedSetup(t);
-  const listPath = runnerClientsPath(fixture.home);
-  // Suppress notifications for this injection so the preceding upload watcher
-  // cannot catch the changed consent in place of the final rename check.
+// Suppress notifications so these faults are detected by the writer at the
+// mutation boundary, without help from the earlier upload watcher.
+function suspendConsentWatch(t, home) {
   const watch = nodeFs.watch.bind(nodeFs);
   t.mock.method(nodeFs, "watch", (file, ...args) => {
-    if (file !== fixture.home) return watch(file, ...args);
+    if (file !== home) return watch(file, ...args);
     return Object.assign(new EventEmitter(), { close() {} });
   });
   syncBuiltinESMExports();
+}
+
+test("A sealed upload with a stale ticket preserves the receipt and attempt at the invalidation step", { timeout: 15_000 }, async (t) => {
+  const { fixture, sealed } = await sealedSetup(t);
+  const folder = clientJournalFolder(fixture.home, fixture.clientCaseId);
+  const receiptPath = path.join(folder, COLD_TEST_RECEIPT_FILE);
+  const attemptPath = path.join(folder, COLD_TEST_ATTEMPT_FILE);
+  const receipt = '{"synthetic":"prior receipt"}';
+  const attempt = '{"synthetic":"prior attempt"}';
+  await Promise.all([fs.writeFile(receiptPath, receipt, { mode: 0o600 }), fs.writeFile(attemptPath, attempt, { mode: 0o600 })]);
+  suspendConsentWatch(t, fixture.home);
+
+  const listPath = runnerClientsPath(fixture.home);
+  const rename = fs.rename.bind(fs);
+  let withdrawalStamp;
+  t.mock.method(fs, "rename", async (from, to) => {
+    await rename(from, to);
+    if (to !== listPath || withdrawalStamp) return;
+    const list = await readRunnerClients(fixture.home);
+    const { journal } = list.clients[0];
+    if (!journal.source_sha256 || journal.corpus_id) return;
+    // The reservation has landed. Model a changed list precisely before the
+    // following deletion of the receipt and attempt.
+    withdrawalStamp = new Date().toISOString();
+    journal.consent.withdrawn_at = withdrawalStamp;
+    const withdrawal = `${listPath}.injected-withdrawal`;
+    await fs.writeFile(withdrawal, JSON.stringify(list), { mode: 0o600 });
+    await rename(withdrawal, listPath);
+  });
+
+  const response = await fixture.uploadSealed(sealed);
+  assert.ok(withdrawalStamp, "injected a withdrawal after the source reservation was made");
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).code, "RUNNER_JOURNAL_CONSENT");
+  assert.equal(await fs.readFile(receiptPath, "utf8"), receipt, "the old ticket cannot invalidate the receipt");
+  assert.equal(await fs.readFile(attemptPath, "utf8"), attempt, "the old ticket cannot invalidate the attempt");
+  const { journal } = (await readRunnerClients(fixture.home)).clients[0];
+  assert.equal(journal.corpus_id, null);
+  assert.equal(journal.source_sha256, undefined, "the failed import rolled back its reservation");
+  assert.equal(journal.consent.withdrawn_at, withdrawalStamp);
+});
+
+test("The final sealed-copy list rename rechecks the consent ticket after staging and syncing its replacement", { timeout: 15_000 }, async (t) => {
+  const { fixture, sealed } = await sealedSetup(t);
+  const listPath = runnerClientsPath(fixture.home);
+  suspendConsentWatch(t, fixture.home);
   const open = fs.open.bind(fs);
   const rename = fs.rename.bind(fs);
   let stagedPublication;

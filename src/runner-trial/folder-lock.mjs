@@ -46,7 +46,7 @@ async function holderState(lock) {
   catch (probe) { return probe?.code === "ESRCH" ? "ended" : "held"; }
 }
 
-export async function acquireTrialFolderLock(home, { pid = process.pid, waitMs = 0, retryMs = 15, signal } = {}) {
+export async function acquireTrialFolderLock(home, { pid = process.pid, waitMs = 0, retryMs = 15, signal, onReleaseFailure } = {}) {
   const lock = path.join(home, TRIAL_FOLDER_LOCK_FILE);
   const token = randomUUID();
   const deadline = Date.now() + Math.max(0, waitMs);
@@ -66,7 +66,13 @@ export async function acquireTrialFolderLock(home, { pid = process.pid, waitMs =
   // Only the file this call created is removed, known by its identity (device and inode) while it's still open (so no other file can
   // have the same): a first write that failed (an empty file after a full disk) doesn't leave the lock behind, and another holder's
   // lock is never touched (Codex's review 5).
-  const created = await handle.stat();
+  let created;
+  try { created = await handle.stat(); }
+  catch (error) {
+    await handle.close().catch(() => {});
+    onReleaseFailure?.();
+    throw error;
+  }
   const remove = async () => {
     try {
       const there = await lstatOrNull(lock);
@@ -80,7 +86,7 @@ export async function acquireTrialFolderLock(home, { pid = process.pid, waitMs =
     await handle.sync();
   } catch (error) {
     // What stopped it is what's told.
-    await remove().catch(() => {});
+    await remove().catch(() => onReleaseFailure?.());
     throw error;
   }
   let released = false;
@@ -103,8 +109,8 @@ export function folderLockLeftNotice(error) {
 
 // An operation under the lock. What stopped the operation is what's told, whether or not the lock could be let go (releaseAfterFailure);
 // after one that finished, a lock that couldn't be is told as one left behind.
-export async function withTrialFolderLock(home, operation, options = {}) {
-  const held = await acquireTrialFolderLock(home, options);
+export async function withTrialFolderLock(home, operation, { acquire = acquireTrialFolderLock, ...options } = {}) {
+  const held = await acquire(home, options);
   let result;
   try {
     options.signal?.throwIfAborted();
@@ -115,4 +121,41 @@ export async function withTrialFolderLock(home, operation, options = {}) {
   }
   try { await held.release(); } catch { throw lockLeft(path.join(home, TRIAL_FOLDER_LOCK_FILE)); }
   return result;
+}
+
+// The server shares this across both listeners, journal work, replies and
+// Delete. Track from the first wait through release, including failure paths.
+export function createTrialFolderLockTracker() {
+  const pending = new Set();
+  let draining = false;
+  let failure = null;
+  async function acquire(home, options) {
+    if (draining) throw new RuntimeError("The runner is restarting or stopping.", { code: "RUNNER_CLOSING" });
+    const { promise, resolve } = Promise.withResolvers();
+    pending.add(promise);
+    const settle = () => { pending.delete(promise); resolve(); };
+    const releaseFailed = () => { failure ??= lockLeft(path.join(home, TRIAL_FOLDER_LOCK_FILE)); };
+    try {
+      const held = await acquireTrialFolderLock(home, { ...options, onReleaseFailure: releaseFailed });
+      let release;
+      return Object.freeze({
+        release() {
+          release ??= held.release().catch((error) => { releaseFailed(); throw error; }).finally(settle);
+          return release;
+        }
+      });
+    } catch (error) {
+      settle();
+      throw error;
+    }
+  }
+  return Object.freeze({
+    acquire,
+    withLock: (home, operation, options) => withTrialFolderLock(home, operation, { ...options, acquire }),
+    async drain() {
+      draining = true;
+      await Promise.all(pending);
+      if (failure) throw failure;
+    }
+  });
 }

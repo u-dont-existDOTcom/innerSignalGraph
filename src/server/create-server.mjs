@@ -45,10 +45,8 @@ import { runnerLogFromRecord } from "../runner-trial/run-log.mjs";
 import { runnerTurnDetailsFromRecord } from "../runner-trial/turn-details.mjs";
 import { runnerArrangement } from "../runner-trial/settings.mjs";
 import { RUNNER_TRIAL_CASE_ID_PATTERN, RUNNER_TRIAL_CASE_ID_SETTING } from "../runner-trial/switch.mjs";
-import { createJournalAccess } from "../runner-trial/journal-access.mjs";
 import { runnerCasesView } from "../runner-trial/clients.mjs";
-import { COLD_TEST_RULE } from "../runner-trial/cold-test-rule.mjs";
-import { runnerTrialDirectory } from "../runner-trial/released-rules.mjs";
+import { JOURNAL_FOLDER_LOCK_LEFT_WORDS } from "../runner-trial/journal-work-status.mjs";
 import { isRunnerLauncherLink } from "../runner-trial/launcher-link.mjs";
 import { isRunnerWorkGate } from "../runner-trial/work-gate.mjs";
 import { FEEDBACK_PAGE_URL } from "../feedback/address.mjs";
@@ -251,6 +249,7 @@ const RUNNER_STATUS = Object.freeze({
   RUNNER_CLOSING: 503,
   RUNNER_CASE_UNKNOWN: 404,
   RUNNER_FOLDER_BUSY: 503,
+  RUNNER_FOLDER_LOCK_LEFT: 503,
   RUNNER_TRIAL_NOT_READY: 409,
   RUNNER_CLIENTS_FULL: 409,
   RUNNER_CLIENT_LABEL_TAKEN: 409,
@@ -322,7 +321,8 @@ function failureResponse(error) {
   return {
     status,
     body: {
-      error: privateFailure ? "InnerSignal could not safely complete this request." : error?.message,
+      error: privateFailure ? "InnerSignal could not safely complete this request."
+        : code === "RUNNER_FOLDER_LOCK_LEFT" ? JOURNAL_FOLDER_LOCK_LEFT_WORDS : error?.message,
       code,
       ...reasons
     }
@@ -833,23 +833,9 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           // Who the page's conversations can be with (design, point 3): the owner's own case and each client's, with their labels,
           // read from the client list now, for this page on this computer only. A client added since the start has no grant yet.
           res.setHeader("Cache-Control", "no-store");
-          const trialDir = runnerTrialDirectory(config);
-          const journal = trialDir ? createJournalAccess({ trialDir }) : null;
-          const granted = [...privateCaseAuthContexts.keys()];
-          const view = (clients, passed) => runnerCasesView({ ownCaseId: runnerCaseId, clients, grantedCaseIds: granted, receiptsFor: (caseId) => passed.has(caseId) });
-          if (!journal) return send(res, 200, view([], new Set()));
-          return journal.lock(async () => {
-            const { clients } = await journal.clientList();
-            const passed = new Set();
-            for (const client of clients) {
-              if (!granted.includes(client.case_id) || client.journal.corpus_id === null) continue;
-              const ticket = await journal.admit(client.case_id, { optional: true }).catch(() => null);
-              const receipt = await ticket?.readColdTestReceipt().catch(() => null);
-              // A receipt naming another rule or copy does not open the journal.
-              if (receipt?.rule === COLD_TEST_RULE.version && receipt.corpus_id === client.journal.corpus_id) passed.add(client.case_id);
-            }
-            return send(res, 200, view(clients, passed));
-          });
+          const steps = automaticPrivateTherapy.journalSteps;
+          if (!steps) return send(res, 200, runnerCasesView({ ownCaseId: runnerCaseId, clients: [], grantedCaseIds: [] }));
+          return await steps.conversationCases((view) => send(res, 200, view));
         }
         if (url.pathname === "/v1/runner/people") {
           // The People tab (design of 26 Nov 2026, section 2): "You" and each client on the list, with their labels and consents, for

@@ -30,6 +30,8 @@ import {
 import { JOURNAL_PREVIEW_TTL_MS, JOURNAL_UPLOAD_LIMIT } from "../src/runner-trial/journal-previews.mjs";
 import { createStoredZip } from "../src/core/zip.mjs";
 import { exportJournalCopy, journalCopyCorpusId, openJournalCopy } from "../src/journal-import/journal-copy.mjs";
+import { inventoryJournalUpload } from "../src/journal-import/journal-upload.mjs";
+import { parseSourceFile } from "../src/journal-import/parsers/index.mjs";
 import { hasSealedJournalCopyPrefix, MAX_SEALED_BYTES } from "../src/journal-import/sealed-copy-format.mjs";
 import { JOURNAL_GRAPH_CONTRACT } from "../src/journal-import/contracts.mjs";
 import { persistInventedJournal, inventedPages, inventedParagraphs } from "./helpers/invented-journal.mjs";
@@ -56,15 +58,20 @@ const CASE_B = "case-22222222-2222-4222-8222-222222222222";
 const OWN = "case-33333333-3333-4333-8333-333333333333";
 
 const trialsOf = new WeakMap();
-async function tempDir(t, label) {
+async function tempDir(t, label, { expectedShutdownError } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), `inner-signal-${label}-`));
   trialsOf.set(t, trialsOf.get(t) ?? []);
   t.after(async () => {
-    await Promise.all(trialsOf.get(t).map(async (trial) => {
-      await trial.controller.shutdown();
-      await trial.flushLogs();
-    }));
-    await fs.rm(dir, { recursive: true, force: true });
+    try {
+      await Promise.all(trialsOf.get(t).map(async (trial) => {
+        const shutdown = trial.controller.shutdown();
+        if (expectedShutdownError) await assert.rejects(shutdown, { code: expectedShutdownError });
+        else await shutdown;
+        await trial.flushLogs();
+      }));
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
   return dir;
 }
@@ -72,8 +79,9 @@ const unwanted = () => { throw new Error("No worker may be called here."); };
 const noWorkers = () => ({ call: unwanted });
 
 // A trial folder made the start script's way, with its clients, and the trial's controller and server over its real vault.
-async function trialServer(t, { labels = [LABEL, "Synthetic client two"], launcher = null, wrapStepAccess = (service) => service, parseFile } = {}) {
-  const home = await tempDir(t, "runner-steps");
+async function trialServer(t, { labels = [LABEL, "Synthetic client two"], launcher = null, wrapStepAccess = (service) => service, parseFile,
+  expectedShutdownError } = {}) {
+  const home = await tempDir(t, "runner-steps", { expectedShutdownError });
   await prepareTrialFolder({ home, provider: "codex" });
   for (const label of labels) await addClient({ home, label, now: () => new Date(T0) });
   const prepared = await prepareTrialFolder({ home, provider: "codex" });
@@ -286,18 +294,26 @@ test("restart drops ready previews at acceptance and still accepts withdrawal", 
   const s = await trialServer(t, { launcher: { ask: async (action) => launched.push(action) } });
   const [caseId] = s.clientCases;
   await setWords(s.home, stampConsent(2));
-  const steps = s.trial.journalSteps;
-  const ticket = steps.admit(caseId);
-  const preview = await upload(s.base, caseId, "text", inventedText);
-  assert.equal(preview.status, 200);
-  const { previewId } = await preview.json();
-  assert.equal(steps.getPreview(ticket, previewId).previewId, previewId);
-  assert.equal((await post(s.base, "/v1/runner/restart", { confirmed: true })).status, 202);
-  assert.deepEqual(launched, ["restart"]);
-  assert.throws(() => steps.getPreview(ticket, previewId), { code: "RUNNER_JOURNAL_PREVIEW_GONE" });
-  assert.equal((await upload(s.base, caseId, "text", inventedText)).status, 503);
-  assert.equal((await post(s.base, "/v1/runner/consent", { caseId, action: "withdraw", parts: ["journal"] })).status, 200);
-  assert.equal(journalConsentCurrent((await readRunnerClients(s.home)).clients[0]), false);
+  let watcherClosed = false;
+  const watcher = t.mock.method(fsSync.default, "watch", () => ({ close() { watcherClosed = true; }, on() {} }));
+  syncBuiltinESMExports();
+  try {
+    const preview = await upload(s.base, caseId, "text", inventedText);
+    assert.equal(preview.status, 200);
+    const { previewId } = await preview.json();
+    assert.deepEqual((await post(s.base, previewStatusRoute, { caseId, previewId })).json, { active: true });
+    assert.equal(watcherClosed, false);
+    assert.equal((await post(s.base, "/v1/runner/restart", { confirmed: true })).status, 202);
+    assert.deepEqual(launched, ["restart"]);
+    assert.equal(watcherClosed, true, "restart drops the ready slot and closes its watcher");
+    assert.equal((await post(s.base, previewStatusRoute, { caseId, previewId })).status, 503);
+    assert.equal((await upload(s.base, caseId, "text", inventedText)).status, 503);
+    assert.equal((await post(s.base, "/v1/runner/consent", { caseId, action: "withdraw", parts: ["journal"] })).status, 200);
+    assert.equal(journalConsentCurrent((await readRunnerClients(s.home)).clients[0]), false);
+  } finally {
+    watcher.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("Add a client from the page shares the command's function: the keys first, then the list; the label goes into the list alone, and the client is ready after a restart", async (t) => {
@@ -734,10 +750,9 @@ test("Add more matches an unchanged entry cut inside a word across stored readin
   const s = await trialServer(t);
   const [caseId] = s.clientCases;
   await setWords(s.home, stampConsent(2));
-  const original = `January 1, 2020\n\n${"pé".repeat(2_000)}.\n\n`;
-  const first = await (await upload(s.base, caseId, "text", Buffer.from(original))).json();
-  const steps = s.trial.journalSteps;
-  const pages = steps.getPreview(steps.admit(caseId), first.previewId).readings.month_first;
+  const original = Buffer.from(`January 1, 2020\n\n${"pé".repeat(2_000)}.\n\n`);
+  const { readings } = await inventoryJournalUpload(await parseSourceFile({ inputBytes: original, format: "text" }));
+  const pages = readings.month_first;
   assert.ok(pages.length > 1);
   assert.match(pages[0].text, /[pé]$/u);
   assert.match(pages[1].text, /^[pé]/u);
@@ -754,9 +769,9 @@ test("Add more matches an unchanged entry cut inside a word across stored readin
   const result = await updated.json();
   for (const order of ["month_first", "day_first"]) {
     assert.deepEqual(result.dateOrders[order].addMore, { existingEntries: 1, newEntries: 1, earlyEntries: 0 });
-    assert.deepEqual(steps.getPreview(steps.admit(caseId), result.previewId).readings[order].map((page) => page.text), [added]);
+    assert.equal(result.dateOrders[order].reading.pages, 1);
   }
-  steps.dropPreview(caseId);
+  assert.deepEqual((await post(s.base, cancelRoute, { caseId, previewId: result.previewId })).json, { cancelled: true });
 });
 
 async function sealedFor(t, trial, caseId, paragraphs) {
@@ -968,12 +983,10 @@ for (const [mode, loseResponse] of [
     const [caseId] = s.clientCases;
     await setWords(s.home, stampConsent(2));
     const steps = s.trial.journalSteps;
-    const ticket = steps.admit(caseId);
     let previewId;
     await assert.rejects(upload(s.base, caseId, "text", inventedText, {}, {
       beforeResponseEnd(req, res, text) {
         previewId = JSON.parse(text).previewId;
-        assert.equal(steps.getPreview(ticket, previewId).previewId, previewId);
         if (mode === "synchronous write failure") loseResponse(req, res);
         else setImmediate(() => {
           loseResponse(req, res);
@@ -983,12 +996,12 @@ for (const [mode, loseResponse] of [
       }
     }), /Synthetic response loss/u);
     assert.ok(previewId);
-    assert.throws(() => steps.getPreview(ticket, previewId), { code: "RUNNER_JOURNAL_PREVIEW_GONE" });
+    await assert.rejects(steps.previewStatus({ caseId, previewId }), { code: "RUNNER_JOURNAL_PREVIEW_GONE" });
     assert.equal((await upload(s.base, caseId, "text", inventedText)).status, 200);
   });
 }
 
-test("a text preview writes no journal material, shows only counts, dates and opaque id, picks the ordered dates, and keeps BOM and text only in memory", async (t) => {
+test("a BOM-prefixed text preview writes no journal material, shows only counts, dates and opaque id and picks the ordered dates", async (t) => {
   const s = await trialServer(t);
   const [a] = s.clientCases;
   await setWords(s.home, stampConsent(2));
@@ -1052,10 +1065,7 @@ test("a text preview writes no journal material, shows only counts, dates and op
     ["2020-03-20", "2020-04-03", 4, 2, 2, 1, 0, 1]);
   assert.deepEqual(day.reading, { pages: 2, unreadablePages: 0, heldBackPages: 0, calls: 3, minimumSeconds: 90, maximumSeconds: 270 });
   assert.match(result.previewId, /^[0-9a-f]{64}$/u);
-  const steps = s.trial.journalSteps;
-  const internal = steps.getPreview(steps.admit(a), result.previewId);
-  assert.equal(internal.readings.day_first.map(({ text }) => text).join("\n\n"), inventedText.toString("utf8"));
-  assert.deepEqual(Object.keys(internal).sort(), ["previewId", "readings"]);
+  assert.deepEqual(await s.trial.journalSteps.previewStatus({ caseId: a, previewId: result.previewId }), { active: true });
   assert.equal((await readRunnerClients(s.home)).clients[0].journal.corpus_id, null);
   await s.trial.flushLogs();
   assert.doesNotMatch(JSON.stringify([result, consoleLines, await fs.readdir(s.home, { recursive: true })]), new RegExp(PLANTED, "u"));
@@ -1066,41 +1076,82 @@ test("preview slot and HTTP response publication hold the withdrawal lock", asyn
   const [caseId] = s.clientCases;
   await setWords(s.home, stampConsent(2));
   const steps = s.trial.journalSteps;
-  const ticket = steps.admit(caseId);
   const lockPath = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
   const response = await upload(s.base, caseId, "text", inventedText, {}, {
     beforeResponseEnd(_req, _res, text) {
       const { previewId } = JSON.parse(text);
       assert.ok(previewId);
-      assert.equal(steps.getPreview(ticket, previewId).previewId, previewId);
       assert.match(fsSync.readFileSync(lockPath, "utf8"), /^\d+ [\da-f-]{36}\n$/u);
     }
   });
   assert.equal(response.status, 200);
+  const { previewId } = await response.json();
+  assert.deepEqual(await steps.previewStatus({ caseId, previewId }), { active: true });
+});
+
+test("a file preview queued for publication cannot use consent confirmed while it waits", async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const reachedPublication = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let queued = 0;
+  let published = false;
+  let watcherClosed = false;
+  const watcher = t.mock.method(fsSync.default, "watch", () => ({ close() { watcherClosed = true; }, on() {} }));
+  syncBuiltinESMExports();
+  const steps = createRunnerJournalSteps({ trialDir: s.home, grantedCaseIds: [caseId],
+    async inCaseQueue(_id, operation) {
+      if (++queued === 2) {
+        reachedPublication.resolve();
+        await release.promise;
+      }
+      return operation();
+    }
+  });
+  try {
+    const pending = steps.preview({ caseId, kind: "text", readBytes: async () => inventedText,
+      publish: () => { published = true; } });
+    const rejected = assert.rejects(pending, { code: "RUNNER_JOURNAL_CONSENT" });
+    await Promise.race([reachedPublication.promise, pending]);
+    await commandConsent(s.home, "withdraw");
+    await commandConsent(s.home, "confirm");
+    assert.equal(watcherClosed, false, "the simulated watcher did not see the consent changes");
+    release.resolve();
+    await rejected;
+    assert.equal(published, false);
+    assert.equal(watcherClosed, true);
+  } finally {
+    release.resolve();
+    await steps.shutdown();
+    watcher.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("preview status uses the original consent after a terminal withdrawal and reconfirmation even when the file watcher misses both", async (t) => {
   const s = await trialServer(t);
   const [caseId, other] = s.clientCases;
   await setWords(s.home, stampConsent(2), stampConsent(2));
-  const silentWatch = t.mock.method(fsSync.default, "watch", () => ({ close() {}, on() {} }));
+  let watcherClosed = false;
+  const silentWatch = t.mock.method(fsSync.default, "watch", () => ({ close() { watcherClosed = true; }, on() {} }));
   syncBuiltinESMExports();
   try {
     const response = await upload(s.base, caseId, "text", inventedText);
     assert.equal(response.status, 200);
     const { previewId } = await response.json();
-    const stepTicket = s.trial.journalSteps.admit(caseId);
     assert.deepEqual((await post(s.base, previewStatusRoute, { caseId, previewId })).json, { active: true });
     assert.equal((await post(s.base, previewStatusRoute, { caseId: other, previewId })).status, 404);
     assert.equal((await post(s.base, previewStatusRoute, { caseId, previewId }, { authorization: "Bearer test" })).status, 403);
     assert.equal((await post(s.base, previewStatusRoute, { caseId, previewId }, { origin: "https://example.invalid" })).status, 403);
     await commandConsent(s.home, "withdraw");
     await commandConsent(s.home, "confirm");
-    assert.ok(s.trial.journalSteps.getPreview(stepTicket, previewId), "the watcher did not clear the preview");
+    assert.equal(watcherClosed, false, "the watcher did not clear the preview");
+    assert.equal("getPreview" in s.trial.journalSteps, false, "there is no raw preview-reading API");
     const stale = await post(s.base, previewStatusRoute, { caseId, previewId });
     assert.equal(stale.status, 404);
     assert.equal(stale.json.code, "RUNNER_JOURNAL_PREVIEW_GONE");
-    assert.throws(() => s.trial.journalSteps.getPreview(stepTicket, previewId), { code: "RUNNER_JOURNAL_PREVIEW_GONE" });
+    assert.equal(watcherClosed, true, "status invalidation dropped the preview");
   } finally {
     silentWatch.mock.restore();
     syncBuiltinESMExports();
@@ -1160,7 +1211,6 @@ test("previews are case-bound, replaceable, limited to three, expire at fifteen 
   const cases = s.clientCases;
   await setWords(s.home, ...cases.map(() => stampConsent(2)));
   let clock = Date.parse(T0);
-  const { parseSourceFile } = await import("../src/journal-import/parsers/index.mjs");
   const signals = new Map();
   let latestSignal;
   const timers = [];
@@ -1204,24 +1254,24 @@ test("previews are case-bound, replaceable, limited to three, expire at fifteen 
   assert.equal(firstSignal.aborted, true);
   assert.ok(cleared.has(timers[0].timer), "the replaced preview's expiry timer was cleared");
   assert.equal(firstSlot.preview, null, "the replaced slot no longer retains the reading bytes");
-  assert.throws(() => steps.getPreview(steps.admit(a), first.previewId), gone);
+  await assert.rejects(steps.previewStatus({ caseId: a, previewId: first.previewId }), gone);
   const bPreview = await add(b);
   await add(c);
   await assert.rejects(add(d), { code: "RUNNER_JOURNAL_PREVIEWS_FULL" });
-  assert.throws(() => freshService().getPreview(steps.admit(a), replaced.previewId), gone);
+  await assert.rejects(freshService().previewStatus({ caseId: a, previewId: replaced.previewId }), gone);
   assert.deepEqual(await steps.cancel({ caseId: b, previewId: bPreview.previewId }), { cancelled: true });
-  assert.throws(() => steps.getPreview(steps.admit(b), bPreview.previewId), gone);
+  await assert.rejects(steps.previewStatus({ caseId: b, previewId: bPreview.previewId }), gone);
   const dPreview = await add(d);
   const release = await steps.stopForDeletion(d);
   assert.throws(() => steps.admit(d), { code: "RUNNER_JOURNAL_CASE_DELETING" });
   release();
-  assert.throws(() => steps.getPreview(steps.admit(d), dPreview.previewId), gone);
+  await assert.rejects(steps.previewStatus({ caseId: d, previewId: dPreview.previewId }), gone);
   clock += JOURNAL_PREVIEW_TTL_MS - 1;
-  assert.equal(steps.getPreview(steps.admit(a), replaced.previewId).previewId, replaced.previewId);
+  assert.deepEqual(await steps.previewStatus({ caseId: a, previewId: replaced.previewId }), { active: true });
   clock += 1;
   for (const { callback, timer } of timers) { clearTimeout(timer); callback(); }
   assert.equal(signals.get(a).aborted, true, "the timer drops the idle preview before any lookup");
-  assert.throws(() => steps.getPreview(steps.admit(a), replaced.previewId), gone);
+  await assert.rejects(steps.previewStatus({ caseId: a, previewId: replaced.previewId }), gone);
   assert.ok((await add(d)).previewId);
   steps.dropPreview(d);
 });
@@ -1703,7 +1753,8 @@ test("a named sealed copy returns only a fixed acknowledgment after withdrawal a
 
 for (const warning of ["list_not_synced", "lock_left"]) {
   test(`a named sealed copy stays kept after ${warning} and the page explains what to do`, { timeout: 15_000 }, async (t) => {
-    const { s, caseId, bytes, corpusId, directory } = await pendingSealedCopy(t);
+    const expectedShutdownError = warning === "lock_left" ? "RUNNER_FOLDER_LOCK_LEFT" : undefined;
+    const { s, caseId, bytes, corpusId, directory } = await pendingSealedCopy(t, { expectedShutdownError });
     const named = async () => (await readRunnerClients(s.home)).clients[0].journal.corpus_id === corpusId;
     const open = fs.open.bind(fs);
     const rm = fs.rm.bind(fs);

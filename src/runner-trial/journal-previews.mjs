@@ -322,9 +322,8 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
         const heldBack = await consent.readReadingHeldBack();
         const base = basis && await consent.readUploadBase({ ...access(ticket, "preview", guard), corpusId: basis, check: guard });
         guard();
-        const [{ inventoryJournalUpload }, { COLD_QUESTIONS_TOOL }] = await Promise.all([
-          import("../journal-import/journal-upload.mjs"), import("./cold-questions.mjs")
-        ]);
+        const { inventoryJournalUpload } = await import("../journal-import/journal-upload.mjs");
+        const { COLD_QUESTIONS_TOOL } = await import("./cold-questions.mjs");
         guard();
         const inventoryFor = (holdCandidates) => inventoryJournalUpload(parsed, { base, heldBack, holdCandidates, questionFloor: COLD_QUESTIONS_TOOL.floor, check: guard });
         const inventory = heldBack.size ? await consent.withFingerprintKey((key) =>
@@ -372,8 +371,6 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
     if (typeof previewId !== "string" || !PREVIEW_ID.test(previewId) || slot?.preview?.previewId !== previewId) throw gone();
     return slot;
   }
-
-  const getPreview = (ticket, previewId) => getPreviewSlot(ticket, previewId).preview;
 
   async function previewStatus({ caseId, previewId }, publish = (status) => status) {
     const ticket = admit(caseId);
@@ -426,5 +423,5 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
     });
   }
 
-  return { preview, previewStatus, getPreview, cancel, copyKey, discardPreview, dropPreview: drop, dropAllPreviews: () => { for (const caseId of slots.keys()) drop(caseId); } };
+  return { preview, previewStatus, cancel, copyKey, discardPreview, dropPreview: drop, dropAllPreviews: () => { for (const caseId of slots.keys()) drop(caseId); } };
 }

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
+import { withPrivateCaseWriteGuard } from "../storage/private-case-store.mjs";
 import { diffCaseStates, mergeRuntimeSnapshotIntoCaseState } from "../case-state/longitudinal-state.mjs";
 import { buildTrajectoryDigest } from "../case-state/trajectory-digest.mjs";
 import {
@@ -225,8 +226,13 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     const admission = replyConsent.getStore();
     return admission?.caseId === caseId ? admission.ticket : null;
   };
+  const checkReplyDeletion = (caseId) => {
+    const admission = replyConsent.getStore();
+    if (admission?.caseId === caseId) admission.checkDeletion?.();
+  };
 
   async function commitReply(caseId, operation, usesJournal = false) {
+    checkReplyDeletion(caseId);
     if (!(usesJournal || journalCases.has(caseId))) return operation();
     const ticket = journalTicket(caseId);
     if (!ticket) throw gateClosed();
@@ -237,16 +243,32 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     });
   }
 
-  async function checkStoredReplyConsent(caseId, turn, { record = null, required = false } = {}) {
+  async function checkStoredReplyConsent(caseId, turn, { record = null, completed = null, required = false } = {}) {
     const snapshots = (record?.response_evidence_snapshots ?? []).filter((snapshot) =>
       snapshot.owner?.kind === "runtime_turn" && snapshot.owner.runtime_turn_id === turn.id);
+    const events = turn.events ?? [];
+    const revisionOf = (event) => event?.details?.journal_consent_revision;
     const caseUsedJournal = journalCases.has(caseId) || caseReadJournal(record);
+    if (caseUsedJournal) journalCases.add(caseId);
     if (snapshots.some((snapshot) => !snapshot.journal_consent_revision && (
       holdsQuotation(snapshot.source_items) || (caseUsedJournal && !snapshotOfConversationAlone(snapshot))
     ))) throw gateClosed();
+    if (caseUsedJournal && completed && !revisionOf(completed)) throw gateClosed();
+    if (caseUsedJournal && record && turn.current_candidate_id) {
+      const candidate = record.candidate_responses.find((entry) => entry.id === turn.current_candidate_id);
+      const completion = (stage, contextId) => contextId && events.find((event) => event.event_type === "INVOCATION_COMPLETED"
+        && event.stage === stage && event.details?.actual_context_id === contextId);
+      // A later checker or repair can have a fresh revision. Only the invocation that produced this draft can vouch for it.
+      if (!candidate || !revisionOf(completion(candidate.parent_candidate_id ? "repair" : "candidate", candidate.producer_context_id))) throw gateClosed();
+      if (["REPAIR_REQUIRED", "RECONSTRUCTING", "APPROVED"].includes(turn.state)) {
+        const audit = candidate.audit_history.at(-1);
+        // The store can produce an exact, word-free blocking audit when dependencies changed. Its epoch is the draft's.
+        if (!audit?.derived_in_code && !revisionOf(completion("audit", audit?.auditor_context_id))) throw gateClosed();
+      }
+    }
     const revisions = new Set([
       ...snapshots.map((snapshot) => snapshot.journal_consent_revision),
-      ...(turn?.events ?? []).map((event) => event.details?.journal_consent_revision)
+      ...events.map(revisionOf)
     ].filter(Boolean));
     if (!revisions.size && !required) return;
     const ticket = journalTicket(caseId);
@@ -257,7 +279,10 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
   const loadRecord = (caseId, authContext) => typeof privateCaseSource.loadPrivateRuntimeCase === "function"
     ? privateCaseSource.loadPrivateRuntimeCase(caseId, authContext)
     : privateCaseSource.loadOrCreate(caseId);
-  const source = (method, args, authContext) => privateCaseSource[method](...args, authContext);
+  const source = (method, args, authContext) => {
+    checkReplyDeletion(args[0]);
+    return privateCaseSource[method](...args, authContext);
+  };
   // A kept plan is deleted 30 days after it was kept, checked whenever the runtime loads the case and when the page loads (the
   // controller's reconcile; design, section 9). Only a case that holds a kept plan has anything to check, so a case that never kept
   // one is read exactly as before; a plan kept while the switch was on is still deleted on time after it is turned off.
@@ -1072,14 +1097,16 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     deliverApproved,
     commitReply,
     journalTicket,
+    checkReplyDeletion,
     checkStoredReplyConsent,
 
-    async withReplyConsent(caseId, operation) {
-      if (!journalGate) return operation();
+    async withReplyConsent(caseId, operation, checkDeletion) {
       // Capture the admission before queueing. A closed consent is also a
       // decision for this invocation, even if consent is confirmed while queued.
-      const ticket = await journalGate.admit(caseId, { optional: true, changed: gateClosed }).catch(() => null);
-      return replyConsent.run({ caseId, ticket }, operation);
+      const ticket = journalGate ? await journalGate.admit(caseId, { optional: true, changed: gateClosed, checkDeletion }).catch(() => null) : null;
+      checkDeletion?.();
+      return replyConsent.run({ caseId, ticket, checkDeletion }, () =>
+        checkDeletion ? withPrivateCaseWriteGuard(caseId, checkDeletion, operation) : operation());
     },
 
     // The trial's "Delete this case": what the runtime remembers of the case goes with it.
@@ -1169,18 +1196,23 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
   }
 
   async function guardReplySend(caseId, responseEvidence, authContext, provider, launch = () => {}) {
-    if (!await journalUsed(caseId, responseEvidence, authContext)) return launch();
+    const used = await journalUsed(caseId, responseEvidence, authContext);
+    checkReplyDeletion(caseId);
+    if (!used) return launch();
     const ticket = journalTicket(caseId);
     if (!ticket) throw gateClosed();
     return ticket.commit(async () => {
       if (!await journalGate.openNow({ caseId, authContext, ticket })) throw gateClosed();
+      checkReplyDeletion(caseId);
       return launch();
     }, { minimumWords: provider === "openai" ? 2 : 1 });
   }
 
   // The check, storage commit and publication are serialized with withdrawal.
   async function publishGated({ caseId, runtimeTurn, record, authContext, publish, refuse, delivering = false }) {
-    if (!await journalUsed(caseId, null, authContext)) return publish();
+    const used = await journalUsed(caseId, null, authContext);
+    checkReplyDeletion(caseId);
+    if (!used) return publish();
     const ticket = journalTicket(caseId);
     if (!ticket) return refuse();
     let publishing = false;
@@ -1188,6 +1220,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
       return await ticket.commit(async () => {
         if (delivering) await checkStoredReplyConsent(caseId, runtimeTurn, { record, required: true });
         if (!await journalGate.openNow({ caseId, authContext, ticket })) throw gateClosed();
+        checkReplyDeletion(caseId);
         publishing = true;
         return publish();
       });

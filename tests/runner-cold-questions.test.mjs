@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { ProviderError } from "../src/core/errors.mjs";
+import { withOpenedRegularFile } from "../src/core/opened-regular-file.mjs";
 import { QUOTE_UNIT_DEFAULTS } from "../src/journal-import/quote-index.mjs";
 import { evidenceWordsShared } from "../src/journal-import/retrieval.mjs";
 import { createPrivateCaseAccessService, PRIVATE_JOURNAL_PURPOSES } from "../src/storage/private-case-access.mjs";
@@ -830,12 +831,14 @@ test("from the copy itself: the passages a reply may quote at the publication te
   const failing = questionWriter({ reply: async (count, request, usual) => (taskOf(request) === "answerable" && (failed += 1) <= 3 ? { items: [] } : usual()) });
   await outcomeOf(run(failing));
   const file = path.join(clientJournalFolder(trialDir, CASE), QUESTIONS_HELD_BACK_FILE);
-  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  const contents = await withOpenedRegularFile(file, (handle, stat) => {
+    assert.equal(stat.mode & 0o777, 0o600);
+    return handle.readFile("utf8");
+  });
   const held = await readQuestionsHeldBack(trialDir, CASE);
   const droppedDigests = [...new Set(failing.packets("answerable")[0].passages.map(({ words }) => passageDigest(words)))];
   const fingerprints = await withJournalFingerprintKey(trialDir, CASE, (key) => droppedDigests.map((digest) => questionsHoldFingerprint(key, digest)));
   assert.deepEqual([...held].sort(), fingerprints.sort());
-  const contents = await fs.readFile(file, "utf8");
   for (const digest of droppedDigests) assert.equal(contents.includes(digest), false);
   const after = questionWriter();
   assert.equal((await outcomeOf(run(after))).report.passages.held_back, 15);

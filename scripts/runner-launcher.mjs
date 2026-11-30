@@ -26,6 +26,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { RUNNER_CLAUDE_CONFIG_DIR } from "../src/runner-trial/switch.mjs";
 import { TrialFolderLockError, acquireTrialFolderLock, folderLockLeftNotice, releaseAfterFailure } from "../src/runner-trial/folder-lock.mjs";
+import { JOURNAL_FOLDER_LOCK_LEFT_EXIT, JOURNAL_FOLDER_LOCK_LEFT_WORDS } from "../src/runner-trial/journal-work-status.mjs";
 import { readLauncherMessage } from "../src/runner-trial/launcher-link.mjs";
 import { COMMAND_LOCK_WAIT_MS, DEFAULT_PORT, StartError, checkTrialHome, claudeFolderFor, commandPath, defaultTrialHome, launchTrialServer, nodeForServer, parseArguments, privateFolder, repositoryRoot, workerCommands, writePrivateFile } from "./runner-trial-start.mjs";
 
@@ -432,8 +433,9 @@ export async function runLauncher({ home, settings, log, launch, open, tell, pro
       }
       const end = await stopServer(current);
       if (end.code !== 0) {
-        log.write(`The server exited (${endText(end)}). ${incompleteStop}`);
-        return failed(incompleteStop);
+        const reason = end.code === JOURNAL_FOLDER_LOCK_LEFT_EXIT ? JOURNAL_FOLDER_LOCK_LEFT_WORDS : incompleteStop;
+        log.write(`The server exited (${endText(end)}). ${reason}`);
+        return failed(reason);
       }
       if (event.action === "stop") {
         log.write(`Stopped (${endText(end)}): the icon starts it again.`);

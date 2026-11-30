@@ -234,9 +234,10 @@ export async function importClientJournal({ home, number, sealedPath, lockWaitMs
   const ticket = await access.lock(async () => {
     const { client } = await clientByNumber(resolved, number);
     return access.admit(client.case_id, {
-      changed: (reason) => new StartError(reason === "changed"
-        ? `Client ${number}'s journal consent changed during the import. It stopped.`
-        : `Client ${number} has no confirmed journal consent. Record it before importing this copy. Nothing was changed.`)
+      changed: (reason) => new StartError({
+        changed: `Client ${number}'s journal consent changed during the import. It stopped.`,
+        deleted: `Client ${number}'s case was deleted during the import. It stopped.`
+      }[reason] ?? `Client ${number} has no confirmed journal consent. Record it before importing this copy. Nothing was changed.`)
     });
   });
   const keyPair = await ticket.readCopyKey();

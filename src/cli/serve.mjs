@@ -1,4 +1,4 @@
-import { JOURNAL_SHUTDOWN_INCOMPLETE_WORDS, JOURNAL_WORKER_STILL_RUNNING_WORDS } from "../runner-trial/journal-work-status.mjs";
+import { JOURNAL_FOLDER_LOCK_LEFT_EXIT, JOURNAL_FOLDER_LOCK_LEFT_WORDS, JOURNAL_SHUTDOWN_INCOMPLETE_WORDS, JOURNAL_WORKER_STILL_RUNNING_WORDS } from "../runner-trial/journal-work-status.mjs";
 import { loadConfig } from "../core/config.mjs";
 import { createProviders } from "../providers/factory.mjs";
 import { listenInnerSignalLoopback } from "../server/listen-loopback.mjs";
@@ -18,6 +18,10 @@ const stopServer = () => {
   if (closing) return;
   closing = true;
   void shutdown().then(() => process.exit(0), (error) => {
+    if (error?.code === "RUNNER_FOLDER_LOCK_LEFT") {
+      console.error(JOURNAL_FOLDER_LOCK_LEFT_WORDS);
+      process.exit(JOURNAL_FOLDER_LOCK_LEFT_EXIT);
+    }
     console.error(error?.code === "SUBPROCESS_GROUP_STILL_RUNNING" ? JOURNAL_WORKER_STILL_RUNNING_WORDS : JOURNAL_SHUTDOWN_INCOMPLETE_WORDS);
     process.exit(1);
   });

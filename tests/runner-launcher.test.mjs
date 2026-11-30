@@ -462,6 +462,28 @@ test("Stop and Restart report a failed drain after the server exits 1", { timeou
   }
 });
 
+test("Stop and Restart report the trial-folder lock left by a server that exits 2", { timeout: 10_000 }, async (t) => {
+  for (const action of ["stop", "restart"]) {
+    await t.test(action, async (t) => {
+      const run = await launcherRun(t, {
+        launch: async ({ startLock, onSpawn }) => {
+          const server = fakeServer();
+          onSpawn(server.child);
+          server.child.kill = () => { server.child.end(2); return true; };
+          await startLock.release();
+          return { ...server, released: SYNTHETIC_RULES, ready: { health: { ok: true } } };
+        }
+      });
+      await until(() => run.opened.length === 1, { what: "the page" });
+      run.handles[0].child.emit("message", launcherMessage(action));
+      assert.equal(await run.run, 1);
+      assert.equal(run.launched.length, 1, "the launcher never started a replacement");
+      assert.match(run.told[0], /^The trial-folder lock was left behind\./u);
+      assert.match(run.text(), /The server exited \(exit code 2\)\. The trial-folder lock was left behind\./u);
+    });
+  }
+});
+
 test("a second click while another start holds the trial folder waits for it, then only opens the page", { timeout: 10_000 }, async (t) => {
   // The other start holds the folder's lock (until its server answers, which the second probe sees).
   let lock = null;

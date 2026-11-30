@@ -1,9 +1,10 @@
 import { createSubprocessRegistry } from "../core/subprocess.mjs";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
+import { PRIVATE_CASE_SCOPES } from "../storage/private-case-access.mjs";
 import { loadRunnerRules, runnerTrialDirectory } from "./released-rules.mjs";
 import { RUNNER_LOG_FILE, createRunnerLogWriter, runnerClientLogFile, runnerLogFromRecord } from "./run-log.mjs";
 import { forgetClientCopy, removeClientJournalFolder } from "./clients.mjs";
-import { acquireTrialFolderLock, releaseAfterFailure } from "./folder-lock.mjs";
+import { createTrialFolderLockTracker } from "./folder-lock.mjs";
 import { runnerTurnDetailsFromRecord } from "./turn-details.mjs";
 import { createPrivateTherapyTurnController } from "../supervisor/private-therapy-turn-controller.mjs";
 import { cutRuleParts } from "./rule-parts.mjs";
@@ -11,7 +12,7 @@ import { DEFAULT_RUNNER_SETTINGS, createRunnerTrialRuntime } from "./runtime.mjs
 import { JOURNAL_SEARCH_TIMEOUT_MS, createRunnerJournalGate } from "./journal-gate.mjs";
 import { RUNNER_TRIAL_SETTING, createRunnerWorkerFactory, loadRunnerTrialSettings, runnerArrangement } from "./settings.mjs";
 import { createRunnerWorkGate } from "./work-gate.mjs";
-import { createRunnerJournalSteps } from "./journal-steps.mjs";
+import { createRunnerJournalSteps, createTrackedRunnerJournalAccess } from "./journal-steps.mjs";
 
 // What the server builds when INNER_SIGNAL_RUNNER_TRIAL is on (docs/superpowers/specs/2026-11-21-runner-trial-design.md, sections
 // 8 and 11): the turn controller over the trial's runtime, and the hub that carries the runtime's events to the page's stream.
@@ -108,10 +109,12 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   }
   const trialDirectory = runnerTrialDirectory(config);
   const clientCases = new Set(clientCaseIds);
+  const folderLocks = createTrialFolderLockTracker();
+  const journalAccess = trialDirectory ? createTrackedRunnerJournalAccess(trialDirectory, folderLocks) : null;
   // The gate exists whenever there are clients, so a case that read its journal stops when the gate closes even with response
   // evidence off; the reader is attached only with it on.
   const journalGate = clientCases.size > 0 && trialDirectory && typeof privateCaseSource.inspectJournalCorpus === "function"
-    ? createRunnerJournalGate({ trialDir: trialDirectory, caseAccessService: privateCaseSource })
+    ? createRunnerJournalGate({ trialDir: trialDirectory, caseAccessService: privateCaseSource, access: journalAccess })
     : null;
   const runtime = createRunnerTrialRuntime({
     privateCaseSource,
@@ -159,17 +162,20 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   // has the vault's part alone.
   const deletingSource = Object.create(privateCaseSource, { deletePrivateCase: { value: async (caseId, ...rest) => {
     if (!clientCases.has(caseId) || !trialDirectory) return deleteFromVault(caseId, ...rest);
-    const lock = await acquireTrialFolderLock(trialDirectory, { waitMs: DELETE_LOCK_WAIT_MS });
+    await privateCaseSource.authorizeCase?.(caseId, rest[0], PRIVATE_CASE_SCOPES.WRITE);
     let deleted;
-    try { deleted = await deleteFromVault(caseId, ...rest); } catch (error) {
-      await releaseAfterFailure(lock, trialDirectory, error);
+    const left = [];
+    try {
+      await journalAccess.withDeletion(caseId, async () => {
+        deleted = await deleteFromVault(caseId, ...rest);
+        const keepSource = deleted?.cleanup_left?.includes("VAULT_CLEANUP") === true;
+        await clearOrName(left, "JOURNAL_LIST", () => forgetClientCopy(trialDirectory, caseId, { keepSource }));
+        await clearOrName(left, "JOURNAL_FOLDER", () => removeClientJournalFolder(trialDirectory, caseId));
+      }, { waitMs: DELETE_LOCK_WAIT_MS });
+    } catch (error) {
+      if (deleted && error?.code === "RUNNER_FOLDER_LOCK_LEFT") return withCleanupLeft(deleted, [...left, "FOLDER_LOCK"]);
       throw error;
     }
-    const left = [];
-    const keepSource = deleted?.cleanup_left?.includes("VAULT_CLEANUP") === true;
-    await clearOrName(left, "JOURNAL_LIST", () => forgetClientCopy(trialDirectory, caseId, { keepSource }));
-    await clearOrName(left, "JOURNAL_FOLDER", () => removeClientJournalFolder(trialDirectory, caseId));
-    await clearOrName(left, "FOLDER_LOCK", () => lock.release());
     return withCleanupLeft(deleted, left);
   } } });
   // The runtime retries each worker itself (never after a plan limit, a lapsed sign-in or a refusal), so the controller tries once.
@@ -183,7 +189,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   // The journal steps' service (src/runner-trial/journal-steps.mjs; design of 26 Nov 2026, 4.1): only with the trial's folder, over the
   // case's queue of this controller.
   const journalSteps = trialDirectory ? createRunnerJournalSteps({ trialDir: trialDirectory, ownCaseId: config.runnerTrialCaseId ?? null, grantedCaseIds: [...clientCases],
-    inCaseQueue: controller.inCaseQueue, createStepAccess: createJournalStepAccess, subprocesses,
+    inCaseQueue: controller.inCaseQueue, createStepAccess: createJournalStepAccess, subprocesses, folderLocks, journalAccess,
     isClosing: () => workGate.state() !== "open", runCopy: (operation) => workGate.run("copy", operation) }) : null;
   const logWriters = new Map();
   const logWriterFor = (caseId) => {
@@ -196,7 +202,11 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     const admission = journalSteps?.admit(input.caseId);
     const checkAdmission = admission ? () => journalSteps.check(admission) : undefined;
     return subprocesses.run({ caseId: input.caseId, kind: "reply" }, async () => {
-      try { return await operation({ ...input, checkAdmission }); }
+      try {
+        const result = await operation({ ...input, checkAdmission });
+        checkAdmission?.();
+        return result;
+      }
       finally { logWriterFor(input.caseId).schedule(input.caseId, input.authContext); }
     });
   });
