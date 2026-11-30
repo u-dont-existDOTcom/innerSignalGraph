@@ -22,15 +22,9 @@ function listen(server, port, host) {
   });
 }
 
-function closeServer(server, drained) {
+function closeServer(server) {
   if (!server?.listening) return Promise.resolve();
-  return new Promise((resolve) => {
-    server.close(() => resolve());
-    if (drained) {
-      const disconnect = () => setImmediate(() => server.closeAllConnections());
-      void drained.then(disconnect, disconnect);
-    }
-  });
+  return new Promise((resolve) => server.close(resolve));
 }
 
 /**
@@ -121,15 +115,15 @@ export async function listenInnerSignalLoopback({
     ipv6Available: Boolean(ipv6),
     servers: [ipv4, ...(ipv6 ? [ipv6] : [])],
     close() {
-      closing ??= (async () => {
-        const drained = sharedRunnerTrialEvents ? withinRunnerShutdownDeadline((async () => {
-          const barriers = await Promise.allSettled([sharedPrivateTherapyController?.shutdown?.(), runnerListFolderLocks.drain()]);
-          for (const result of barriers) if (result.status === "rejected") throw result.reason;
-        })()) : sharedPrivateTherapyController?.shutdown?.();
-        const closed = Promise.all([closeServer(ipv4, drained), closeServer(ipv6, drained)]);
-        try { await drained; }
-        finally { await closed; }
-      })();
+      closing ??= withinRunnerShutdownDeadline((async () => {
+        // Stop accepting connections and let both listeners finish active HTTP
+        // requests, including ones the runner's work barriers don't own.
+        const barriers = await Promise.allSettled([
+          closeServer(ipv4), closeServer(ipv6),
+          sharedPrivateTherapyController?.shutdown?.(), runnerListFolderLocks.drain()
+        ]);
+        for (const result of barriers) if (result.status === "rejected") throw result.reason;
+      })());
       return closing;
     }
   };

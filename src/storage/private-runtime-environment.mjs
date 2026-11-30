@@ -2,6 +2,7 @@ import path from "node:path";
 import { readResponseEvidenceSetting } from "../core/on-off-setting.mjs";
 import { RuntimeError } from "../core/errors.mjs";
 import { createPrivateCaseAccessService, loadDevelopmentPrivateCaseProviders } from "./private-case-access.mjs";
+import { sweepPrivateJournalTemporaryObjects } from "./private-journal-corpus.mjs";
 import { acquirePrivateRootWriterLock } from "./shared-case-coordinator.mjs";
 import { RUNNER_TRIAL_CLIENT_TOKENS_SETTING, readRunnerTrialClientTokens } from "../runner-trial/switch.mjs";
 
@@ -24,7 +25,7 @@ function optionalText(value) {
  * always backed by the same encrypted, authorization-first service used by the
  * backend mutation orchestrator. The read-only continuity MCP is not involved.
  */
-export async function loadPrivateRuntimeAccessFromEnvironment(environment = process.env, { responseEvidenceEnforced = readResponseEvidenceSetting(environment) } = {}) {
+export async function loadPrivateRuntimeAccessFromEnvironment(environment = process.env, { responseEvidenceEnforced = readResponseEvidenceSetting(environment), runnerTrialEnabled = false } = {}) {
   const mode = optionalText(environment.INNER_SIGNAL_PRIVATE_RUNTIME_MODE);
   const credentialsPath = optionalText(environment.INNER_SIGNAL_PRIVATE_RUNTIME_CREDENTIALS);
   if (mode && !["development", "hosted"].includes(mode)) {
@@ -72,6 +73,7 @@ export async function loadPrivateRuntimeAccessFromEnvironment(environment = proc
       if (error?.code !== "PRIVATE_ROOT_WRITER_ACTIVE") throw error;
       throw new RuntimeError("Another writer holds this private vault: a one-shot operator, a journal publication or another InnerSignal server. Start this server after it finishes.", { code: "PRIVATE_ROOT_WRITER_ACTIVE" });
     }
+    if (resolvedMode === "development" && runnerTrialEnabled) await sweepPrivateJournalTemporaryObjects(writerLock.rootDir);
     const privateCaseAccessService = createPrivateCaseAccessService({
       rootDir: providers.rootDir,
       heldRootDir: writerLock.rootDir,

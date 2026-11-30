@@ -98,21 +98,22 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
     if ((await deletionState(caseId)).pending) throw refusal("pending");
   }
 
-  // Reconcile can publish already-sent turns even when a client has no
-  // standing journal consent. Its Delete fence is independent of consent.
+  // Case opens and page publication also need the Delete fence for clients
+  // who have no standing journal consent.
   function admitDeletionFence(caseId, checkDeletion) {
     return lock(async () => {
       checkDeletion?.();
       const { generation, pending } = await deletionState(caseId);
       if (pending) throw refusal("pending");
       checkDeletion?.();
-      return (publish) => lock(async () => {
+      const commit = (operation) => lock(async () => {
         checkDeletion?.();
         const current = await deletionState(caseId);
         if (current.pending || current.generation !== generation) throw refusal("deleted");
         checkDeletion?.();
-        return publish();
+        return operation();
       });
+      return { commit, readCase: (operation) => withPrivateCaseReadGuard(caseId, commit, operation) };
     });
   }
 
@@ -179,22 +180,23 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
       withOpenedRegularFile(file, readOpened, { openWithin: (open) => commit(open) }));
 
     function protectStore(store, { signal: stop = signal, beforeCommit = () => {} } = {}) {
-      const publishObject = (publish) => commit(async () => {
+      const writeWithin = (write) => commit(async () => {
         await beforeCommit();
-        return publish();
+        return write();
       }, { signal: stop });
       // Admission and the actual open are one action. The store reads through
       // that handle after release, then takes a fresh ticket hold for each shard.
       const openOptions = { openWithin: (open) => commit(open, { signal: stop }) };
+      const writeOptions = { signal: stop, stage: writeWithin, commit: writeWithin };
       return { ...store,
         readObject: (input) => store.readObject(input, openOptions),
         readJsonObject: (input) => store.readJsonObject(input, openOptions),
         iterateOriginal: (manifest) => store.iterateOriginal(manifest, openOptions),
         reassembleOriginal: (manifest) => store.reassembleOriginal(manifest, openOptions),
-        writeObject: (input) => store.writeObject({ ...input, signal: stop, commit: publishObject }),
-        writeJsonObject: (input) => store.writeJsonObject({ ...input, signal: stop, commit: publishObject }),
-        writeChunkedOriginal: (input) => store.writeChunkedOriginal({ ...input, signal: stop, commit: publishObject }),
-        writeChunkedOriginalStream: (input) => store.writeChunkedOriginalStream({ ...input, signal: stop, commit: publishObject })
+        writeObject: (input) => store.writeObject({ ...input, ...writeOptions }),
+        writeJsonObject: (input) => store.writeJsonObject({ ...input, ...writeOptions }),
+        writeChunkedOriginal: (input) => store.writeChunkedOriginal({ ...input, ...writeOptions }),
+        writeChunkedOriginalStream: (input) => store.writeChunkedOriginalStream({ ...input, ...writeOptions })
       };
     }
 

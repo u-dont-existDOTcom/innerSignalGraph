@@ -971,27 +971,38 @@ approval.
 - The three-second Cancel deadline covers the browser's request to stop an upload, including retries. The upload can still finish
   if the stop request never reaches the runner. A sealed copy named before Cancel remains kept. If the original consent or Delete
   check fails after naming, only a fixed acknowledgment and any known warning may be sent.
-- A protected file read already opened under the lock can finish reading or decrypting that handle after a withdrawal. A parser
-  already handed bytes can finish its current work in memory. The old consent ticket loses authority to open another protected
-  file, hand bytes to another worker, commit journal work or return a new protected result. Delete waits for tracked work to stop
-  before removing the case. A failed drain leaves the pending Delete mark in place.
-- The sealed-upload size limit bounds work on its envelope and authenticated decryption. That work, IPC serialization and parts of
-  the real graph build can briefly delay processing a withdrawal, Delete or Cancel on the server. The sandboxed preflight does the
-  full bundle validation and dry-run build without that delay. A committed withdrawal or Delete still blocks later protected opens
-  and publication, and an accepted Cancel stops the upload at its next protected action.
-- A protected response started under the lock can finish arriving in the browser after withdrawal. A local model worker already
-  handed a packet can continue processing it after withdrawal. The next protected response or worker handoff needs the
-  original ticket to pass again. A withdrawal or different publication can also prevent recording the result of a packet already
-  handed off.
-- If a reply is durably recovered before a withdrawal but the withdrawal wins before that HTTP reconcile sends, that response
-  omits the newly recovered reply. The stored delivery stays in the transcript and can appear in a later reload under the
-  existing rule for delivered replies. This does not start a new model call or deliver a stored draft.
-- Withdrawing journal consent closes the journal gate. A client case that has already used its journal stops as a whole. The named
-  copy stays published and unused until consent is confirmed again or the case is deleted (i77 4a and i75 2a).
-- The existing owner-only Turn Details page can still show an unsent stored draft and checker findings after a withdrawal. Those
-  records can contain journal wording. The Turn Details route checks owner and case access but has no journal-consent check.
-- The existing terminal `--copy-key` command can create or display a client's public recipient key without standing journal
-  consent. The page's key action and both sealed-copy import paths require standing journal consent.
+- Protected reads take their authorization check and file open together under the trial-folder lock. Reading and decrypting
+  an already-open handle can finish after withdrawal or Delete. The next protected open needs a fresh check of the original
+  ticket. For client cases, the tracked page reply and reconcile also check the deletion generation at each case-file open, including the
+  second case read used to compute kept-plan resume status. Delete waits for tracked work to stop before removing the case.
+  A failed drain leaves the pending Delete mark in place.
+- A local upload already admitted can finish intake of bytes or work on bytes already received. The sandboxed parser can finish
+  work it was handed while authorized. Local inventory can continue on parsed bytes. The runner checks the original ticket at
+  parser handoff, before subsequent protected opens and when accepting or publishing a preview. Terminal sealed import can parse
+  its plaintext after releasing the decryption lock, then checks the original ticket again before using the parsed bundle.
+- The size limit bounds work on a sealed envelope. Authenticated decryption, IPC serialization and synchronous work in the server
+  can briefly delay acceptance of withdrawal, Delete or Cancel. The sandboxed preflight performs full bundle validation and a dry
+  graph build before the server reserves a source or writes a corpus. Each encrypted journal object's temporary file is opened
+  under the ticket lock. A write or sync to an already-open temporary file can finish after the lock is released. Renaming it,
+  syncing the directory and verifying the new file share another checked lock hold. Runner startup takes the private vault's
+  writer lock and removes leftover journal-object temporary envelopes, including from withdrawn and deleted cases, without
+  opening their contents. An accepted Cancel stops the upload at its next protected action.
+- The first JSON write or NDJSON final line of a delivered ordinary reply starts under its original consent and Delete checks
+  if the case has read its journal. If withdrawal wins, that request sends a fixed error without the reply or its case state.
+  If withdrawal wins before HTTP reconcile starts sending a newly recovered journal reply, that response omits the recovered
+  reply. A reply already marked delivered in the vault can appear in a later transcript reload under the existing transcript rule.
+  A protected response already started can finish arriving, and a local worker already handed a packet can continue processing it.
+  A stale ticket blocks the next protected response, worker handoff or journal commit.
+- A client case that has never read its journal can continue under section 4.3. For a case that has used its journal, withdrawal
+  closes the journal gate for the whole case. The named copy stays published and unused until consent is confirmed again or the
+  case is deleted (i77 4a and i75 2a).
+- Shutdown waits for the runner's work and folder-lock barriers and for both listeners to finish active HTTP requests, including
+  supervisor submissions. If they do not finish within the shutdown budget, the CLI exits nonzero.
+- Three existing paths have their own limits. The owner-only Turn Details page can show an unsent stored draft and checker
+  findings containing journal wording. It checks owner and case access and has no journal-consent or pending-Delete fence.
+  Terminal `--copy-key` can create or display a public recipient key without standing journal consent. The page's key action
+  and both sealed imports require consent. The in-session journal endpoint can append to `journal_entries` under a case-write
+  grant without the runner's journal-consent or pending-Delete fence.
 - Delete leaves a random generation keyed by the trial case ID in the private trial folder, so a terminal operation admitted before
   Delete cannot recreate the case's source tie. The generation carries no journal content.
 - The encrypted objects of a previous sealed copy can remain until Delete. A stopped sealed import can remove the fresh, unnamed

@@ -630,8 +630,11 @@ function* quoteUnitWork({ representationId, text, maximumBytes = QUOTE_UNIT_DEFA
         continue;
       }
     }
-    if (!open) open = { start: line.start, end: line.end, entry };
-    else open.end = line.end;
+    // Ignore trailing whitespace when deciding whether the paragraph fits.
+    // An earlier line's whitespace remains inside the span if another line follows.
+    const end = keepFinalWhitespace ? line.end : line.start + Buffer.byteLength(line.text.trimEnd(), "utf8");
+    if (!open) open = { start: line.start, end, entry };
+    else open.end = end;
   }
   yield* closeParagraph();
   finishPiece();

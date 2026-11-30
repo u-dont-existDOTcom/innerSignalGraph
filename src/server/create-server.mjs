@@ -258,8 +258,7 @@ const RUNNER_STATUS = Object.freeze({
   RUNNER_CONSENT_WORDS_OUTDATED: 409,
   RUNNER_CONSENT_CHANGED: 409,
   RUNNER_TAB_CONSENT_NEEDS_JOURNAL: 409,
-  RUNNER_JOURNAL_CASE_DELETING: 409,
-  RUNNER_JOURNAL_CASE_DELETED: 409
+  JOURNAL_GATE_CLOSED: 409
 });
 const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/iu;
 const SUPERVISOR_STATUS = Object.freeze({
@@ -387,11 +386,18 @@ async function streamRunnerTurn(res, { events, caseId, runtimeTurnId, authorize,
     const line = runnerEventLine(event);
     if (line) write(line);
   });
+  let finalStarted = false;
   try {
-    write({ type: "final", ...therapyAnswer(await run(), { runnerTrial: true, keptPlan }) });
+    await run((result) => {
+      const line = { type: "final", ...therapyAnswer(result, { runnerTrial: true, keptPlan }) };
+      finalStarted = true;
+      write(line);
+    });
   } catch (error) {
-    const { body } = failureResponse(error);
-    write({ type: "error", error: body.error, code: body.code });
+    if (!finalStarted) {
+      const { body } = failureResponse(error);
+      write({ type: "error", error: body.error, code: body.code });
+    }
   } finally {
     unsubscribe();
     if (!res.writableEnded) res.end();
@@ -639,7 +645,7 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
         if (automaticPrivateTherapy) {
           const runtimeTurnId = safeEntryId(input.runtimeTurnId, `runtime:${exchangeId}`);
           const authContext = requestAuthContext(req, caseId);
-          const run = () => automaticPrivateTherapy.run({
+          const turn = {
             caseId,
             runtimeTurnId,
             exchangeId,
@@ -650,12 +656,15 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
             // answer to "Pick up where we left off?" is a Yes only on exactly true too.
             userInput: runnerEvents ? { ...input, newConversation: input.newConversation === true, ...(runnerKeptPlan ? { resumeConfirmed: input.resumeConfirmed === true } : {}) } : input,
             authContext
-          });
+          };
+          const run = async (publish) => runnerEvents && typeof automaticPrivateTherapy.runForPage === "function"
+            ? automaticPrivateTherapy.runForPage(turn, publish)
+            : publish(await automaticPrivateTherapy.run(turn));
           if (runnerEvents && acceptsNdjson(req)) {
             const authorize = () => automaticPrivateTherapy.authorizeTurn({ caseId, authContext });
             return await streamRunnerTurn(res, { events: runnerEvents, caseId, runtimeTurnId, authorize, run, keptPlan: runnerKeptPlan });
           }
-          return send(res, 200, therapyAnswer(await run(), { runnerTrial: Boolean(runnerEvents), keptPlan: runnerKeptPlan }));
+          return await run((result) => send(res, 200, therapyAnswer(result, { runnerTrial: Boolean(runnerEvents), keptPlan: runnerKeptPlan })));
         }
         if (config.mode !== "mock") {
           return send(res, 503, { error: "Encrypted automatic therapy orchestration is not configured.", code: "PRIVATE_THERAPY_RUNTIME_UNAVAILABLE" });

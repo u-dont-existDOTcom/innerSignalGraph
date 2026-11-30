@@ -123,6 +123,38 @@ test("quote units are exact, trimmed, bounded spans that cover every non-space b
   assert.ok(third.some(({ text }) => text.includes("Café ☕ visit with Jonás")), "multibyte text stays exact");
 });
 
+test("quote spans and IDs ignore padding that would force a sentence split", () => {
+  const text = "A".repeat(599) + ". " + "b".repeat(399);
+  const units = (value) => splitQuoteUnits({ representationId: "compat:padding", text: value })
+    .map(({ start_byte, end_byte, unit_id }) => [start_byte, end_byte, unit_id]);
+  // Main splits the padded input at byte 600. Its unpadded ID is the
+  // compatibility anchor for the requested padding-independent result.
+  const expected = [[0, 1000, "unit:3df541f1f394a175b76b6f0c3a2d27d6"]];
+  assert.deepEqual(units(text), expected);
+  assert.deepEqual(units(text + " ".repeat(700)), expected);
+});
+
+test("quote spans and IDs match main for headings, Unicode cuts and multiline paragraphs", () => {
+  const fixtures = [
+    ["compat:heading", "  24 November 2026  \n\n  Café ☕.  \n\n  Another line.  ", [
+      [2, 18, "unit:f5d9f8eb4a59aa4a1c15826971fa09b8"],
+      [24, 53, "unit:ba88c8e32e8ceaf6b764132f7c96068f"]
+    ]],
+    ["compat:long", "é".repeat(900) + " fin", [
+      [0, 1600, "unit:254812483b96b9f2484158099fb55aca"],
+      [1600, 1804, "unit:c8134885b117328a8c8034bdf5a2ac56"]
+    ]],
+    ["compat:multiline", "  first line  \n    second line\t  \n\n  third  ", [
+      [2, 42, "unit:4e3a8dcbf467df509059c94e86881b57"]
+    ]]
+  ];
+  for (const [representationId, text, expected] of fixtures) {
+    const actual = splitQuoteUnits({ representationId, text })
+      .map(({ start_byte, end_byte, unit_id }) => [start_byte, end_byte, unit_id]);
+    assert.deepEqual(actual, expected, representationId);
+  }
+});
+
 test("wording cues are found mechanically, curly apostrophes included", () => {
   const kinds = (text) => [...new Set(quoteCues(text).map(({ kind }) => kind))].sort();
   assert.deepEqual(kinds("I dreamt that Mara left the house."), ["dream"]);

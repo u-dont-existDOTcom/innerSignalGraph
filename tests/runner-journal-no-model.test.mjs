@@ -25,6 +25,7 @@ import { exportJournalCopy, journalCopyCorpusId, openJournalCopy } from "../src/
 import { createProviders } from "../src/providers/factory.mjs";
 import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, clientJournalFolder, readRunnerClients, runnerClientsPath } from "../src/runner-trial/clients.mjs";
 import { TRIAL_FOLDER_LOCK_FILE } from "../src/runner-trial/folder-lock.mjs";
+import { createJournalAccess } from "../src/runner-trial/journal-access.mjs";
 import { journalStepGrant } from "../src/runner-trial/journal-steps.mjs";
 import { CLIENT_COPY_KEY_FILE } from "../src/runner-trial/journal-server-copy.mjs";
 import { SealedClaudeWorker } from "../src/runner-trial/sealed-claude.mjs";
@@ -170,7 +171,7 @@ async function inventedServerCopy({ access, caseId, authContext, recipientPublic
   return exportJournalCopy({ caseAccessService: access, caseId, corpusId, authContext, recipientPublicKey });
 }
 
-async function runnerFixture(t, { closePage = () => {} } = {}) {
+async function runnerFixture(t, { closePage = () => {}, beforeListen = async () => {} } = {}) {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "runner-journal-no-model-"));
   let development, server;
   t.after(async () => {
@@ -195,13 +196,14 @@ async function runnerFixture(t, { closePage = () => {} } = {}) {
   const providers = createProviders(config);
   const guard = guardInference(t, providers);
   const clientAuth = new Map(Object.entries(prepared.clientTokens).map(([caseId, bearerToken]) => [caseId, { bearerToken }]));
+  const [clientCaseId] = clientAuth.keys();
+  await beforeListen(home, clientCaseId);
   server = createInnerSignalServer({ config, providers, privateCaseAccessService: caseAccess(development.authorizationProvider),
     privateAuthContext: { bearerToken: prepared.token }, privateCaseAuthContexts: clientAuth, createJournalStepAccess: caseAccess });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const base = `http://127.0.0.1:${server.address().port}`;
 
-  const [clientCaseId] = clientAuth.keys();
   const request = (route, options) => guard.pageFetch(base, route, options);
   const post = (route, json) => request(route, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(json) });
   const uploadSealed = (sealed) => request("/v1/runner/journal/preview", { method: "POST", headers: {
@@ -239,7 +241,24 @@ test("Production People, Add journal and all four file previews never call a mod
   const { document, Event } = dom.window;
   const waitFor = (assertion) => t.waitFor(() => { guard.assertSafe(); return assertion(); }, { timeout: 5_000 });
   const $ = (selector) => document.querySelector(selector);
-  const pageFetch = fixture.request;
+  let holdUploadBody = false;
+  let uploadReading = false;
+  const watch = nodeFs.watch.bind(nodeFs);
+  t.mock.method(nodeFs, "watch", (file, ...args) => {
+    const watcher = watch(file, ...args);
+    if (holdUploadBody && file === home) uploadReading = true;
+    return watcher;
+  });
+  syncBuiltinESMExports();
+  const pageFetch = (route, options) => {
+    if (!holdUploadBody || route !== "/v1/runner/journal/preview") return fixture.request(route, options);
+    // Feed the real HTTP intake without ending the request body. Cancel has
+    // its own request and the upload must report the outcome on this one.
+    const body = new ReadableStream({ start(controller) {
+      controller.enqueue(new TextEncoder().encode("Invented unfinished upload."));
+    } });
+    return fixture.request(route, { ...options, body, duplex: "half" });
+  };
   Object.assign(dom.window, {
     createSpeechPlaybackController, deriveSpeechPlaybackUi, AbortController, TextDecoder,
     initSupervisorPanel: (options) => initSupervisorPanel({ ...options, document, fetchImpl: pageFetch }),
@@ -297,6 +316,18 @@ test("Production People, Add journal and all four file previews never call a mod
     assert.equal(Object.hasOwn(digests, TRIAL_FOLDER_LOCK_FILE), false);
     return digests;
   });
+  holdUploadBody = true;
+  pick(new File(["Invented unfinished upload."], "unfinished.txt"));
+  await waitFor(() => assert.equal(uploadReading, true, "the runner registered the in-progress upload"));
+  const cancels = () => guard.pageRequests.filter((route) => route === "POST /v1/runner/journal/cancel").length;
+  const beforeCancel = cancels();
+  $("#runner-journal-cancel").click();
+  await waitFor(() => assert.match($("#runner-journal-status").textContent, /The journal upload was cancelled/u));
+  assert.ok(cancels() > beforeCancel);
+  assert.equal(guard.parserRuns(), 0, "the partial body stopped before any parser launch");
+  await waitFor(async () => assert.deepEqual(await fileDigests(home), beforePreview));
+  holdUploadBody = false;
+
   const inputFiles = [
     [new File(["20 March 2020\n\nAn invented blue paper boat sailed past Québec.\n\n03/04/2020\n\nThe boat returned."], "invented.txt"), "2020-03-20", "blue paper boat"],
     [new File(["# 21 March 2020\n\nAn invented green paper boat sails next."], "invented.md"), "2020-03-21", "green paper boat"],
@@ -418,6 +449,48 @@ function suspendConsentWatch(t, home) {
   });
   syncBuiltinESMExports();
 }
+
+test("Add journal after restart returns the pending Delete conflict", async (t) => {
+  const fixture = await runnerFixture(t, {
+    async beforeListen(home, clientId) {
+      await setJournalConsent({ home, number: 1, action: "confirm" });
+      await createJournalAccess({ trialDir: home }).beginDeletion(clientId);
+    }
+  });
+  const response = await fixture.request("/v1/runner/journal/preview", { method: "POST", headers: {
+    "content-type": "application/octet-stream", "x-runner-case": fixture.clientCaseId, "x-runner-journal-kind": "text"
+  }, body: "An invented journal." });
+  assert.equal(response.status, 409);
+  assert.deepEqual(await response.json(), {
+    code: "RUNNER_JOURNAL_CASE_DELETING", error: "This case is being deleted. Retry Delete to finish it."
+  });
+  assert.equal(fixture.guard.parserRuns(), 0);
+});
+
+test("a sealed upload withdrawn just before staging never creates a temporary journal envelope", { timeout: 15_000 }, async (t) => {
+  const { fixture, sealed } = await sealedSetup(t);
+  suspendConsentWatch(t, fixture.home);
+  const { access, open } = fs;
+  let withdrew = false;
+  const isObject = (file) => String(file).endsWith(".journal-object.json");
+  const temporaryOpens = [];
+  t.mock.method(fs, "access", async (file, ...args) => {
+    if (!withdrew && isObject(file)) {
+      withdrew = true;
+      await setJournalConsent({ home: fixture.home, number: 1, action: "withdraw" });
+    }
+    return access(file, ...args);
+  });
+  t.mock.method(fs, "open", async (file, ...args) => {
+    if (String(file).includes(".journal-object.json.") && String(file).endsWith(".tmp")) temporaryOpens.push(file);
+    return open(file, ...args);
+  });
+  const result = await fixture.uploadSealed(sealed);
+  assert.equal(result.status, 409);
+  assert.equal((await result.json()).code, "RUNNER_JOURNAL_CONSENT");
+  assert.equal(withdrew, true, "withdrawal committed after the last read and before the first object could be staged");
+  assert.deepEqual(temporaryOpens, []);
+});
 
 test("A sealed upload with a stale ticket preserves the receipt and attempt at the invalidation step", { timeout: 15_000 }, async (t) => {
   const { fixture, sealed } = await sealedSetup(t);

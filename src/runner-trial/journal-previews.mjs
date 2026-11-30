@@ -33,6 +33,8 @@ export const JOURNAL_UPLOAD_STATUS = Object.freeze({
   RUNNER_JOURNAL_FILE_INVALID: 400,
   RUNNER_JOURNAL_PREVIEW_GONE: 404,
   RUNNER_JOURNAL_NOT_READY: 409,
+  RUNNER_JOURNAL_CASE_DELETING: 409,
+  RUNNER_JOURNAL_CASE_DELETED: 409,
   RUNNER_JOURNAL_CONSENT: 409,
   RUNNER_JOURNAL_CONSENT_WORDS: 409,
   RUNNER_JOURNAL_PREVIEWS_FULL: 409,
@@ -118,7 +120,7 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
     let sealed;
     try { sealed = await consent.parseSealedCopy(bytes); }
     catch (failure) {
-      if (failure?.code === "RUNNER_JOURNAL_CONSENT") throw failure;
+      if (["RUNNER_JOURNAL_CONSENT", "RUNNER_JOURNAL_CASE_DELETED", "RUNNER_JOURNAL_CASE_DELETING"].includes(failure?.code)) throw failure;
       throw error("RUNNER_COPY_INVALID", "These bytes aren't a .sealed.json copy from the server.");
     }
     guard();
@@ -303,7 +305,7 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
           parsed = parseFile ? await consent.read(() => parseFile(input)) : await consent.parseFile(input);
         } catch (failure) {
           guard();
-          if (failure?.code === "RUNNER_JOURNAL_CONSENT") throw failure;
+          if (["RUNNER_JOURNAL_CONSENT", "RUNNER_JOURNAL_CASE_DELETED", "RUNNER_JOURNAL_CASE_DELETING"].includes(failure?.code)) throw failure;
           throw error("RUNNER_JOURNAL_FILE_INVALID", Object.hasOwn(FILE_ERRORS, failure?.code) ? FILE_ERRORS[failure.code] : "This file couldn't be read.");
         }
         guard();

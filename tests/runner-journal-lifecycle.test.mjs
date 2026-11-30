@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs/promises";
 import net from "node:net";
@@ -22,6 +23,7 @@ import { validateRunnerTrialSettings } from "../src/runner-trial/settings.mjs";
 import { createRunnerEventHub, createRunnerTrialController } from "../src/runner-trial/trial-controller.mjs";
 import { createRunnerWorkGate } from "../src/runner-trial/work-gate.mjs";
 import { listenInnerSignalLoopback } from "../src/server/listen-loopback.mjs";
+import { privateJournalCorpusDirectory } from "../src/storage/private-journal-corpus.mjs";
 
 const CASE_A = "case-11111111-1111-4111-8111-111111111111";
 const CASE_B = "case-22222222-2222-4222-8222-222222222222";
@@ -344,6 +346,100 @@ test("loopback shutdown waits through kept-plan resume and publication of the re
   assert.deepEqual(payload.turns.map((turn) => turn.answer), ["Invented private reply."]);
   assert.equal(payload.resume.hasConversation, true);
   await shutdown;
+});
+
+for (const timesOut of [false, true]) {
+  test(`loopback shutdown ${timesOut ? "fails at its deadline" : "waits"} during a supervisor draft submission`, { timeout: 10_000 }, async (t) => {
+    const trialDir = await trialFolder(t);
+    const { caseId } = await prepareTrialFolder({ home: trialDir, provider: "codex" });
+    const started = Promise.withResolvers(), resume = Promise.withResolvers();
+    const config = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: true,
+      runnerTrialCaseId: caseId, runnerTrialDir: trialDir });
+    const trial = createRunnerTrialController({ config, privateCaseSource: { async loadPrivateRuntimeCase() { return null; } },
+      workerFor() { return assert.fail("no worker needed for the shutdown fixture"); } });
+    const listener = await listenInnerSignalLoopback({ config, providers: createProviders(config), port: 0,
+      privateTherapyController: trial.controller, runnerTrialEvents: trial.events,
+      privateSupervisorService: { async submitCandidateForReview() {
+        started.resolve();
+        await resume.promise;
+        return { receipt: "Invented supervisor draft completed." };
+      } } });
+    if (timesOut) {
+      const schedule = globalThis.setTimeout;
+      t.mock.method(globalThis, "setTimeout", (operation, delay, ...args) =>
+        schedule(operation, delay === RUNNER_SHUTDOWN_WAIT_MS ? 100 : delay, ...args));
+    }
+    const request = fetch(listener.ipv4Url + "/v1/case/supervisor/submit", {
+      method: "POST", headers: { "content-type": "application/json", origin: listener.ipv4Url },
+      body: JSON.stringify({ caseId, text: "Invented supervisor draft." })
+    });
+    void request.catch(() => {});
+    t.after(async () => { resume.resolve(); await listener.close().catch(() => {}); });
+    await Promise.race([started.promise, request.then(() => assert.fail("the submission did not start"))]);
+    const closed = listener.close();
+    let settled = false;
+    void closed.then(() => { settled = true; }, () => { settled = true; });
+    try {
+      if (timesOut) await assert.rejects(closed, { code: "RUNNER_JOURNAL_SHUTDOWN_INCOMPLETE" });
+      else {
+        await trial.controller.shutdown();
+        await setImmediate();
+        await setImmediate();
+        assert.equal(settled, false, "runner work finishing does not close the supervisor connection");
+      }
+    } finally { resume.resolve(); }
+    const response = await request;
+    assert.deepEqual([response.status, await response.json()], [200, { receipt: "Invented supervisor draft completed." }]);
+    if (!timesOut) await closed;
+  });
+}
+
+test("runner startup sweeps temporary envelopes even after withdrawal or Delete", { timeout: 15_000 }, async (t) => {
+  const trialDir = await trialFolder(t);
+  await prepareTrialFolder({ home: trialDir, provider: "codex" });
+  await addClient({ home: trialDir, label: "Invented withdrawn client" });
+  await setJournalConsent({ home: trialDir, number: 1, action: "confirm" });
+  await setJournalConsent({ home: trialDir, number: 1, action: "withdraw" });
+  const withdrawn = (await readRunnerClients(trialDir)).clients[0].case_id;
+  const prepared = await prepareTrialFolder({ home: trialDir, provider: "codex" });
+  const deletion = createJournalAccess({ trialDir });
+  const generation = await deletion.beginDeletion(CASE_B);
+  await deletion.finishDeletion(CASE_B, generation, (retire) => retire());
+  const rootDir = path.join(trialDir, "vault");
+  const dirFor = (caseId) => privateJournalCorpusDirectory({ rootDir, caseId, corpusId: "invented-orphan" });
+  const stagedName = `${"a".repeat(64)}.journal-object.json.12345.${randomUUID()}.tmp`;
+  const keptName = `${"b".repeat(64)}.journal-object.json`;
+  const paths = [withdrawn, CASE_B].map((caseId) => dirFor(caseId));
+  for (const directory of paths) {
+    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    await fs.writeFile(path.join(directory, stagedName), '{"invented":"temporary envelope"}', { mode: 0o600 });
+    await fs.writeFile(path.join(directory, keptName), '{"invented":"published envelope"}', { mode: 0o600 });
+  }
+  const elsewhere = path.join(trialDir, "elsewhere");
+  await fs.mkdir(elsewhere);
+  await fs.writeFile(path.join(elsewhere, stagedName), "invented unrelated file");
+  await fs.symlink(elsewhere, dirFor(CASE_A));
+  const probe = net.createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address();
+  await new Promise((resolve) => probe.close(resolve));
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../src/cli/serve.mjs", import.meta.url))], {
+    env: serverEnvironment({ ...prepared, trialDir, provider: "codex", port }), stdio: ["ignore", "pipe", "pipe"]
+  });
+  const stopped = once(child, "close");
+  t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await stopped; });
+  const listening = Promise.withResolvers();
+  let stdout = "", stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    stdout += chunk;
+    if (stdout.includes("Inner Signal runtime listening")) listening.resolve();
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  await Promise.race([listening.promise, stopped.then(([code]) => assert.fail(`runner exited ${code} before startup: ${stderr}`))]);
+  for (const directory of paths) assert.deepEqual(await fs.readdir(directory), [keptName]);
+  assert.equal(await fs.readFile(path.join(elsewhere, stagedName), "utf8"), "invented unrelated file");
+  child.kill("SIGTERM");
+  assert.deepEqual(await stopped, [0, null], stderr);
 });
 
 test("the CLI exits nonzero if shutdown times out waiting for reconcile", { timeout: 15_000 }, async (t) => {

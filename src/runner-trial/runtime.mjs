@@ -1108,6 +1108,10 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     checkReplyDeletion,
     checkStoredReplyConsent,
 
+    publishReply(input) {
+      return publishGated({ ...input, delivering: true, refuse: () => { throw gateClosed(); } });
+    },
+
     async reconciledTurns({ caseId, turns, recovered, record, authContext }) {
       // A recovery can commit a draft while consent stands and then pause while
       // the page checks whether to offer a kept plan. Recheck before first send.

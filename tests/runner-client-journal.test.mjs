@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
+import { ServerResponse } from "node:http";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
@@ -34,6 +35,7 @@ import { addClient, prepareTrialFolder, setJournalConsent } from "../scripts/run
 import { asIfNoJournalWasRead } from "./helpers/evidence-case.mjs";
 import { responseEvidenceSnapshotSha256 } from "../src/supervisor/response-evidence-contract.mjs";
 import { TRIAL_FOLDER_LOCK_FILE } from "../src/runner-trial/folder-lock.mjs";
+import { createJournalAccess } from "../src/runner-trial/journal-access.mjs";
 
 // A client's journal in the runner trial (docs/superpowers/specs/2026-11-23-runner-client-cases-design.md, points 4 to 7): the
 // journal gate (consent, a published session_use copy in the client's runner case, a cold-test receipt for exactly that copy) and
@@ -734,6 +736,112 @@ test("reconcile closes a legacy approved turn with no epoch after journal consen
   assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).state, "UNANSWERED");
 });
 
+for (const format of ["json", "ndjson"]) {
+  test(`an ordinary ${format} reply starts under the consent lock and is withheld if withdrawal wins`, { timeout: 15_000 }, async (t) => {
+    const j = await journalTrial(t);
+    const exchange = "exchange-withdraw-before-http";
+    const paused = Promise.withResolvers(), resume = Promise.withResolvers();
+    let readDelivered = false;
+    const { base, trial } = await j.serve({ ...j.service,
+      async getPrivateRuntimeTurn(...args) {
+        const turn = await j.service.getPrivateRuntimeTurn(...args);
+        if (turn.id === `runtime:${exchange}` && turn.state === "DELIVERED") readDelivered = true;
+        return turn;
+      },
+      async loadPrivateRuntimeCase(...args) {
+        if (readDelivered && args[0] === j.clientA) {
+          readDelivered = false;
+          paused.resolve();
+          await resume.promise;
+        }
+        return j.service.loadPrivateRuntimeCase(...args);
+      }
+    });
+    const stream = format === "ndjson";
+    const method = stream ? "write" : "end";
+    const original = ServerResponse.prototype[method];
+    const replyWrites = [];
+    t.mock.method(ServerResponse.prototype, method, function (body, ...args) {
+      if (String(body).includes('"answer":"You wrote:') && (!stream || String(body).startsWith('{"type":"final"'))) {
+        replyWrites.push(existsSync(path.join(j.home, TRIAL_FOLDER_LOCK_FILE)));
+      }
+      return original.call(this, body, ...args);
+    });
+    const post = (exchangeId) => fetch(base + "/v1/therapy/respond", {
+      method: "POST", headers: { "content-type": "application/json", accept: stream ? "application/x-ndjson" : "application/json" },
+      body: JSON.stringify({ caseId: j.clientA, exchangeId, userMessage: MESSAGE })
+    }).then(async (response) => {
+      const body = await response.text();
+      return { status: response.status, lines: body.trimEnd().split("\n").map((line) => JSON.parse(line)) };
+    });
+    const good = await post("exchange-authorized-http");
+    assert.equal(good.status, 200);
+    assert.match(good.lines.at(-1).answer, /^You wrote:/u);
+    assert.deepEqual(replyWrites, [true], "the response begins while withdrawal is serialized");
+    await trial.flushLogs();
+
+    const pending = post(exchange);
+    try {
+      await Promise.race([paused.promise, pending.then(() => assert.fail("the durably delivered reply did not pause"))]);
+      const record = await j.record(j.clientA);
+      assert.match(record.runtime_turns.at(-1).delivery.exact_text, /^You wrote:/u);
+      await setJournalConsent({ home: j.home, number: 1, action: "withdraw" });
+      // Even a new consent cannot publish the reply admitted under the old one.
+      await setJournalConsent({ home: j.home, number: 1, action: "confirm" });
+    } finally { resume.resolve(); }
+    const blocked = await pending;
+    assert.equal(blocked.status, stream ? 200 : 409);
+    assert.deepEqual(blocked.lines.at(-1), {
+      ...(stream ? { type: "error" } : {}),
+      code: "JOURNAL_GATE_CLOSED", error: "This case has read its client's journal, and the journal gate is closed."
+    });
+    assert.equal(blocked.lines.some((line) => Object.hasOwn(line, "answer")), false);
+    assert.deepEqual(replyWrites, [true]);
+  });
+}
+
+test("the real resume-status case read cannot open the encrypted record once Delete is pending", { timeout: 15_000 }, async (t) => {
+  const j = await journalTrial(t, { configured: { runnerKeptPlanEnabled: true } });
+  assert.equal((await j.turns().run("exchange-before-resume", MESSAGE)).deliveryKind, "candidate");
+  const paused = Promise.withResolvers(), resume = Promise.withResolvers();
+  let armed = false, insideResumeRead = false;
+  let reads = 0;
+  const vaultFile = path.join(j.home, "vault", `${j.clientA}.vault.json`);
+  const attempts = [];
+  for (const method of ["open", "readFile"]) {
+    const original = fs[method];
+    t.mock.method(fs, method, (...args) => {
+      if (insideResumeRead && args[0] === vaultFile) attempts.push(method);
+      return original(...args);
+    });
+  }
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const { base, trial } = await j.serve({ ...j.service,
+    async loadPrivateRuntimeCase(...args) {
+      if (!armed || args[0] !== j.clientA || ++reads !== 2) return j.service.loadPrivateRuntimeCase(...args);
+      paused.resolve();
+      await resume.promise;
+      insideResumeRead = true;
+      try { return await j.service.loadPrivateRuntimeCase(...args); }
+      finally { insideResumeRead = false; }
+    }
+  });
+  await trial.flushLogs();
+  armed = true;
+  const request = fetch(base + "/v1/runner/reconcile", {
+    method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify({ caseId: j.clientA })
+  });
+  try {
+    await Promise.race([paused.promise, request.then(() => assert.fail("resume status did not reach the second vault read"))]);
+    await createJournalAccess({ trialDir: j.home }).beginDeletion(j.clientA);
+  } finally { resume.resolve(); }
+  const response = await request;
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).code, "RUNNER_JOURNAL_CASE_DELETED");
+  assert.deepEqual(attempts, [], "pending Delete blocks the actual open, even before HTTP publication");
+});
+
 test("HTTP reconcile suppresses a newly recovered journal reply when consent is withdrawn during resume status", { timeout: 15_000 }, async (t) => {
   const j = await journalTrial(t, { configured: { runnerKeptPlanEnabled: true } });
   const delivered = "exchange-previously-delivered";
@@ -1024,7 +1132,7 @@ test("terminal withdrawal cannot pass the production reply's storage or worker h
     assert.match(checked.get(point) ?? "", /^Another runner-trial command is changing the trial folder/u, point);
   }
   assert.equal(answer.json.answer, "When did asking start to feel hard?");
-  assert.equal((await setJournalConsent({ home, number: 1, action: "withdraw", lockWaitMs: 0 })).state, "withdrawn");
+  assert.equal((await setJournalConsent({ home, number: 1, action: "withdraw" })).state, "withdrawn");
 });
 
 async function probeReplyWrites(j, writes) {
@@ -1069,7 +1177,7 @@ test("terminal withdrawal cannot pass runner reader, provisional, or checker-lev
   } finally { unsubscribe(); }
   assertBlocked("crisis reader", "provisional storage", "parallel readers", "checker level");
   assert.deepEqual(provisionalLocks, [[provisional, true]], "a provisional event is emitted while the withdrawal lock is held");
-  assert.equal((await setJournalConsent({ home: j.home, number: 1, action: "withdraw", lockWaitMs: 0 })).state, "withdrawn");
+  assert.equal((await setJournalConsent({ home: j.home, number: 1, action: "withdraw" })).state, "withdrawn");
 });
 
 test("terminal withdrawal cannot pass production kept-plan offer and save writes", async (t) => {
@@ -1098,7 +1206,7 @@ test("terminal withdrawal cannot pass production kept-plan offer and save writes
   assert.match(answers[0].json.answer, /^You wrote:/u, "the case already read its journal");
   assert.equal(answers[3].json.answer, offer);
   assert.equal(answers[4].json.keptPlan, "kept");
-  assert.equal((await setJournalConsent({ home: j.home, number: 1, action: "withdraw", lockWaitMs: 0 })).state, "withdrawn");
+  assert.equal((await setJournalConsent({ home: j.home, number: 1, action: "withdraw" })).state, "withdrawn");
 });
 
 test("a recovered stamped audit commits under the withdrawal lock even with no new worker call", async (t) => {

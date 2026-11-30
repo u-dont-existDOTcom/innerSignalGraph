@@ -12,7 +12,7 @@ let privateRuntime = null;
 let closing = false;
 async function shutdown() {
   try { await listener?.close(); }
-  finally { privateRuntime?.close(); }
+  finally { await privateRuntime?.close(); }
 }
 const stopServer = () => {
   if (closing) return;
@@ -33,7 +33,9 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, stopSer
 // the start below, so no runner is left that its page can't restart or stop.
 const runnerLauncher = config.runnerTrialEnabled === true && config.runnerLauncherEnabled === true ? createRunnerLauncherLink(process, { onGone: stopServer }) : null;
 const providers = createProviders(config);
-privateRuntime = await loadPrivateRuntimeAccessFromEnvironment(process.env, { responseEvidenceEnforced: config.responseEvidenceEnforced });
+privateRuntime = await loadPrivateRuntimeAccessFromEnvironment(process.env, {
+  responseEvidenceEnforced: config.responseEvidenceEnforced, runnerTrialEnabled: config.runnerTrialEnabled
+});
 // The case tokens are read once, above; no subprocess this server starts (a model CLI's capability check included) inherits them
 // (Codex's review 1, finding 9).
 scrubPrivateCaseTokens(process.env);

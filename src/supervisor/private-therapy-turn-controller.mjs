@@ -386,7 +386,7 @@ export function createPrivateTherapyTurnController({
     });
   }
 
-  async function executeRun({ caseId, runtimeTurnId, exchangeId, userTurnId, assistantTurnId, userMessage, userInput = {}, authContext }) {
+  async function executeRun({ caseId, runtimeTurnId, exchangeId, userTurnId, assistantTurnId, userMessage, userInput = {}, authContext, publish, commitPublication }) {
     // A supervisor correction is not an inbound client therapy turn. Reject it before
     // private persistence or model inference; the explicit unsent edit path is separate.
     if (userInput && Object.hasOwn(userInput, "pendingReplyRevision")) {
@@ -705,7 +705,7 @@ export function createPrivateTherapyTurnController({
       const runtimeTurn = await call("getPrivateRuntimeTurn", [caseId, runtimeTurnId], authContext);
       if (runtimeTurn.state === "UNANSWERED") {
         const record = await loadCase(caseId, authContext);
-        return Object.freeze({
+        const result = Object.freeze({
           answer: runtimeTurn.closure.exact_text,
           deliveryKind: runtimeTurn.closure.kind,
           closing: Object.freeze({ kind: runtimeTurn.closure.kind, reason_code: runtimeTurn.closure.reason_code }),
@@ -714,11 +714,12 @@ export function createPrivateTherapyTurnController({
           durableCaseState: structuredClone(record.case_state),
           caseStateDiff: record.last_state_diff ? structuredClone(record.last_state_diff) : null
         });
+        return publish ? commitPublication(() => publish(result)) : result;
       }
       if (runtimeTurn.state === "DELIVERED") {
         const record = await loadCase(caseId, authContext);
         const productionResult = runtimeTurn.events.find((event) => event.event_type === "INVOCATION_COMPLETED" && event.stage === "candidate")?.details?.output?.result ?? {};
-        return Object.freeze({
+        const result = Object.freeze({
           answer: runtimeTurn.delivery.exact_text,
           deliveryKind: runtimeTurn.delivery.kind,
           runtimeTurn: structuredClone(runtimeTurn),
@@ -726,6 +727,10 @@ export function createPrivateTherapyTurnController({
           durableCaseState: structuredClone(record.case_state),
           caseStateDiff: record.last_state_diff ? structuredClone(record.last_state_diff) : null
         });
+        if (!publish) return result;
+        return commitPublication(() => modelRuntime.publishReply({
+          caseId, record, runtimeTurn, authContext, publish: () => publish(result)
+        }));
       }
 
       try {

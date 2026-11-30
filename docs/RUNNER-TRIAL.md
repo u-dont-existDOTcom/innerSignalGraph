@@ -146,18 +146,28 @@ See sections 4.2, 4.3 and 4.10 of the [journal design](superpowers/specs/2026-11
 filename stays in the browser. The preview shows counts and dates, and the runner keeps it in memory for up to 15 minutes. Cancel
 clears the details from the page immediately and asks the runner to drop the preview. Withdrawal, Delete and shutdown also drop it.
 An open page checks the preview on focus and about every two seconds, clearing it if the check fails or times out. The People tab
-and upload routes make no model calls.
+and upload routes make no model calls. The runner may finish work on upload bytes it already received, including counting dates
+and passages. The original consent and Delete checks still govern new protected opens, parser handoff and preview publication.
+A pending Delete after restart makes Add journal ask you to retry Delete.
 
 A `.sealed.json` server copy uses the same picker under either standing consent version. A local sandboxed process validates it
-before the runner starts writing the copy to the encrypted vault. **Key for a copy from the server** shows the public key for the
-export while that client's consent stands. During an upload, Cancel gives the stop request and any retries together up to three
-seconds. The upload's own response can still report
-that it stopped or that the copy was already kept. If the stop request times out, the page leaves the upload open and you can retry
-Cancel. Whole-journal reading, copying a file into the vault and using your own journal come in a later pull request.
+before the runner starts writing the copy to the encrypted vault. The original ticket guards both the temporary file's open and
+its later encrypted publication. An already-open file can finish writing or syncing. Startup clears leftover temporary journal
+envelopes while holding the vault's writer lock. The terminal import may parse plaintext after leaving its decryption lock and
+checks the original ticket again before using the bundle. **Key for a copy from the server** shows the public key for the export
+while that client's consent stands.
 
-**Restart** and **Stop** on the page report busy while a reply, reconcile, deletion or sealed-copy import runs. On shutdown the runner
-drops previews, stops journal workers and waits for admitted replies, reconciles, Deletes and trial-folder locks to finish. The
-launcher reports a shutdown that runs out of time or leaves a folder lock behind.
+During an upload, Cancel gives the stop request and any retries together up to three seconds. The upload's own response can still
+report that it stopped or that the copy was already kept. If the stop request times out, the page leaves the upload open and you
+can retry Cancel. Whole-journal reading, copying a file into the vault and using your own journal come in a later pull request.
+
+For a case that has read its journal, the first HTTP write of an ordinary reply checks the original ticket under the trial-folder
+lock. A stale ticket yields a fixed error without reply text. Reconcile also checks Delete before opening the case for kept-plan
+status and before returning the transcript. A response that already started can finish arriving.
+
+**Restart** and **Stop** on the page report busy while a reply, reconcile, deletion or sealed-copy import runs. On shutdown the
+runner drops previews, stops journal workers and waits for admitted runner work, trial-folder locks and active HTTP requests,
+including supervisor drafts. The launcher reports a shutdown that runs out of time or leaves a folder lock behind.
 
 A change to the list waits up to ten seconds for the trial folder's lock. The page rejects a confirmation if the consent has changed
 since the question was shown. The page accepts a withdrawal from a stale view, even during an upload. The routes use the Run log's
