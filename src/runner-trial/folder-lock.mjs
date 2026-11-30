@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { setTimeout as pause } from "node:timers/promises";
 import { RuntimeError } from "../core/errors.mjs";
 
 // The runner trial folder's one lock (docs/superpowers/specs/2026-11-23-runner-client-cases-design.md, "As built"; Codex's reviews 1
@@ -19,7 +20,6 @@ import { RuntimeError } from "../core/errors.mjs";
 // milliseconds, up to `waitMs`.
 
 export const TRIAL_FOLDER_LOCK_FILE = ".trial-folder.lock";
-const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 export class TrialFolderLockError extends RuntimeError {
   constructor(message, code, lockPath) {
@@ -46,12 +46,13 @@ async function holderState(lock) {
   catch (probe) { return probe?.code === "ESRCH" ? "ended" : "held"; }
 }
 
-export async function acquireTrialFolderLock(home, { pid = process.pid, waitMs = 0, retryMs = 15 } = {}) {
+export async function acquireTrialFolderLock(home, { pid = process.pid, waitMs = 0, retryMs = 15, signal } = {}) {
   const lock = path.join(home, TRIAL_FOLDER_LOCK_FILE);
   const token = randomUUID();
   const deadline = Date.now() + Math.max(0, waitMs);
   let handle = null;
   for (;;) {
+    signal?.throwIfAborted();
     try { handle = await fs.open(lock, "wx", 0o600); break; }
     catch (error) {
       if (error?.code !== "EEXIST") throw error;
@@ -59,7 +60,7 @@ export async function acquireTrialFolderLock(home, { pid = process.pid, waitMs =
       if (Date.now() >= deadline) {
         throw new TrialFolderLockError("Another runner-trial command is changing the trial folder (a start, --add-client or --journal-consent), or the trial is showing a reply. Try again when it has finished.", "RUNNER_FOLDER_LOCKED", lock);
       }
-      await pause(retryMs);
+      await pause(retryMs, undefined, { signal });
     }
   }
   // Only the file this call created is removed, known by its identity (device and inode) while it's still open (so no other file can
@@ -105,7 +106,10 @@ export function folderLockLeftNotice(error) {
 export async function withTrialFolderLock(home, operation, options = {}) {
   const held = await acquireTrialFolderLock(home, options);
   let result;
-  try { result = await operation(); } catch (error) {
+  try {
+    options.signal?.throwIfAborted();
+    result = await operation();
+  } catch (error) {
     await releaseAfterFailure(held, home, error);
     throw error;
   }

@@ -549,7 +549,7 @@ function newRecord(caseId, now) {
   };
 }
 
-function assertAppendOnly(previous, next) {
+function assertAppendOnly(previous, next, discardedCorpusId) {
   if (next.raw_transcript.length < previous.raw_transcript.length) throw new ValidationError("Raw transcript is append-only.");
   for (let index = 0; index < previous.raw_transcript.length; index += 1) {
     if (JSON.stringify(previous.raw_transcript[index]) !== JSON.stringify(next.raw_transcript[index])) throw new ValidationError("Raw transcript is append-only and existing turns cannot be rewritten.");
@@ -625,14 +625,16 @@ function assertAppendOnly(previous, next) {
   if (afterInvocations.length < beforeInvocations.length || beforeInvocations.some((entry, index) => JSON.stringify(entry) !== JSON.stringify(afterInvocations[index]))) {
     throw new ValidationError("Supervisor invocations are append-only and immutable.", { code: "RESPONSE_EVIDENCE_INVALID" });
   }
-  if (next.journal_corpus_keys.length < previous.journal_corpus_keys.length) throw new ValidationError("Journal corpus keys are append-only.");
-  for (let index = 0; index < previous.journal_corpus_keys.length; index += 1) {
-    if (JSON.stringify(previous.journal_corpus_keys[index]) !== JSON.stringify(next.journal_corpus_keys[index])) {
+  const previousKeys = previous.journal_corpus_keys.filter(({ corpus_id }) => corpus_id !== discardedCorpusId);
+  if (next.journal_corpus_keys.length < previousKeys.length) throw new ValidationError("Journal corpus keys are append-only.");
+  for (let index = 0; index < previousKeys.length; index += 1) {
+    if (JSON.stringify(previousKeys[index]) !== JSON.stringify(next.journal_corpus_keys[index])) {
       throw new ValidationError("Journal corpus keys are immutable.");
     }
   }
   const previousCorpora = new Map(previous.journal_corpora.map((reference) => [reference.corpus_id, reference]));
   for (const [corpusId] of previousCorpora) {
+    if (corpusId === discardedCorpusId) continue;
     if (!next.journal_corpora.some((reference) => reference.corpus_id === corpusId)) throw new ValidationError("Journal corpus references cannot be removed by ordinary mutation.");
   }
   assertKeptPlansAppendOnly(previous.runner_kept_plans ?? [], next.runner_kept_plans ?? []);
@@ -763,12 +765,12 @@ export function createEncryptedPrivateCaseStore({
     } finally { plaintext.fill(0); }
   };
   const readExisting = async (caseId) => (await readExistingWithEnvelope(caseId))?.record ?? null;
-  const write = async (caseId, record, previous = null, currentEnvelope = null) => {
+  const write = async (caseId, record, previous = null, currentEnvelope = null, discardedCorpusId) => {
     ensureOpen();
     safeCaseId(caseId);
     const candidate = validatePrivateCaseRecord(structuredClone(record));
     if (candidate.case_id !== caseId) throw new ValidationError("Private case record identity mismatch.");
-    if (previous) assertAppendOnly(previous, candidate);
+    if (previous) assertAppendOnly(previous, candidate, discardedCorpusId);
     // The empty optional extension is normalized in memory. Keeping it absent on disk preserves ordinary v7 payload bytes
     // when no snapshot has ever been frozen; once nonempty, append-only validation keeps it permanently.
     const payload = { ...candidate };
@@ -793,7 +795,7 @@ export function createEncryptedPrivateCaseStore({
   // `afterWrite` writes a file that names the case (a locator) in the same turn of the case's queue as the record, after it: a
   // deletion queued behind finds the file and removes it, so none can appear after a deletion returned. `requireExisting` leaves a
   // case that has no file as it is (the operation isn't run and the result is null), where every other write would create it.
-  const mutate = async (caseId, operation, { afterWrite = null, requireExisting = false } = {}) => coordinator.run(safeCaseId(caseId), async () => {
+  const mutate = async (caseId, operation, { afterWrite = null, requireExisting = false, discardedCorpusId } = {}) => coordinator.run(safeCaseId(caseId), async () => {
     const id = safeCaseId(caseId);
     const existing = await readExistingWithEnvelope(id);
     if (!existing && requireExisting) return null;
@@ -814,7 +816,7 @@ export function createEncryptedPrivateCaseStore({
     else {
       next.updated_at = now();
       next.revision = previous.revision + 1;
-      result = await write(id, next, previous, currentEnvelope);
+      result = await write(id, next, previous, currentEnvelope, discardedCorpusId);
     }
     if (afterWrite) await afterWrite(result);
     return result;
@@ -2771,6 +2773,28 @@ export function createEncryptedPrivateCaseStore({
         visibility_epoch: reference.visibility_epoch,
         tombstone_id: reference.manifest_object_id
       });
+    },
+    // Roll back a runner import whose fresh corpus was never named on the trial list. The caller holds
+    // the trial lock and checks the list. Match the exact staging or publication reference before erasing it.
+    async discardUnnamedJournalCopy(caseId, { corpusId, expectedGeneration, expectedManifest, expectedEpoch }) {
+      const discardedCorpusId = safeJournalId(corpusId, "corpusId");
+      if (!/^journal-copy-[a-f0-9]{32}$/u.test(discardedCorpusId) || expectedEpoch !== 0) {
+        throw new ValidationError("Only a fresh sealed journal copy can be discarded.");
+      }
+      await mutate(caseId, async (candidate) => {
+        const reference = candidate.journal_corpora.find((item) => item.corpus_id === discardedCorpusId);
+        if (!reference) return null;
+        if (reference.active_generation !== expectedGeneration || reference.manifest_object_id !== expectedManifest
+          || reference.visibility_epoch !== expectedEpoch || reference.previous_generations.length) {
+          throw new ValidationError("The unnamed journal copy changed.", { code: "REVISION_CONFLICT" });
+        }
+        const directory = privateJournalCorpusDirectory({ rootDir, caseId, corpusId: discardedCorpusId });
+        await fs.rm(directory, { recursive: true, force: true });
+        await syncDirectory(path.dirname(directory));
+        candidate.journal_corpora = candidate.journal_corpora.filter((item) => item.corpus_id !== discardedCorpusId);
+        candidate.journal_corpus_keys = candidate.journal_corpus_keys.filter((item) => item.corpus_id !== discardedCorpusId);
+        return candidate;
+      }, { requireExisting: true, discardedCorpusId });
     },
     async getCurrentEpisode(caseId) { return structuredClone((await readRequired(caseId)).case_state.current_episode); },
     // `forReplyCheck` is set only by the audit input and the repair packet. It adds the older turns that hold the person's highest earlier

@@ -88,6 +88,13 @@ export async function loadPrivateRuntimeAccessFromEnvironment(environment = proc
       privateCaseAccessService,
       privateAuthContext,
       privateCaseAuthContexts,
+      ...(resolvedMode === "development" ? { createJournalStepAccess: (authorizationProvider) => createPrivateCaseAccessService({
+        rootDir: providers.rootDir,
+        heldRootDir: lock.rootDir,
+        authorizationProvider,
+        keyProvider: providers.keyProvider,
+        allowDevelopmentFileProvider: true
+      }) } : {}),
       close() {
         providers.close();
         return lock.release();

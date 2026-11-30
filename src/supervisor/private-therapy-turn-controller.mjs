@@ -102,6 +102,16 @@ export function createPrivateTherapyTurnController({
 
   const call = (method, args, authContext) => {
     requiredFunction(privateCaseSource[method], `privateCaseSource.${method}`);
+    const commitReply = modelRuntime.commitReply;
+    if (commitReply && method === "recordPrivateRuntimeInvocationEvent" && args[2].eventType === "INVOCATION_COMPLETED") {
+      const [caseId, turnId, event] = args;
+      return commitReply(caseId, (revision) => privateCaseSource[method](caseId, turnId, revision
+        ? { ...event, details: { ...event.details, journal_consent_revision: revision } } : event, authContext));
+    }
+    if (commitReply && ["freezeResponseEvidence", "commitPrivateRuntimeCandidate", "commitPrivateRuntimeAudit"].includes(method)) {
+      const usesJournal = method === "freezeResponseEvidence" && args[1].journal?.source_items?.some(({ kind }) => kind === "journal_quotation");
+      return commitReply(args[0], () => privateCaseSource[method](...args, authContext), usesJournal);
+    }
     return privateCaseSource[method](...args, authContext);
   };
   const loadCase = (caseId, authContext) => typeof privateCaseSource.loadPrivateRuntimeCase === "function"
@@ -386,6 +396,11 @@ export function createPrivateTherapyTurnController({
         // candidate, and leave the audit with a different packet from the one the producer saw.
         const record = await loadCase(caseId, authContext);
         const owned = snapshotsFor(record, runtimeTurn);
+        // A resumed turn can have saved quotations before it recorded an invocation result.
+        // Without a recorded consent epoch, it cannot prove those quotations are still authorized.
+        if (owned.some((snapshot) => snapshot.source_items?.some(({ kind }) => kind === "journal_quotation"))) {
+          await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { required: true });
+        }
         const governed = evidenceEnforced || owned.length > 0;
         const candidateCompleted = [...runtimeTurn.events].reverse().find(event => {
           if (event.event_type !== "INVOCATION_COMPLETED" || event.stage !== "candidate") return false;
@@ -691,6 +706,7 @@ export function createPrivateTherapyTurnController({
       }
 
       try {
+        if (runtimeTurn.state !== "APPROVED") await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn);
         await advance(runtimeTurn);
       } catch (error) {
         // A call whose response-evidence input changed under it is retried from the stored state.
@@ -708,12 +724,16 @@ export function createPrivateTherapyTurnController({
 
   return Object.freeze({
     async run(input) {
-      return queued(input?.caseId, () => executeRun(input));
+      const caseId = input?.caseId;
+      const run = () => executeRun(input);
+      return queued(caseId, () => modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, run) : run());
     },
     // Only the runner trial's controller offers these: the turn's authorization, for the page's stream before it listens (it needs
-    // no queue: it reads nothing of the case); its page's reconcile and "Delete this case", which wait for the case's queue.
+    // no queue: it reads nothing of the case); its page's reconcile and "Delete this case", which wait for the case's queue; and the
+    // case's queue itself, for the trial's journal steps that change a case's record (src/runner-trial/journal-steps.mjs).
     ...(closesTurns ? {
       authorizeTurn,
+      inCaseQueue: (caseId, operation) => queued(caseId, operation),
       async reconcile({ caseId, afterExchangeId = null, currentConversation = false, authContext } = {}) {
         return queued(caseId, () => reconcileCase({ caseId, afterExchangeId, currentConversation: currentConversation === true, authContext }));
       },

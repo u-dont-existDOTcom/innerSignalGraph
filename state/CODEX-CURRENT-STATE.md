@@ -1,5 +1,13 @@
 # Inner Signal Codex current state
 
+## Runner journal steps, stages 1 and 2 — 30 November 2026
+
+- **Owner decision and baseline.** Answer `i92 1a` splits draft PR #256 into stages 1 and 2 first, followed by stage 3 in a separate pull request. The review branch is `gpt/runner-journal-steps-1-2`, based on `main` at `8050a665a`. The source draft was read at `9fcf9ae81`.
+- **Scope.** People, Add a client, both consent records, withdrawal, Delete ordering, the sandboxed parser, a memory-only file preview and checked sealed server-copy import. The tests use invented journals. No model or sealed worker is part of these page flows. The Journal-tab consent's displayed words await the owner's approval.
+- **Later.** Whole-journal reading, copying a file into the vault and the owner's own journal are stage 3. Use one consent design across those paths. The split and its limits are recorded in [the journal design](../docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md), sections 4, 10 and 12.
+- **Review and verification.** Read-only review found and rechecked the fixes for the shared sealed-copy ID, rollback before a case exists, Delete during a lock wait, the owner case’s original Delete route, and stale consent in existing cold tests and replies. An interrupted reply cannot reuse journal evidence saved without its original consent revision. The final scoped review had no findings. See the draft pull request for the affected test sweep, rule-removal checks and the full gate on Node 24.18.0.
+- **Resume.** Check the draft pull request’s exact commit and package verification. Stage 3 remains a separate change. Keep the source draft, `main` and the deployed runner untouched.
+
 ## Anthropic spending caps for connector draft review — 28 November 2026
 
 - **Owner decision and baseline.** Answer `i87 1b` approved using the owner's Anthropic API key for connector draft review with a daily cap. The branch `claude/draft-review-daily-cap-20261128` starts at `main` `4ef61443c` (draft PR #257). Fix round 2 added the owner's monthly spending limit. Fix round 8 addressed the sixth review of `197cfe359` in `eae00e3b6`.

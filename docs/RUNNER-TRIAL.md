@@ -79,7 +79,7 @@ One folder outside the checkout, only yours (mode 0700): `$HOME/.local/share/inn
   server through its environment, nowhere else. Nothing prints a key or a token. This is the development file provider, not
   OS-backed security: whoever can read your files can open the vault. If the file goes missing while the vault or the client list
   holds anything, the command stops instead of making new keys, which couldn't open them.
-- `clients.json` (mode 0600), once you add a client: each client's label, case and journal consent (below).
+- `clients.json` (mode 0600), once you add a client: each client's label, case and both consents (below, "People and consent").
 - `released-rules/`: a private (0700) snapshot of `origin/stable`'s `plugins/inner-signal-therapy`, extracted with `git archive`.
   Before starting the server the command quietly tries `git fetch origin stable`; if that fails it uses the local ref. A complete
   snapshot is published through an atomically replaced commit link, never an in-progress extraction.
@@ -124,13 +124,43 @@ client's own words, so your own notes don't belong there. The server refuses a c
 and each client's token opens only that client's case. A client added while the trial runs is counted on the page until the next
 start, which Restart at the top of the page makes for a runner the icon started; a consent recorded meanwhile takes effect then too.
 
+## People and consent
+
+The page's **People** tab shares the functions behind `--add-client` and `--journal-consent` (`src/runner-trial/people.mjs`).
+See sections 4.2, 4.3 and 4.10 of the [journal design](superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md).
+
+- **Add a client** takes the label in the request's body alone, never in an address; the page keeps no label in the browser's storage.
+  The client's row says "Ready after a restart" until the next start gives the case its grant.
+- **Record consent** shows the two questions in the words you read out, you tick what the client agreed to, and the page repeats it
+  before recording it with the time. Version 2 of the journal consent names both companies and the planned whole-journal reading by
+  OpenAI's GPT. The separate, optional consent covers the planned Journal tab. The tab consent
+  can be recorded only while the journal consent stands, and counts only while both do; withdrawing the journal consent leaves the tab
+  consent's record as it is, so it counts again once the journal consent is recorded again (the page says so, and each can be
+  withdrawn from the same place). A consent recorded in version 1's words still holds for what it named, and the page shows it as given
+  in the earlier words, with "Ask again in the new words"; `--journal-consent confirm` now shows version 2's words and does the same.
+- **Delete this case** first stops the case's journal work and admits none until it is over (`createRunnerJournalSteps`,
+  `stopForDeletion`). Delete keeps both consent records.
+
+**Add journal** previews one PDF, UTF-8 text or Markdown, or Word file of up to 64 MB under version 2 consent. The filename stays in
+the browser. The preview shows counts and dates and stays in memory for up to 15 minutes. Cancel, journal consent withdrawal,
+Delete and restart drop it. The People tab and upload routes make no model calls. A `.sealed.json` server copy uses the same button
+under either standing consent version and goes straight into the encrypted vault after the import checks. **Key for a copy from
+the server** shows the public key for the export. A later pull request adds whole-journal reading, copying a file into the vault
+and using your own journal. See `src/runner-trial/journal-previews.mjs` and `tests/runner-journal-upload.test.mjs`.
+
+A change to the list waits up to ten seconds for the trial folder's lock. The page rejects a confirmation if the consent has changed
+since the question was shown. The page accepts a withdrawal from a stale view, even during an upload. The routes use the Run log's
+owner-page checks and are available only with the trial on. `GET /v1/runner/people` reads the list. `POST /v1/runner/people/add` and
+`POST /v1/runner/consent` read JSON objects of up to 1 KiB. The Journal-tab wording is shown and recorded as in the original draft
+pull request #256 and awaits the owner's approval. See `tests/runner-journal-steps.test.mjs`.
+
 ## A client's journal
 
 A client's journal can inform their replies only through the session-use journal reader (pull request 241), with
 `--response-evidence` on, and only when all three hold for that client at that moment:
 
-1. **Consent.** You confirm that the client agreed to their journal being used in these sessions, and to their words and journal
-   excerpts going to the companies that run the trial's workers (with `--provider mixed`, Anthropic and OpenAI):
+1. **Consent.** You confirm that the client agreed to the journal consent's words (above, "People and consent"), on the People tab or
+   with the command:
 
    ```bash
    node scripts/runner-trial-start.mjs --journal-consent confirm

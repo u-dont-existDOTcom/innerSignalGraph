@@ -11,6 +11,9 @@ a test or in a log.
 
 ## What the owner decided
 
+- **i92 `1a`** (30 Nov 2026): ship stages 1 and 2 from draft pull request #256 on their own, with review rounds until a review
+  finds nothing. The whole-journal reading (4.6), the first file copy (4.7) and the owner's own journal are **stage 3, a later
+  pull request**, with one consent design for every path.
 - **i81 `1b 3a 4a 5b 6a` (26 Nov), the choices this design put to him:**
   - **1b, reading first,** as his order of 18 Oct 2026 says (below): a model reads each uploaded journal whole before its copy is
     built (section 4.6). The import's reader is GPT, so the whole journal goes to OpenAI, and the consent step says so (4.3).
@@ -139,24 +142,25 @@ a test or in a log.
 3. **Consent.** For a client, "Record consent" shows the two questions to ask them, and records what they agreed to, with the time:
    that InnerSignal may use their journal in these sessions (when it is added, the whole journal goes to OpenAI, whose model reads
    all of it before it is copied in; in the sessions and their tests, their words and journal excerpts go to Anthropic and OpenAI);
-   and, separately and optionally, that he may see their Journal tab. For himself, "Use my journal" records the first part, in the
-   same words. Each can be withdrawn from the same place. A consent recorded in the earlier words, which didn't name the reading, is
+   and, separately and optionally, that he may see their Journal tab. Each can be withdrawn from the same place. Using his own
+   journal is **stage 3, a later pull request**. A consent recorded in the earlier words, which didn't name the reading, is
    shown as such, and Add journal asks for it again (4.3).
-4. **Add journal.** He chooses a file, or drops it on the person's row. The kinds accepted are listed beside the button: PDF with
-   text, `.txt`, Markdown, Word `.docx`. Nothing is kept yet.
+4. **Add journal.** He chooses a file, or drops it on the person's row. The kinds accepted are PDF with text, `.txt`, Markdown,
+   Word `.docx` and a sealed server copy. A PDF, text, Markdown or Word upload stays in memory for preview. A sealed server copy
+   goes through the checked import to the encrypted vault.
 5. **What it read.** The page shows numbers and dates only, never words: entries, the first and last date, days with writing,
    entries without a date, pages that have no text or hold a picture (which the reading can't read), dates that read two ways (with
    the choice of day first or month first), whether the questions tool can write a cold test from it, and the reading it takes: how
-   many pages, about how many calls and roughly how long (4.5). Then "Read it and copy it in" or "Cancel". The first says once more
-   what goes where before anything leaves: the whole journal, page by page, to OpenAI (GPT, through the runner's signed-in Codex, on
-   his ChatGPT plan).
-6. **Reading.** The row shows numbers only: "Reading: page 37 of 120; 36 read, 1 not read; 41 minutes so far, about 1 hour 20
+   many pages, about how many calls and roughly how long (4.5). The preview offers Cancel and says that copying the file in comes
+   with the next build.
+6. **Reading (stage 3, a later pull request).** The confirmation says where the whole journal goes, page by page: OpenAI (GPT,
+   through the runner's signed-in Codex, on his ChatGPT plan). The row shows numbers only: "Reading: page 37 of 120; 36 read, 1 not read; 41 minutes so far, about 1 hour 20
    minutes left at this pace", with Stop. The page may be closed meanwhile: the reading runs in the runner. Restart and Stop at the
    top ask first, and pause it; "Go on reading" goes on from where it stopped, and no page already read is sent again (4.6).
 7. **Pages not read.** A page that GPT refused or didn't answer in form, that holds a picture or no text, or whose answer didn't hold
    up is named by its number and reason. "Read again" sends again the pages whose reason allows it, never one GPT may have refused;
    otherwise "Cancel": no copy is made without every page (4.6).
-8. **Copied in.** Once every page is read, the copy is built in the person's encrypted case. The row says: "Not tested yet: no reply
+8. **Copied in (stage 3, a later pull request).** Once every page is read, the copy is built in the person's encrypted case. The row says: "Not tested yet: no reply
    uses it."
 9. **The cold test.** "Run the cold test" first says what goes where (GPT writes the questions from passages of the copy and answers
    them; Claude judges the answers), about how many calls, and on whose plans. The row then shows its progress in numbers, and the
@@ -287,6 +291,9 @@ models comes once pull request 1 is merged, before any person's journal (i81 6a,
 
 ## 4. The page's journal steps
 
+Stages 1 and 2 add People, the consent steps, the sealed server-copy import and the file preview. Opening People, adding a client,
+recording or withdrawing consent, and uploading or previewing a journal make no model or sealed-worker calls.
+
 **4.1 Where they run.** In the server, which holds the vault's writer lock: a new service of the trial controller
 (`src/runner-trial/journal-steps.mjs`), behind owner-page routes with the Run log's checks (no bearer token, a loopback Host, a
 matching Origin, no-store), each refusing a case that isn't one of the trial's. A change of the client list, of a receipt or of the
@@ -307,20 +314,30 @@ a step writes to the vault it writes under a grant made in the process for that 
 `oneTimeGrant`), with the scopes and purposes the store asks: read and write, with `archive`, `organize_search` and `session_use`, for
 a reading, a copy and its checks, as the command's import has; write with `delete` for a tombstone. The server's own grants stay as
 they were minted at start. With the trial off, none of these routes or tabs exists.
+In stages 1 and 2, Delete drops the preview and drains admitted journal work, with the parser child tracked by the same process
+registry shutdown drains. Work keeps the person's consent revision from admission. A shared guard checks it when a preview is
+kept in memory and when an import commits. Withdrawal and Delete remain available during journal work.
 The routes (`POST` with JSON unless said, and the preview with `application/octet-stream` alone, which a page of another site can't
 send here without a preflight the server never answers; no label, theme or file name ever goes in a URL):
 
 | Route | What it does |
 |---|---|
+| `GET /v1/runner/people` | shows each person and their consent state and words (4.3) |
 | `/v1/runner/people/add` | adds a client (4.2) |
 | `/v1/runner/consent` | records or withdraws a part of a consent (4.3) |
 | `/v1/runner/journal/preview` | takes the file's bytes, reads them and answers with numbers (4.4, 4.5) |
-| `/v1/runner/journal/read`, `/v1/runner/journal/read/stop` | starts a preview's reading, goes on with a stopped one, reads pending pages again, or stops it (4.6) |
-| `/v1/runner/journal/copy`, `/v1/runner/journal/cancel` | builds the copy again after one that failed before its publication (a reading with every page read builds its copy by itself); drops a preview or a reading (4.6, 4.7) |
+| `/v1/runner/journal/copy-key` | shows the recipient's public key for a sealed server copy (4.4) |
+| `/v1/runner/journal/cancel` | cancels an upload or drops the preview (4.5). Cancelling a reading comes in stage 3. |
+| `/v1/runner/journal/read`, `/v1/runner/journal/read/stop` | starts, resumes or stops a reading, or reads pending pages again (4.6, stage 3) |
+| `/v1/runner/journal/copy` | rebuilds a file copy that failed before publication (4.7, stage 3) |
 | `/v1/runner/journal/cold-test`, `/v1/runner/journal/cold-test/stop` | starts or stops a person's test (4.9) |
 | `GET /v1/runner/journal/status?caseId=` | each person's journal state, in fixed words and numbers (4.6, 4.9) |
 | `GET /v1/runner/journal/days?caseId=`, `/v1/runner/journal/then-and-now` | the Journal tab (section 5) |
 | `/v1/runner/restart`, `/v1/runner/stop` | IS24's rest (built: pull request 254) |
+
+The preview reads `X-Runner-Case` and `X-Runner-Journal-Kind`. The page sends a random `X-Runner-Journal-Upload` ID so Cancel can
+name an active upload with `{caseId, uploadId}`. A finished file preview uses `{caseId, previewId}`. The server drops a finished
+preview if its response cannot be sent. The copy-key route returns only the public half on the person's row.
 
 **4.2 Add a client.** A text field and "Add", with `validateClientLabel`'s rule (one line of 1 to 80 characters; no two labels alike
 but for capitals). The server does what `addClientLocked` does (the keys first, then the list), and the command and the page share
@@ -352,8 +369,12 @@ as the page's note says today. A withdrawal of the tab consent hides the tab alo
 `session_use` at the next start, and the page says so; the upload, the reading and the test need no restart, since they use grants
 of their own. The owner's own case gets an `own_journal` entry with the same fields but no tab consent; the gate and the start script
 treat it as a client's (his grant holds `session_use` while his own consent stands, and his case, once it has read his journal, stops
-while its gate is closed). The command `--journal-consent` keeps working on the first part; from pull request 3 it shows version 2's
-words and records them.
+while its gate is closed). **The owner's own journal is stage 3, a later pull request.** The command `--journal-consent` shows
+and records version 2's words for the client's journal consent.
+A consent can be recorded for a client added since the start. The grant takes effect from the next start. The Journal-tab consent
+uses the words from draft pull request #256 for display and recording. Those words await the owner's approval.
+
+> The person who runs these sessions may see my Journal tab on their computer: the days I wrote on, and short passages of my journal in my own words, with their dates.
 
 **4.4 Add journal: the kinds and the limits.** Shown under a person whose journal consent stands (for a client, once restarted after
 being added); a file needs it in version 2's words, a sealed copy from the server in either (4.3). One file at a time, up to 64 MB (the journal import's own limits are 128 MB and 20,000 pages). The
@@ -365,13 +386,13 @@ never leaves the browser. The server checks the kind by the bytes before parsing
 - `.txt`, `.md`, `.markdown`: must be UTF-8 (a byte-order mark is kept, as today); read as text, Markdown marks and all, so a date in a
   heading (`## 3 March 2019`) or a `Date:` line opens an entry as the date reader allows.
 - `.docx` (new: `src/journal-import/parsers/docx-adapter.mjs`, in the same child process, which is also allowed to read the one file
-  `src/core/zip.mjs`, by its exact path, and nothing else beyond what it reads today): a ZIP read by `readZipEntries` under tighter
-  limits (at most 1,000 entries, and a new maximum output length for each entry's inflation, so a lying size stops early), of which
-  only `word/document.xml` is read. Its XML is read by a small tokenizer that refuses a `DOCTYPE` or an entity declaration (nothing is
-  expanded). The text comes from `w:t` runs, with `w:tab` as a tab, `w:br` and `w:cr` as line breaks, each `w:p` as a paragraph (a blank
+  `src/core/zip.mjs`, by its exact path, and nothing else beyond what it reads today): a ZIP read by `readZipEntries` with at most
+  1,000 entries and at most 32 MiB per entry and 64 MiB total in declared uncompressed sizes. The reader inflates only
+  `word/document.xml` and stops inflation at the entry's declared size. Its XML tokenizer refuses DOCTYPE and entity declarations.
+  It resolves XML's predefined and numeric character references. The text comes from `w:t` runs, with a `w:tab` in a run (`w:r`) as a tab, `w:br` and `w:cr` as line breaks, each `w:p` as a paragraph (a blank
   line between paragraphs, so each can be a quote of its own) and table cells as paragraphs. Text deleted or moved away in tracked
-  changes (`w:del`, `w:delText`, `w:moveFrom`) and field instructions are left out; inserted and moved-in text (`w:ins`, `w:moveTo`) is
-  kept. Headers, footers, footnotes, comments, pictures, text boxes and the fallback copies Word keeps of them (`w:txbxContent`,
+  changes (`w:del`, `w:delText`, `w:moveFrom`), deleted rows and cells, and field instructions are left out. Inserted and moved-in
+  text (`w:ins`, `w:moveTo`) is kept. Headers, footers, footnotes, comments, pictures, text boxes and the fallback copies Word keeps of them (`w:txbxContent`,
   `mc:Fallback`) aren't read, and the preview says so. The result is one text, of media type
   `application/vnd.openxmlformats-officedocument.wordprocessingml.document`, of which every quote is a span.
 - Anything else, or bytes that don't match the extension: refused in plain words, with nothing read. Not yet: ZIP exports with
@@ -382,6 +403,12 @@ export ("Key for a copy from the server"). So neither `--copy-key` nor `--import
 again: 1b is about an uploaded file, and a server copy is the server's published generation as it was built there, which the order
 leaves as it is; so it needs no reading, and a consent in version 1's words is enough for it, as today.
 
+As built (pull request 3, stage 2). A sealed server copy goes through the checked import on the upload route and returns counts. During a sealed import, Restart and Stop answer busy (`409 RUNNER_BUSY`). Ask again when it finishes. On Cancel, the page stays open for the upload's answer, including when the copy was already kept. The server re-reads the person's journal consent before each encrypted object or chunk and again under the trial lock before naming. A change to the journal consent stops that upload, including withdrawal followed by reconfirmation. While a file preview is running, it watches for changes to the client list and checks the same consent again before returning the preview. A stopped import attempts to remove its own fresh, unnamed corpus and any source reservation it made. A cancelled update may already have removed the previous copy's cold-test receipt and attempt marker. Naming takes the trial lock in the same hold as clearing both files again. If the following directory sync fails, the page says the copy was kept and asks the owner to restart before relying on it. If releasing the lock fails after the list was saved, the page says the copy was kept and asks the owner to stop the runner and follow the lock instructions when starting it again.
+
+The text upload recognizes the export's flat JSON envelope when its first 1,024 bytes contain the opening object and complete scalar fields up through the top-level `"kind": "runner_journal_copy_sealed"` field and its following comma or closing brace. It accepts a leading UTF-8 BOM and JSON escapes and applies the sealed import's own size limit. A reordered envelope with a long ciphertext before `kind` can pass the text check. The sealed import itself accepts reordered fields.
+
+As built limit. If rollback fails with a staging record left behind, the page says “The runner couldn't clean up the unfinished server copy.” If the runner ends before rollback, the upload may lose its answer. Retrying the stranded file after the runner is back says “The server copy couldn't be imported. Try the same copy again or export a new one.” Use **Delete this case** to clear the unfinished copy, then import the same server journal again. Delete clears the recipient key, so show a new key on the person's row and export the same journal sealed for that key before adding it again.
+
 **4.5 What is shown before anything is kept.** The file is parsed in the child process (no network, no file read beyond its code, and
 no write at all). In the server's memory its text is then cut by the quote index's own segmentation (`splitQuoteUnits`), its date
 lines are read by the index's date reader (`entryDateLine`, `dateLineValue`, `timeOrderRun`), once each way for all-numeric dates,
@@ -389,7 +416,8 @@ and its reading pages are cut (4.6): the order allows segmentation and an invent
 generation, graph, word list or other index is built before the reading's receipts verify (4.7), and the counts below come from the
 segments and date lines alone. Nothing is written to disk and nothing goes to a model. The preview is held in memory under a random id bound to its
 person's case (a copy of it for another case is refused), for at most 15 minutes, one per person (a new one replaces it) and at most
-three at once; it is dropped on Cancel, on Delete and on a restart, and becomes the person's reading on "Read it and copy it in" (4.6).
+three at once. The preview belongs to the consent revision it was made under. Cancel, journal consent withdrawal, Delete and
+restart drop it.
 Its answer holds numbers and dates only:
 - the kind and the size; for a PDF, its pages, the pages without text, the pages with a picture, and the pages whose reading order may
   be off (read, but no date is carried across them);
@@ -400,19 +428,26 @@ Its answer holds numbers and dates only:
 - for Add more: the entries already in (left as they are), the new ones, and the new ones dated before the copy's last date (which the
   date reader may leave undated, as out of the journal's order);
 - whether the questions tool can write a cold test from it (section 3.1's 24 passages);
-- the reading it takes (4.6): its pages, those it can't read (no text, a picture) and those it won't send (4.6, "Held back"), the
-  calls (one a page, and about one more for every twelve pages to sum them up) and roughly how long, at half a minute to a minute and
-  a half a page (a guess, not a measure; the reading's progress shows its own pace);
-- "Nothing is kept until you press Read it and copy it in. This step sends nothing anywhere."
+- for the planned reading (4.6), the estimated pages and the counts of pages that are unavailable or held back. The estimate uses
+  one call per sendable page. If every page is sendable, the lower estimate includes one synthesis call and the upper estimate
+  groups two items per packet at each synthesis level. The estimates use 30 and 90 seconds per call, respectively;
+- a fixed line saying that copying it in comes with the next build.
 
-**4.6 The reading (i81 1b).** "Read it and copy it in" starts it, once the page has said again what goes where, while the preview is
+As built (pull request 3, stage 2). The preview gives the child bytes over IPC. All three child formats can read `parser-child.mjs`, `network-guard.mjs`, and their own adapter in `src/journal-import/parsers/`. The Word child can also read `src/core/zip.mjs`. The PDF child can also read `node_modules/` for PDF.js and its dependencies. The text and Markdown child reads only the two shared files and `text-adapter.mjs`. The parser's file-path caller also grants its one input file. Node permissions give all three children no file write grant. Before reading bytes, the child disables automatic diagnostic reports for signals, fatal errors and uncaught exceptions, and clears the report directory. The network guard blocks Node network modules through imports, CommonJS require, and `process.getBuiltinModule`. It also blocks `fetch` and `WebSocket`. The server preflight applies the import's 20,000-page ceiling separately to entries, date lines, paragraphs, and the estimated maximum number of quote pieces. Segmentation and date ordering both yield and check for a stop between slices.
+
+The preview caps entries and date lines at the source import's 20,000-page ceiling and yields between the two date readings.
+A ready preview is held for 15 minutes from its creation. The three slots include uploads in progress, and a replacement takes
+the previous ready preview's slot. The page shows the date order and offers Cancel.
+
+**4.6 The reading (i81 1b), stage 3, a later pull request.** "Read it and copy it in" starts it, once the page has said again what goes where, while the preview is
 live and under a journal consent in version 2's words, read again under the trial folder's lock.
 - **Its pages.** A PDF's pages, as the import reads them. A text, Markdown or Word file has none, so the program cuts its text into
   reading pages before anything leaves: whole passages as the quote index's segmentation cuts them, in order, at most 4 KB of text and 40 passages a page (the
   stretch the pointer pass counts as a page of a journal without pages), each ending before an entry line when one falls in the
   page's last quarter; a passage over 4 KB is a page of its own, and one over the reader's 60,000 characters is a page it can't take
   (`reader_unavailable`). Each reading page is one source text of the copy, so the copy's dates are read across them in order, as
-  across a PDF's pages.
+  across a PDF's pages. If a cut leaves no whitespace between two pages of the same text, keep `joins_previous: true` from the preview
+  on the second page's quote-generation representation and source record. Add more rejoins that cut before comparing normalized entries.
 - **Stored before anything is sent.** The press makes the copy's corpus in the person's case (`journal-upload-` and 32 random
   hexadecimal characters, unpublished) and stores the reading pages' texts in it, encrypted, under the step's grant; inside the
   case's queue and then under the folder's lock, the list names it as the person's reading (`journal.reading`: the corpus, the file's
@@ -510,13 +545,13 @@ live and under a journal consent in version 2's words, read again under the tria
 - **Withdrawal, Delete, Cancel.** Before each call, under the folder's lock, the deletion count, the consent (in version 2's words)
   and the reading the list names are read again: a withdrawal or a Delete stops it before the next call. Cancel takes the reading off
   the list; what was stored (the pages and their readings, encrypted, never published) stays unused until the case's Delete, since the
-  store deletes no single corpus (section 12).
+  store erases a single corpus only for a fresh unnamed sealed import that stopped (section 12).
 - **Time.** Not measured. A call carries a page's text and answers with up to 25 quotations and 30 findings, much more than the
   trial's writer calls, which took up to 20 s. At a guess of half a minute to a minute and a half a page, a journal of 100 reading
   pages (400 KB of text at most) takes roughly one to three hours with its ten or so summary calls, and one of 1,000 pages a day or
   more. A plan's limit stops it (`PLAN_LIMIT`), and "Go on reading" goes on later.
 
-**4.7 The copy.** Built by the server, with no other press, once every page is read and the receipts are signed. First the reading's
+**4.7 The first file copy, stage 3, a later pull request.** Built by the server, with no other press, once every page is read and the receipts are signed. First the reading's
 receipts are checked (`verifiedReadingFirstSynthesis`) for exactly the copy's source, reading and
 number of pages, and each stored page's text against its digest in the signed inventory (the gate checks the digests it is given,
 not the bytes); only then is any generation built, and the copy is made as `importJournalCopy` makes one, from a generation built
@@ -667,9 +702,11 @@ just now", with a code, never its words.
 
 ## 6. Data flows to models
 
+Stages 1 and 2 keep all new page operations local. The whole-journal reading below is stage 3, a later pull request.
+
 | Step | What leaves the laptop | To | Decided |
 |---|---|---|---|
-| Add journal, the preview, building the copy, a server copy's import | nothing | | |
+| People and consent, Add journal, the preview, a server copy's import, building the file copy after stage 3 reading | nothing | | |
 | The reading ("Read it and copy it in", "Go on reading", "Read again"; Add more's new pages) | the whole journal, page by page: each reading page's exact text, number and digest, with the reader's fixed instruction and the adapter's routing fields; then, to the summary calls, either up to twelve pages' overviews and findings with their page numbers, digests and opaque references, or, a level up, the summaries below with their opaque references and meaningful changes (never a quotation array; a finding, a summary or a change is free text and may repeat the journal's words), compared within the journal alone | OpenAI (GPT through the trial's Codex, on the owner's ChatGPT plan; pinned) | i81 1b (the order of 18 Oct) |
 | The Journal tab | nothing | | the first slice: no model (it reads the reading's marks, kept with the copy: i83 1a) |
 | The questions tool, writing | up to 90 sampled passages in a run's first draws, 150 at most (exact words, entry dates), and the instructions | OpenAI (GPT through Codex, on the owner's ChatGPT plan; in pull request 1 on invented journals only, then under a consent in version 2's words: section 3) | i77 3a |
@@ -685,6 +722,8 @@ the test what a reply's search returns for each question, as built. The person's
 reading and both companies.
 
 ## 7. Where each part lives
+
+The file map includes the later pull requests in section 10.
 
 - **New:** `src/journal-import/parsers/docx-adapter.mjs`; `src/journal-import/journal-upload.mjs` (the generation from a parsed file,
   the reading pages of a file without pages, the entries across pages and their comparison for Add more, the preview's counts, the
@@ -831,25 +870,25 @@ tool in `tests/runner-cold-questions.test.mjs`, those marked the command's in `t
 
 ## 10. How it ships
 
-Six pull requests, then the graph's own design and build (4b, the owner's i84 1c), each with a second review (GPT's; for pull request
+The pull requests below, then the graph's own design and build (4b, the owner's i84 1c), each with a second review (GPT's; for pull request
 1, a separate Claude reviewer's, GPT's week being kept for the owner's daily news check), the full test gate and its table of rules
 taken out, and each merge brought to the owner.
-The reading (i81 1b) makes the journal steps too large for one, so they are split in two (3 and 4), and the tab and the switches
-move down one:
+The owner split row 3 into two pull requests (i92 1a). Stages 1 and 2 come first, with review rounds until a review finds nothing.
 
 | # | What | Waits for | Rough effort |
 |---|---|---|---|
 | 1 | The questions tool (section 3) and the cold test's job shared by the command and, later, the server (`cold-test-job.mjs`); the command runs a test with GPT's questions (`--cold-test --gpt-questions`), on invented journals only (section 3) until the consent in version 2's words comes with 3. Built in one pull request with this design, which it carries | the owner's yes to this design (i81, given) | 1.5 to 2 days |
 | | **The measured run (i81 6a):** the tool and the test with the real models on an invented journal, about 200 calls on the owner's plans: how often a good copy passes, what the key check drops and how often an unanswerable question's subject is told of without being named (both against the journal's known contents), the calls and the minutes. The numbers come back to him, with the choice to keep 2b or loosen it (his i77 note) | 1 merged; the lane runs it | half a day, plus the calls |
 | 2 | IS24's rest: a launcher and the icon, Restart and Stop on the page, the owner's switches kept in the launcher's settings | built and merged as pull request 254 (26 Nov) | done |
-| 3 | The journal steps up to a first copy: the People tab, adding a client, both parts of the consent in version 2's words, Add journal (PDF, text, Markdown, Word, a server copy), the preview, the reading (4.6), the copy (4.7), withdraw; the owner's own journal | 1 | 3 to 3.5 days |
+| 3, stages 1 and 2 | The People tab, adding a client, recording both parts of consent and withdrawing, Add journal (PDF, text, Markdown, Word, a server copy), and the file preview | 1 | |
+| 3, stage 3 | Whole-journal reading (4.6), the first file copy (4.7) and the owner's own journal | Stages 1 and 2 reviewed, with one consent design for all stage 3 paths | |
 | 4 | Add more (4.8) and the cold test from the page, with its status (4.9) | 3 | 1.5 to 2 days |
 | 4b | The graph of the 18 Oct order (i84 1c): its own design first; then the graph from the reading's findings, compared with the index alone on invented questions about time and contradictions; replies use it only if it does better | 3 and 4; its design | not estimated |
 | 5 | The Journal tab: days with writing, then and now, what i83 1a chose (5.4), Hide, the moment of showing | 3 (and 4 for a pending copy) | 1.5 to 2 days |
 | 6 | IS23's switches: the journal for each conversation, and the check of each reply, with the seconds each adds | IS22's run on invented cases | 1 day |
 
 IS24's rest came first (merged as pull request 254): a consent and a new client take effect only at a start, and the page's Restart
-makes it without a terminal. The reading is part of a first copy, so it comes with 3; the measured run of 6a measures the questions
+makes it without a terminal. The reading is part of the first file copy, so both come with stage 3. The measured run of 6a measures the questions
 tool and the test, not the reading, whose pace the reading's own progress shows (4.6). IS23 comes last: a journal is used only with
 the check of each reply on, which is IS22's question, and the seconds each switch adds come from IS22's run. The efforts are rough
 calendar days of a helper session with its reviews, not measured: about 9 to 11 days from here, the measured run included, plus the graph (4b), not estimated until its design.
@@ -862,15 +901,35 @@ long, so Restart and Stop pause it instead (4.6).
 
 Of the six choices this design first put to him (question i81), five were answered, `1b 3a 4a 5b 6a`; the second was asked again
 as i83 and answered `1a`. Whether his 1b also asks the runner for the later stages of his 18 Oct order, the graph and its checks,
-was asked as i84 and answered `1c` (see "What the owner decided"). No choice of this design is open.
+was asked as i84 and answered `1c` (see "What the owner decided"). The Journal-tab consent's displayed wording awaits the owner's
+approval.
 
 ## 12. Limits
 
+### Stages 1 and 2
+
 - The copy is protected like the rest of the trial, by its development key file: whoever can read the owner's files can open the
   vault (and the digests of hidden passages, beside it).
+- The existing vault envelope holds an unkeyed SHA-256 of each object's plaintext. Someone who can read the envelope files can
+  confirm a guess of an object's exact content or see that two objects are equal without the key. Changing that requires keyed
+  digests and a migration. New sealed-copy IDs use a keyed fingerprint. The runner recognizes existing sealed-copy IDs.
 - A preview's text stays in the server's memory until it is dropped (minutes); text in memory can't be wiped.
-- A replaced or withdrawn copy is tombstoned, not deleted (the store deletes no single corpus): its encrypted objects stay until
-  Delete, so each Add more adds a copy's size; so does a cancelled reading's stored text and readings.
+- If the browser leaves just as a preview response is being sent, the server can finish sending it before the browser learns its
+  ID. The preview can occupy its slot until it expires 15 minutes after creation.
+- Withdrawing journal consent closes the journal gate. A client case that has already used its journal stops as a whole. The named
+  copy stays published and unused until consent is confirmed again or the case is deleted (i77 4a and i75 2a).
+- The encrypted objects of a previous sealed copy can remain until Delete. A stopped sealed import can remove the fresh, unnamed
+  corpus it created. If rollback fails, the recovery steps in 4.4 apply.
+- Dates are read from date lines at the start of a line, in English and French. A journal dated another way or only by its file names
+  (daily-note folders) has no days with writing and no months for then and now.
+- Word's headers, footers, footnotes, comments and text boxes aren't read, nor PDF pages without text.
+- The questions tool needs 24 passages to draw from. The preview only reports whether the estimated count reaches that floor.
+- The Journal-tab consent's displayed words await the owner's approval. The tests use invented journals.
+
+### Stage 3 and related later work
+
+- Tombstoned copies keep their encrypted objects until Delete, so each Add more adds a copy's size, as do a cancelled reading's stored
+  text and readings.
 - The reading sends the whole journal to OpenAI and is a long run on the owner's ChatGPT plan (4.6: roughly one to three hours for 100
   reading pages, not measured). Its findings and summary are GPT's provisional reading, kept encrypted with the copy and shown nowhere
   in this slice; no reply reads them.
@@ -880,9 +939,11 @@ was asked as i84 and answered `1c` (see "What the owner decided"). No choice of 
   held-back digests included. A copy without those pages, or a person's review of them, would be the owner's decision. The held-back
   digests (of passages and sentences) can miss a refused sentence split across two pages of a later reading: they keep a refused page
   from being sent again, and are no guarantee across every cut.
-- Dates are read from date lines at the start of a line, in English and French; a journal dated otherwise, or only by its file names
-  (daily-note folders), has no days with writing and no months for then and now.
-- Word's headers, footers, footnotes, comments and text boxes aren't read, nor PDF pages without text.
+- Once the owner's own case has read his journal, it stops like a client's while its gate is closed (a withdrawal, a lost receipt, a
+  changed reader or rule). A new pass or deleting that case are the ways on.
+
+### Cold-test and Journal-tab limits
+
 - The word list (5.4) can miss indirect wording, and the reading's mark has misses of its own. The key check (3.4) lowers the odds of a
   wrong key without removing them, and a journal may tell of an unanswerable question's subject without naming it. Each run writes new
   questions, and a pass after several runs may be by chance (the count is shown). A refusal by GPT in the questions tool drops a batch
@@ -922,13 +983,9 @@ was asked as i84 and answered `1c` (see "What the owner decided"). No choice of 
 - A phrase of an unanswerable question is checked for its characters and words (3.2), not for its meaning: words alone, spaced or
   joined by hyphens, can still read as a second question ("after the abacus did I lend it"), which the key check doesn't see, since
   unanswerable questions have no model check (3.4).
-- Once the owner's own case has read his journal, it stops like a client's while its gate is closed (a withdrawal, a lost receipt, a
-  changed reader or rule): a new pass, or deleting that case, are the ways on.
 - With `--provider codex` the cold test can't run with GPT's questions.
 - The page's words (the consent questions, the support line, the tab's sentences) are shown to the owner with the build that adds
   them.
-- Nothing here is measured or run on a real journal; of the build, pull request 1 is made with this design, and the rest is not
-  built.
 
 ## Appendix: Codex's reviews, and Claude's
 
@@ -1162,3 +1219,17 @@ usage, finding 2 below); eight P3s, each a sentence wider than the code; "VERDIC
 | 6 | P3: the not-enough stop said "for the rule", but the eight questions in other words are the tool's own need | The stop's words name both; the command's test reads them |
 | 7 | P3: 48 is what the tool needs (3.5), not what it aims at | The code's comment and 3.1 say "needs" |
 | 8 | P3: a test's title said that the order of the failures changes nothing; the third of either that comes first decides | The title says so |
+
+**Review 17** (28 Nov 2026, Codex, read-only and offline, of pull request 3's stage 1, `1e30523ad`): "not ready", two P2s and five P3s,
+all answered; recording a consent before the restart was found sound. GitHub's CodeQL also flagged the credentials' check and read as two
+steps, now one opened handle.
+
+| # | Finding | What changed after it |
+|---|---|---|
+| 1 | P2: a confirmation made on a stale view could undo a later withdrawal (and let an earlier tab consent count again) | A confirmation names the consent revision it was asked on (5.1's), the page's and the command's, and one asked on a view that changed since is refused under the lock (`RUNNER_CONSENT_CHANGED`); a withdrawal always holds |
+| 2 | P2: "from the next start" was false for a consent confirmed again while the grant already had `session_use` | The page and the command say it holds at once if it stood when the runner last started, otherwise from its next start |
+| 3 | P3: the page said "recorded" for a request that changed nothing, and kept "can't be read" after a good read | It says "Nothing changed"; a good read takes the line away |
+| 4 | P3: a failed write of the list sent the file system's message, which can name a path, and "not recorded" overstated what is known | Fixed words with the failure's code, saying to look again; the page reads the list again whenever the outcome can't be told |
+| 5 | P3: the Delete test's order came from two arrays put together, and a failing Delete was never made | One trace shared with the vault, the work held open after its last check, and a Delete the vault refuses |
+| 6 | P3: four tests would pass with their rule taken out (the order of the keys and the list, a label echoed in capitals, a streamed body over the limit, the command's words) | Each tested: the writes' order, a scan in any case, a body sent in chunks, the command's lines through stand-ins |
+| 7 | P3: the guide gave the People GET a JSON body | The two POST routes take one |

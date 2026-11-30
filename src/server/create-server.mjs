@@ -38,6 +38,7 @@ import { summarizeTrackerWindow } from "../case-state/tracker.mjs";
 import { createPrivateTherapyModelRuntime } from "../supervisor/private-therapy-model-runtime.mjs";
 import { createPrivateTherapyTurnController } from "../supervisor/private-therapy-turn-controller.mjs";
 import { createPrivateSupervisorDraftService } from "../supervisor/private-supervisor-draft.mjs";
+import { JOURNAL_UPLOAD_LIMIT, JOURNAL_UPLOAD_STATUS } from "../runner-trial/journal-previews.mjs";
 import { createRunnerTrialController, isRunnerEventHub, runnerEventLine } from "../runner-trial/trial-controller.mjs";
 import { loadRunnerRules } from "../runner-trial/released-rules.mjs";
 import { runnerLogFromRecord } from "../runner-trial/run-log.mjs";
@@ -230,16 +231,33 @@ async function readJson(req, maxBytes = 2_000_000) {
 // authorization; a request that carries its own bearer token is an authenticated agent acting for someone, which does not make
 // it the owner.
 const SUPERVISOR_PATH = /^\/v1\/case\/supervisor\/(prepare|submit|export|report-sent)$/u;
-const RUNNER_PAGE_ROUTES = new Set(["/v1/runner/clients", "/v1/runner/log", "/v1/runner/turn-details", "/v1/runner/reconcile", "/v1/case/delete", "/v1/runner/kept-plan/delete"]);
-const RUNNER_PAGE_GETS = Object.freeze(["/v1/runner/clients", "/v1/runner/log", "/v1/runner/turn-details"]);
+const RUNNER_PAGE_ROUTES = new Set(["/v1/runner/clients", "/v1/runner/people", "/v1/runner/log", "/v1/runner/turn-details", "/v1/runner/reconcile", "/v1/case/delete", "/v1/runner/kept-plan/delete"]);
+const RUNNER_PAGE_GETS = Object.freeze(["/v1/runner/clients", "/v1/runner/people", "/v1/runner/log", "/v1/runner/turn-details"]);
 // The page's Restart and Stop (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, sections 4.1 and 10), each
 // a JSON object of at most this many bytes that confirms it.
 const RUNNER_CONTROL_ROUTES = Object.freeze({ "/v1/runner/restart": "restart", "/v1/runner/stop": "stop" });
 const RUNNER_CONTROL_BODY_LIMIT = 1024;
+const JOURNAL_PREVIEW_ROUTE = "/v1/runner/journal/preview";
+const RUNNER_JOURNAL_STEP_ROUTES = Object.freeze(["/v1/runner/people/add", "/v1/runner/consent", JOURNAL_PREVIEW_ROUTE,
+  "/v1/runner/journal/cancel", "/v1/runner/journal/copy-key"]);
 // What the page is told while it can't restart or stop, in fixed words.
 const RUNNER_BUSY_WORDS = "Restart and Stop wait while a reply is being written or a case is being deleted: try again when it has finished.";
 const RUNNER_STARTED_FROM_TERMINAL_WORDS = "This runner was started from a terminal: restart or stop it there.";
-const RUNNER_STATUS = Object.freeze({ RUNNER_BODY_TOO_LARGE: 413, RUNNER_CLOSING: 503 });
+const RUNNER_STATUS = Object.freeze({
+  ...JOURNAL_UPLOAD_STATUS,
+  RUNNER_BODY_TOO_LARGE: 413,
+  RUNNER_CLOSING: 503,
+  RUNNER_CASE_UNKNOWN: 404,
+  RUNNER_FOLDER_BUSY: 503,
+  RUNNER_TRIAL_NOT_READY: 409,
+  RUNNER_CLIENTS_FULL: 409,
+  RUNNER_CLIENT_LABEL_TAKEN: 409,
+  RUNNER_CONSENT_WORDS_OUTDATED: 409,
+  RUNNER_CONSENT_CHANGED: 409,
+  RUNNER_TAB_CONSENT_NEEDS_JOURNAL: 409,
+  RUNNER_JOURNAL_CASE_DELETING: 409,
+  RUNNER_JOURNAL_CASE_DELETED: 409
+});
 const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/iu;
 const SUPERVISOR_STATUS = Object.freeze({
   SUPERVISOR_ARTIFACT_NOT_FOUND: 404,
@@ -394,33 +412,7 @@ async function readRunnerControlBody(req, res) {
   if (!/^application\/json(?:\s*;|$)/iu.test(String(req.headers["content-type"] ?? ""))) {
     throw supervisorError("SUPERVISOR_UNSUPPORTED_MEDIA_TYPE", "Runner requests must be sent as application/json.");
   }
-  const tooLarge = () => {
-    res.setHeader("connection", "close");
-    return Object.assign(new Error(`The request body must be at most ${RUNNER_CONTROL_BODY_LIMIT} bytes.`), { code: "RUNNER_BODY_TOO_LARGE" });
-  };
-  if (Number(req.headers["content-length"]) > RUNNER_CONTROL_BODY_LIMIT) throw tooLarge();
-  const body = await new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    let settled = false;
-    const settle = (finish, value) => {
-      if (settled) return;
-      settled = true;
-      req.off("data", onData);
-      finish(value);
-    };
-    const onData = (chunk) => {
-      size += chunk.length;
-      if (size <= RUNNER_CONTROL_BODY_LIMIT) { chunks.push(chunk); return; }
-      req.pause();
-      settle(resolve, null);
-    };
-    req.on("data", onData);
-    req.once("end", () => settle(resolve, Buffer.concat(chunks)));
-    req.once("error", (error) => settle(reject, error));
-    req.once("close", () => settle(reject, Object.assign(new Error("The request ended before its body did."), { code: "VALIDATION_ERROR" })));
-  });
-  if (body === null) throw tooLarge();
+  const body = await readRunnerBytes(req, res, RUNNER_CONTROL_BODY_LIMIT);
   let input;
   try { input = JSON.parse(body.toString("utf8")); }
   catch { throw Object.assign(new Error("The request body must be valid JSON."), { code: "VALIDATION_ERROR" }); }
@@ -428,7 +420,49 @@ async function readRunnerControlBody(req, res) {
   return input;
 }
 
-export function createInnerSignalServer({ config, providers, privateCaseStore = null, privateCaseAccessService = null, privateAuthContext = null, privateCaseAuthContexts = new Map(), privateTherapyController = null, privateSupervisorService = null, runnerTrialEvents = null, runnerTrialSettings = null, runnerLauncher = null }) {
+async function readRunnerBytes(req, res, limit, signal) {
+  const tooLarge = () => {
+    res.setHeader("connection", "close");
+    return supervisorError("RUNNER_BODY_TOO_LARGE", `The request body must be at most ${limit} bytes.`);
+  };
+  signal?.throwIfAborted();
+  const declared = Number(req.headers["content-length"]);
+  if (declared > limit) throw tooLarge();
+  const body = await new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    const settle = (finish, value) => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("close", onClose);
+      req.off("error", onClose);
+      signal?.removeEventListener("abort", onAbort);
+      finish(value);
+    };
+    const onData = (chunk) => {
+      size += chunk.length;
+      if (size <= limit) { chunks.push(chunk); return; }
+      req.pause();
+      settle(resolve, null);
+    };
+    const onEnd = () => settle(resolve, Buffer.concat(chunks, size));
+    const onClose = () => settle(reject, supervisorError("VALIDATION_ERROR", "The request ended before its body did."));
+    const onAbort = () => {
+      req.pause();
+      res.setHeader("connection", "close");
+      settle(reject, signal.reason);
+    };
+    req.once("error", onClose);
+    req.once("close", onClose);
+    req.once("end", onEnd);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    req.on("data", onData);
+  });
+  if (body === null) throw tooLarge();
+  return body;
+}
+
+export function createInnerSignalServer({ config, providers, privateCaseStore = null, privateCaseAccessService = null, privateAuthContext = null, privateCaseAuthContexts = new Map(), privateTherapyController = null, privateSupervisorService = null, runnerTrialEvents = null, runnerTrialSettings = null, runnerLauncher = null, createJournalStepAccess = null }) {
   const privateCaseSource = privateCaseAccessService ?? privateCaseStore;
   // The runner trial (INNER_SIGNAL_RUNNER_TRIAL): its controller and the hub that carries its events to the page. A caller that
   // brings its own controller (the loopback launcher, which shares one between its listeners, or a test) brings the hub too.
@@ -441,7 +475,7 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
       if (typeof privateTherapyController.authorizeTurn !== "function") throw new RuntimeError("A runner trial controller needs its turn authorization.", { code: "BAD_CONFIG" });
       runnerTrial = { controller: privateTherapyController, events: runnerTrialEvents };
     } else {
-      runnerTrial = createRunnerTrialController({ privateCaseSource, config, clientCaseIds: [...privateCaseAuthContexts.keys()] });
+      runnerTrial = createRunnerTrialController({ privateCaseSource, config, clientCaseIds: [...privateCaseAuthContexts.keys()], createJournalStepAccess });
     }
   }
   const automaticPrivateTherapy = runnerTrial?.controller ?? privateTherapyController ?? (privateCaseSource
@@ -700,14 +734,79 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
         if (input.confirmed !== true) return send(res, 400, { error: action === "stop" ? "Confirm to stop the runner." : "Confirm to restart the runner.", code: "VALIDATION_ERROR" });
         if (!launcherLink) return send(res, 409, { error: RUNNER_STARTED_FROM_TERMINAL_WORDS, code: "RUNNER_STARTED_FROM_TERMINAL" });
         const closed = workGate.close(action);
-        if (!closed.closed && closed.reason === "busy") return send(res, 409, { error: RUNNER_BUSY_WORDS, code: "RUNNER_BUSY", running: [...closed.running] });
+        if (!closed.closed && closed.reason === "busy") {
+          const error = closed.running.includes("copy") ? "Restart and Stop wait while a journal copy is being imported." : RUNNER_BUSY_WORDS;
+          return send(res, 409, { error, code: "RUNNER_BUSY", running: [...closed.running] });
+        }
         if (!closed.closed) return send(res, 409, { error: "The runner is already restarting or stopping.", code: "RUNNER_CLOSING" });
         try { await launcherLink.ask(action); } catch {
           // Nothing was asked of the launcher, so the runner goes on taking work.
           workGate.reopen();
           return send(res, 503, { error: "The launcher couldn't be reached: nothing was restarted or stopped.", code: "RUNNER_LAUNCHER_UNREACHABLE" });
         }
+        automaticPrivateTherapy?.journalSteps?.dropAllPreviews();
         return send(res, 202, { action, accepted: true });
+      }
+      if (req.method === "POST" && RUNNER_JOURNAL_STEP_ROUTES.includes(url.pathname)) {
+        const steps = runnerEvents ? automaticPrivateTherapy?.journalSteps ?? null : null;
+        if (!steps) return send(res, 404, { error: "Not found" });
+        res.setHeader("Cache-Control", "no-store");
+        if (supervisorChannelFor(req) !== "owner_ui" || Object.hasOwn(req.headers, "authorization")) {
+          throw supervisorError("SUPERVISOR_ORIGIN_REFUSED", "This action is only available from the application on this machine.");
+        }
+        assertOwnerChannelRequest(req);
+        if (url.pathname === JOURNAL_PREVIEW_ROUTE) {
+          if (!/^application\/octet-stream$/iu.test(req.headers["content-type"] ?? "") || Object.hasOwn(req.headers, "content-encoding")) {
+            throw supervisorError("SUPERVISOR_UNSUPPORTED_MEDIA_TYPE", "Send the file's bytes as application/octet-stream.");
+          }
+          const caseId = readCaseId(req.headers["x-runner-case"]);
+          const kind = req.headers["x-runner-journal-kind"];
+          const request = new AbortController();
+          let result;
+          const cleanup = () => {
+            req.off("close", requestClosed);
+            res.off("finish", cleanup);
+            res.off("close", disconnect);
+            res.off("error", disconnect);
+          };
+          // A request can close normally after its body. Keep watching the response until it is sent.
+          const requestClosed = () => { if (req.complete === false) disconnect(); };
+          const disconnect = () => {
+            cleanup();
+            if (res.writableFinished) return;
+            request.abort(supervisorError("RUNNER_JOURNAL_UPLOAD_CANCELLED", "The journal upload was cancelled."));
+            if (result?.previewId) steps.discardPreview({ caseId, previewId: result.previewId });
+          };
+          req.once("close", requestClosed);
+          res.once("finish", cleanup);
+          res.once("close", disconnect);
+          res.once("error", disconnect);
+          if (res.destroyed) disconnect();
+          try {
+            result = await steps.preview({ caseId, kind, uploadId: req.headers["x-runner-journal-upload"], signal: request.signal,
+              readBytes: (signal) => readRunnerBytes(req, res, JOURNAL_UPLOAD_LIMIT, signal) });
+            if (res.destroyed || res.writableEnded || request.signal.aborted) return disconnect();
+            try { send(res, 200, result); }
+            catch { disconnect(); res.destroy(); }
+            if (res.writableFinished) cleanup();
+          } catch (error) {
+            cleanup();
+            if (!request.signal.aborted) throw error;
+          }
+          return;
+        }
+        const input = await readRunnerControlBody(req, res);
+        if (url.pathname === "/v1/runner/people/add") {
+          const added = await steps.addClient({ label: input.label });
+          return send(res, 200, { added: true, number: added.number, ready: false });
+        }
+        const caseId = readCaseId(input.caseId);
+        if (url.pathname === "/v1/runner/journal/cancel") {
+          return send(res, 200, await steps.cancel({ caseId, previewId: input.previewId, uploadId: input.uploadId }));
+        }
+        if (url.pathname === "/v1/runner/journal/copy-key") return send(res, 200, await steps.copyKey({ caseId }));
+        const recorded = await steps.recordConsent({ caseId, action: input.action, parts: input.parts, words: input.words ?? null, revision: input.revision ?? null });
+        return send(res, 200, { caseId, changed: recorded.changed });
       }
       // The runner trial page's own routes (docs/superpowers/specs/2026-11-21-runner-trial-design.md, sections 6, 8 and 9): its
       // reconcile when it loads, "Delete this case" and, with the kept plan on, "Delete the kept plan". Only with the trial on (the
@@ -735,6 +834,13 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
             if (receipt?.rule === COLD_TEST_RULE.version && receipt.corpus_id === client.journal.corpus_id) passed.add(client.case_id);
           }
           return send(res, 200, runnerCasesView({ ownCaseId: runnerCaseId, clients, grantedCaseIds: granted, receiptsFor: (caseId) => passed.has(caseId) }));
+        }
+        if (url.pathname === "/v1/runner/people") {
+          // The People tab (design of 26 Nov 2026, section 2): "You" and each client on the list, with their labels and consents, for
+          // this page on this computer only.
+          const steps = automaticPrivateTherapy.journalSteps ?? null;
+          if (!steps) return send(res, 404, { error: "Not found" });
+          return send(res, 200, await steps.people());
         }
         const input = req.method === "GET" ? { caseId: url.searchParams.get("caseId") } : await readSupervisorBody(req);
         // A malformed or missing case id on the Details route gets the same fixed not-found as a malformed turn (Codex's review 5).

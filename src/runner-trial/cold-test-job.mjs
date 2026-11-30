@@ -1,3 +1,4 @@
+import { captureJournalConsent } from "./journal-consent-epoch.mjs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -61,10 +62,12 @@ export async function runColdTestJob({ trialDir, findClient, readClients, underL
   questions = null, writeQuestions = null, now = () => new Date() }) {
   if ((questions === null) === (writeQuestions === null)) throw new RuntimeError("The cold test needs its questions, or a writer of them.", { code: "COLD_TEST_JOB_INVALID" });
   const attempt = randomUUID();
-  const { caseId, corpusId, run } = await underLock(async () => {
+  const { caseId, corpusId, run, epoch } = await underLock(async () => {
     const client = await findClient();
     if (journalConsentState(client) !== "confirmed") refuse("COLD_TEST_NO_CONSENT", COLD_TEST_JOB_WORDS.COLD_TEST_NO_CONSENT);
     if (!client.journal.corpus_id) refuse("COLD_TEST_NO_COPY", COLD_TEST_JOB_WORDS.COLD_TEST_NO_COPY);
+    const epoch = captureJournalConsent({ trialDir, entry: client, readList: readClients, underLock,
+      changed: () => new ColdTestJobError("COLD_TEST_CHANGED", COLD_TEST_JOB_WORDS.COLD_TEST_CHANGED) });
     const folder = clientJournalFolder(trialDir, client.case_id);
     await ensureFolder(folder, "The client's journal folder");
     // Which of the tests started on this copy it is: an import begins a new count (it removes the marker).
@@ -73,7 +76,7 @@ export async function runColdTestJob({ trialDir, findClient, readClients, underL
     // The receipt goes first: whatever stops the start between the two, a receipt that's there is the one the marked test gave.
     await removeJournalFile(trialDir, client.case_id, COLD_TEST_RECEIPT_FILE);
     await writeFile(path.join(folder, COLD_TEST_ATTEMPT_FILE), `${JSON.stringify({ schema_version: 1, attempt, started_at: now().toISOString(), corpus_id: client.journal.corpus_id, run: started }, null, 2)}\n`);
-    return { caseId: client.case_id, corpusId: client.journal.corpus_id, run: started };
+    return { caseId: client.case_id, corpusId: client.journal.corpus_id, run: started, epoch };
   });
   // A test that doesn't pass leaves no receipt, unless a newer one has started: that one decides. Returns whether one has.
   const leaveNone = () => underLock(async () => {
@@ -97,9 +100,8 @@ export async function runColdTestJob({ trialDir, findClient, readClients, underL
       };
       const tested = await published();
       const stillSo = async () => {
-        const listed = (await readClients()).clients.find((entry) => entry.case_id === caseId);
-        const consented = journalConsentState(listed) === "confirmed" && listed.journal.corpus_id === corpusId;
-        const there = consented ? await published() : null;
+        const listed = await epoch.check();
+        const there = listed.journal.corpus_id === corpusId ? await published() : null;
         if (!there || ["active_generation", "manifest_object_id", "visibility_epoch"].some((name) => there[name] !== tested?.[name])) {
           refuse("COLD_TEST_CHANGED", COLD_TEST_JOB_WORDS.COLD_TEST_CHANGED);
         }
@@ -170,7 +172,10 @@ export function createGptQuestionsWriter({ trialDir, worker, inventedOnly = true
       return readHeld(trialDir, caseId);
     });
     return writeColdQuestions({ passages, keyPassages, wordList, worker, askReader, beforeSend: check ? null : beforeSend, heldBack,
-      holdBack: (digests) => underLock(() => addQuestionsHeldBack(trialDir, caseId, digests)), readHeldBack,
+      holdBack: (digests) => underLock(async () => {
+        await check?.();
+        return addQuestionsHeldBack(trialDir, caseId, digests);
+      }), readHeldBack,
       exclude: new Set(opening ? [opening.id] : []), ...(random ? { random } : {}), ...(timeoutMs ? { timeoutMs } : {}) });
   };
 }

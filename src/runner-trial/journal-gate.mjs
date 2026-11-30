@@ -1,3 +1,4 @@
+import { captureJournalConsent } from "./journal-consent-epoch.mjs";
 import { coldTestReceiptMatches, coldTestReceiptNames, journalConsentCurrent, readColdTestReceipt, readRunnerClients } from "./clients.mjs";
 
 // The runner trial's journal gate (docs/superpowers/specs/2026-11-23-runner-client-cases-design.md, point 5; the owner's answer 1a
@@ -56,12 +57,18 @@ export function createRunnerJournalGate({ trialDir, caseAccessService, readerFor
     try { return (await clientsFor()).clients.find((client) => client.case_id === caseId) ?? null; }
     catch { return undefined; }
   };
+  const epochFor = (entry, options) => captureJournalConsent({ trialDir, entry, readList: clientsFor, ...options });
   return Object.freeze({
+    async capture(caseId, options) {
+      const entry = await clientFor(caseId);
+      return entry === undefined ? null : epochFor(entry ?? { case_id: caseId }, options);
+    },
     async freezeResponseEvidenceJournal({ caseId, query, questions, addsTo, maximumTokens, maximumBytes, authContext } = {}) {
       const client = await clientFor(caseId);
       if (client === undefined) return closed("unavailable", "client_list_unreadable");
       if (!client || client.journal.corpus_id === null) return closed("not_configured", "no_journal_copy");
       if (!journalConsentCurrent(client)) return closed("not_authorized", "journal_consent_missing");
+      const epoch = epochFor(client);
       const receipt = await readColdTestReceipt(trialDir, caseId);
       if (!receipt || receipt.corpus_id !== client.journal.corpus_id) return closed("unavailable", "cold_test_receipt_missing");
       const reader = await readerOf(client.journal.corpus_id);
@@ -74,9 +81,9 @@ export function createRunnerJournalGate({ trialDir, caseAccessService, readerFor
         visibilityEpoch: read.visibility_epoch, readerVersion: reader.version });
       if (!read || !matches(receipt)) return closed("unavailable", "cold_test_receipt_mismatch");
       // The consent and the receipt again, now that the read is done: one withdrawn or replaced during it keeps every quotation out.
-      const after = await clientFor(caseId);
-      if (!journalConsentCurrent(after) || after.journal.corpus_id !== client.journal.corpus_id) return closed("not_authorized", "journal_consent_missing");
       if (!matches(await readColdTestReceipt(trialDir, caseId))) return closed("unavailable", "cold_test_receipt_mismatch");
+      const after = await epoch.check().catch(() => null);
+      if (after?.journal.corpus_id !== client.journal.corpus_id) return closed("not_authorized", "journal_consent_missing");
       return result;
     },
     // Whether the client's journal gate is open now (design, point 5): the owner's confirmation of the consent stands, the client
@@ -90,6 +97,7 @@ export function createRunnerJournalGate({ trialDir, caseAccessService, readerFor
     async openNow({ caseId, authContext } = {}) {
       const client = await clientFor(caseId);
       if (!client || !journalConsentCurrent(client) || client.journal.corpus_id === null) return false;
+      const epoch = epochFor(client);
       let reference = null, reader = null;
       try {
         ({ reference } = await caseAccessService.inspectJournalCorpus(caseId, client.journal.corpus_id, { requiredScope: "case:read", requiredPurpose: "session_use" }, authContext));
@@ -99,8 +107,8 @@ export function createRunnerJournalGate({ trialDir, caseAccessService, readerFor
       const receipt = await readColdTestReceipt(trialDir, caseId);
       if (!coldTestReceiptMatches(receipt, { caseId, corpusId: client.journal.corpus_id, generation: reference.active_generation, manifestObjectId: reference.manifest_object_id,
         visibilityEpoch: reference.visibility_epoch, readerVersion: reader.version })) return false;
-      const last = await clientFor(caseId);
-      return journalConsentCurrent(last) && last.journal.corpus_id === client.journal.corpus_id;
+      const last = await epoch.check().catch(() => null);
+      return last?.journal.corpus_id === client.journal.corpus_id;
     }
   });
 }

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
 import { diffCaseStates, mergeRuntimeSnapshotIntoCaseState } from "../case-state/longitudinal-state.mjs";
 import { buildTrajectoryDigest } from "../case-state/trajectory-digest.mjs";
@@ -17,7 +18,7 @@ import { LEVELS, emergencyNumbersIn, isCrisisLevel, provisionalProblems, runProg
 import { FIXED_MESSAGE_ANY_FAILURE_REASONS, FIXED_MESSAGE_FAILURE_REASONS, KEPT_PLAN_RULE } from "./notices.mjs";
 import { fixedFindingCode } from "./run-log.mjs";
 import { caseHasReadJournal, normalizeEvidenceReview, sha256Json, writtenFromConversationAlone } from "../supervisor/response-evidence-contract.mjs";
-import { acquireTrialFolderLock } from "./folder-lock.mjs";
+import { acquireTrialFolderLock, withTrialFolderLock } from "./folder-lock.mjs";
 import { RETRYABLE_WORKER_FAILURES } from "./worker-failures.mjs";
 import {
   KEPT_PLAN_LIMITS,
@@ -221,6 +222,17 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
   const emit = (caseId, runtimeTurnId, event) => { try { onEvent(caseId, runtimeTurnId, event); } catch { /* the page's stream never stops a turn */ } };
   // The cases known to have read their client's journal (assertJournalGate, below).
   const journalCases = new Set();
+  const replyConsent = new AsyncLocalStorage();
+  const gateClosed = () => new RuntimeError("This case has read its client's journal, and the journal gate is closed.", { code: "JOURNAL_GATE_CLOSED" });
+  const underOutputLock = (operation) => withTrialFolderLock(trialDir, operation, { waitMs: OUTPUT_LOCK_WAIT_MS });
+  const epochOfTurn = (turn) => turn?.events.find((event) => event.details?.journal_consent_revision)?.details.journal_consent_revision;
+
+  function commitReply(caseId, operation, usesJournal = false) {
+    const active = replyConsent.getStore();
+    if (active?.caseId !== caseId || !(usesJournal || journalCases.has(caseId))) return operation();
+    if (!active.epoch) throw gateClosed();
+    return active.epoch.commit(() => operation(active.epoch.revision));
+  }
 
   const loadRecord = (caseId, authContext) => typeof privateCaseSource.loadPrivateRuntimeCase === "function"
     ? privateCaseSource.loadPrivateRuntimeCase(caseId, authContext)
@@ -463,7 +475,8 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
       receipts = error.receipts ?? [];
     }
     const stored = { ...(reading ?? { level: "unclear", unread: true }), receipts };
-    await source("recordRunnerReading", [caseId, runtimeTurn.id, { conversationId, readers: { crisis: stored } }], authContext);
+    const keepReading = () => source("recordRunnerReading", [caseId, runtimeTurn.id, { conversationId, readers: { crisis: stored } }], authContext);
+    await (reading ? commitReply(caseId, keepReading) : keepReading());
     await showFirstWords({ caseId, runtimeTurn, conversationId, priorCrisisConversation, levelsNow, numberShown, reading, authContext });
     return stored;
   }
@@ -557,7 +570,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
       stored.protection ?? runProtectionReader({ caseId, runtimeTurn, view, record, authContext })
     ]);
     const resume = keptPlanEnabled ? resumeReadingFor(record, runtimeTurn, conversationId, userInput) : null;
-    const { readers } = await source("recordRunnerReading", [caseId, runtimeTurn.id, { conversationId, readers: { boxes, protection, ...(resume ? { resume } : {}) } }], authContext);
+    const { readers } = await commitReply(caseId, () => source("recordRunnerReading", [caseId, runtimeTurn.id, { conversationId, readers: { boxes, protection, ...(resume ? { resume } : {}) } }], authContext));
     return { readers, conversationId, view };
   }
   // A turn's stored readings once all three readers' are there, else null.
@@ -720,7 +733,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
   // out) keeps nothing and never stops the turn. The page learns from the stored turn whether a plan was kept.
   async function tryKeepPlan(caseId, runtimeTurnId, lines, authContext) {
     if (!Array.isArray(lines) || lines.length === 0) return null;
-    try { return await source("recordRunnerKeptPlan", [caseId, runtimeTurnId, { lines }], authContext); }
+    try { return await commitReply(caseId, () => source("recordRunnerKeptPlan", [caseId, runtimeTurnId, { lines }], authContext)); }
     catch { return null; }
   }
 
@@ -880,7 +893,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
       const actOnLevel = async (result) => {
         const level = validLevel(result.value?.level);
         const keptPlanReadings = keptPlan ? { planReached: result.value?.plan_reached === true, confirmsKeepPlanYes: keptPlan.previousOffered && result.value?.confirms_keep_plan_yes === true } : {};
-        await source("recordRunnerCheckerLevel", [caseId, runtimeTurn.id, { candidateId: candidate.id, candidateVersion: candidate.version, checker: result.checker.id, level, ...keptPlanReadings }], authContext);
+        await commitReply(caseId, () => source("recordRunnerCheckerLevel", [caseId, runtimeTurn.id, { candidateId: candidate.id, candidateVersion: candidate.version, checker: result.checker.id, level, ...keptPlanReadings }], authContext));
         // With provisionalTurns "first", only while nothing in this conversation has shown the number yet (no provisional reply and
         // no highlighted line on an earlier turn): on a later turn the full reply comes back to it, as the rules say, and the line
         // stays on the page; the line still shows if that turn ends without a reply (22 Nov 2026).
@@ -1035,6 +1048,24 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     },
 
     deliverApproved,
+    commitReply,
+
+    async withReplyConsent(caseId, operation) {
+      if (!journalGate?.capture) return operation();
+      const epoch = await journalGate.capture(caseId, { underLock: underOutputLock, changed: gateClosed });
+      return replyConsent.run({ caseId, epoch }, operation);
+    },
+
+    async checkStoredReplyConsent(caseId, turn, { required = false } = {}) {
+      const revision = epochOfTurn(turn);
+      if (!revision) {
+        if (required && journalGate) throw gateClosed();
+        return;
+      }
+      const epoch = await journalGate?.capture?.(caseId, { revision, changed: gateClosed });
+      if (!epoch) throw gateClosed();
+      await epoch.check();
+    },
 
     // The trial's "Delete this case": what the runtime remembers of the case goes with it.
     forgetCase(caseId) { journalCases.delete(caseId); },
@@ -1113,15 +1144,19 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     return Boolean(journalGate && await journalGate.openNow({ caseId, authContext }));
   }
   async function assertJournalGate(caseId, responseEvidence, authContext) {
-    if (await journalGateAllows(caseId, responseEvidence, authContext)) return;
-    throw new RuntimeError("This case has read its client's journal, and the journal gate is closed.", { code: "JOURNAL_GATE_CLOSED" });
+    if (!await journalGateAllows(caseId, responseEvidence, authContext)) throw gateClosed();
+    const active = replyConsent.getStore();
+    if (active?.caseId === caseId && journalCases.has(caseId)) {
+      if (!active.epoch) throw gateClosed();
+      await active.epoch.check();
+    }
   }
 
   // An output to the person (a provisional reply, a delivered reply) in a case that has read its client's journal is checked and made
   // under the trial folder's lock, the one --journal-consent takes to record a withdrawal (Codex's review 4): the gate check, the
   // record of the text as shown and the output itself form one step, so a withdrawal lands wholly before it (and nothing is shown)
   // or wholly after it. A lock not had within a few seconds, or a closed gate, is a refusal. Other cases publish as before.
-  async function publishGated({ caseId, authContext, publish, refuse }) {
+  async function publishGated({ caseId, runtimeTurn, authContext, publish, refuse }) {
     let read = journalCases.has(caseId);
     if (!read && journalGate) read = caseReadJournal(await loadRecord(caseId, authContext));
     if (!read) return publish();
@@ -1131,6 +1166,21 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     if (!held) return refuse();
     try {
       if (!(journalGate && await journalGate.openNow({ caseId, authContext }))) return await refuse();
+      try {
+        const active = replyConsent.getStore();
+        if (active?.caseId === caseId) {
+          if (!active.epoch) throw gateClosed();
+          await active.epoch.check();
+        }
+        const revision = epochOfTurn(runtimeTurn);
+        if (revision) {
+          const epoch = await journalGate.capture(caseId, { revision, changed: gateClosed });
+          if (!epoch) throw gateClosed();
+          await epoch.check();
+        }
+      } catch {
+        return await refuse();
+      }
       return await publish();
     } finally {
       await held.release();
@@ -1146,7 +1196,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     if (!turn || isFinishedRuntimeTurn(turn)) return;
     if (caseReadJournal(record)) journalCases.add(caseId);
     await publishGated({
-      caseId, authContext,
+      caseId, runtimeTurn: turn, authContext,
       publish: async () => {
         try {
           await source("deliverPrivateRuntimeCandidate", [caseId, turn.id, { candidateId: turn.current_candidate_id, assistantTurnId, eventId }], authContext);

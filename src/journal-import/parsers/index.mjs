@@ -3,12 +3,14 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { manageSubprocess, subprocessSignal } from "../../core/subprocess.mjs";
 import { ValidationError } from "../../core/errors.mjs";
 import { JOURNAL_GRAPH_CONTRACT } from "../contracts.mjs";
 
 const parserDirectory = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(parserDirectory, "../../..");
 const childModule = path.join(parserDirectory, "parser-child.mjs");
+const networkGuard = path.join(parserDirectory, "network-guard.mjs");
 const defaults = JOURNAL_GRAPH_CONTRACT.source_defaults;
 const pdfjsPackage = JSON.parse(readFileSync(path.join(projectRoot, "node_modules/pdfjs-dist/package.json"), "utf8"));
 const SUPPORTED = Object.freeze({
@@ -20,6 +22,7 @@ const SUPPORTED = Object.freeze({
     node_engines: pdfjsPackage.engines?.node ?? null,
     production_adapter: true
   }),
+  docx: Object.freeze({ mime_types: ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"], adapter: "word-document-xml", production_adapter: true }),
   text: Object.freeze({ mime_types: ["text/plain", "text/plain; charset=utf-8"], adapter: "node-utf8", installed_version: process.versions.node, production_adapter: true })
 });
 
@@ -27,8 +30,8 @@ function invariant(condition, code) {
   if (!condition) throw new ValidationError(code, { code });
 }
 
-// The format a source is parsed as: PDF by extension, otherwise UTF-8 text. The runtime and the
-// doctor both use this, so the doctor reports what an import will actually do.
+// The journal command uses PDF by extension and UTF-8 text for other files. The People page
+// supplies the format explicitly for its Word preview.
 export function sourceFormatForPath(filePath) {
   return path.extname(filePath).toLowerCase() === ".pdf" ? "pdf" : "text";
 }
@@ -48,7 +51,8 @@ export async function parseSourceFile({
   pageLimit = defaults.file_max_pages,
   imageLimit = 100_000,
   representationByteLimit = defaults.file_max_bytes * 2,
-  memoryLimitMb = 512
+  memoryLimitMb = 512,
+  signal
 } = {}) {
   invariant((inputPath === null) !== (inputBytes === null), "SOURCE_INPUT_INVALID");
   if (inputBytes === null) invariant(typeof inputPath === "string" && path.isAbsolute(inputPath), "SOURCE_PATH_MUST_BE_ABSOLUTE");
@@ -63,62 +67,69 @@ export async function parseSourceFile({
     if (information.size > byteLimit) throw new ValidationError("SOURCE_BYTE_LIMIT_EXCEEDED", { code: "SOURCE_BYTE_LIMIT_EXCEEDED" });
   } else if (inputBytes.byteLength > byteLimit) throw new ValidationError("SOURCE_BYTE_LIMIT_EXCEEDED", { code: "SOURCE_BYTE_LIMIT_EXCEEDED" });
 
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const child = fork(childModule, [], {
-      execPath: process.execPath,
-      execArgv: [
-        `--max-old-space-size=${memoryLimitMb}`,
-        "--permission",
-        ...(inputBytes === null ? [`--allow-fs-read=${inputPath}`] : []),
-        `--allow-fs-read=${parserDirectory}`,
-        `--allow-fs-read=${path.join(projectRoot, "node_modules")}`
-      ],
-      cwd: projectRoot,
-      env: { NODE_NO_WARNINGS: "1" },
-      stdio: ["ignore", "ignore", "ignore", "ipc"],
-      serialization: "advanced"
-    });
-    const finish = (action) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      action();
-    };
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      finish(() => reject(new ValidationError("PARSER_TIMEOUT_EXCEEDED", { code: "PARSER_TIMEOUT_EXCEEDED" })));
-    }, timeoutMs);
-    timer.unref();
-    child.once("error", () => finish(() => reject(new ValidationError("PARSER_PROCESS_FAILED", { code: "PARSER_PROCESS_FAILED" }))));
-    child.once("exit", (code, signal) => {
-      if (!settled) finish(() => reject(new ValidationError("PARSER_PROCESS_FAILED", { code: "PARSER_PROCESS_FAILED", details: { code, signal } })));
-    });
-    child.once("message", (message) => {
-      if (!message?.ok) {
-        const code = typeof message?.error?.code === "string" ? message.error.code : "PARSER_FAILED";
-        finish(() => reject(new ValidationError(code, { code })));
-        return;
+  signal = subprocessSignal(signal);
+  signal?.throwIfAborted();
+  const adapter = { pdf: "pdfjs-adapter.mjs", docx: "docx-adapter.mjs", text: "text-adapter.mjs" }[format];
+  const readPaths = [childModule, networkGuard, path.join(parserDirectory, adapter)];
+  if (format === "docx") readPaths.push(path.join(projectRoot, "src/core/zip.mjs"));
+  if (format === "pdf") readPaths.push(path.join(projectRoot, "node_modules"));
+  if (inputPath !== null) readPaths.push(inputPath);
+  const child = fork(childModule, [], {
+    execPath: process.execPath,
+    execArgv: [
+      `--max-old-space-size=${memoryLimitMb}`,
+      "--permission",
+      ...readPaths.map((file) => `--allow-fs-read=${file}`)
+    ],
+    cwd: projectRoot,
+    detached: process.platform !== "win32",
+    env: { NODE_NO_WARNINGS: "1" },
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+    serialization: "advanced"
+  });
+  let message;
+  let timer, exitTimer;
+  const { result, settle, kill } = manageSubprocess(child, { signal, onFinish: () => {
+    clearTimeout(timer);
+    clearTimeout(exitTimer);
+  } });
+  const failure = (code, details) => new ValidationError(code, { code, details });
+  const fail = (code, details, force = false) => {
+    void settle(failure(code, details), { failed: true, force });
+  };
+  timer = setTimeout(() => fail("PARSER_TIMEOUT_EXCEEDED", undefined, true), timeoutMs);
+  child.on("error", () => fail("PARSER_PROCESS_FAILED", undefined, true));
+  child.once("close", (code, exitSignal) => {
+    if (!message) fail("PARSER_PROCESS_FAILED", { code, signal: exitSignal });
+    else if (!message.ok) fail(typeof message.error?.code === "string" ? message.error.code : "PARSER_FAILED");
+    else void settle(message.result);
+  });
+  child.once("message", (reply) => {
+    message = reply;
+    // A healthy parser disconnects and exits on its own. Keep the deadline
+    // and the abort listener until it exits even if it has already replied.
+    exitTimer = setTimeout(kill, 100);
+  });
+  child.send({ inputPath, inputBytes, format, byteLimit, pageLimit, imageLimit, representationByteLimit }, (error) => {
+    if (error && !signal?.aborted) fail("PARSER_PROCESS_FAILED", undefined, true);
+  });
+  const parsed = await result;
+  return Object.freeze({
+    ...parsed,
+    parser: {
+      ...parsed.parser,
+      runtime: `node-${process.versions.node}`,
+      isolation: {
+        process_boundary: true,
+        node_permission_model: true,
+        network_modules_blocked: true,
+        external_urls_followed: false,
+        timeout_ms: timeoutMs,
+        memory_limit_mb: memoryLimitMb,
+        byte_limit: byteLimit,
+        page_limit: pageLimit,
+        image_limit: imageLimit
       }
-      finish(() => resolve(Object.freeze({
-        ...message.result,
-        parser: {
-          ...message.result.parser,
-          runtime: `node-${process.versions.node}`,
-          isolation: {
-            process_boundary: true,
-            node_permission_model: true,
-            network_modules_blocked: true,
-            external_urls_followed: false,
-            timeout_ms: timeoutMs,
-            memory_limit_mb: memoryLimitMb,
-            byte_limit: byteLimit,
-            page_limit: pageLimit,
-            image_limit: imageLimit
-          }
-        }
-      })));
-    });
-    child.send({ inputPath, inputBytes, format, byteLimit, pageLimit, imageLimit, representationByteLimit });
+    }
   });
 }

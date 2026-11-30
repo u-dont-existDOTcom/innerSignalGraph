@@ -211,9 +211,13 @@ test("the work gate counts each piece of work until it ends, closes only while n
   // A piece of work that fails is counted out all the same.
   await assert.rejects(gate.run("reply", async () => { throw new Error("synthetic"); }), /synthetic/u);
   assert.deepEqual([...gate.running()], []);
-  await assert.rejects(gate.run("copy", async () => {}), /isn't a kind of the runner's work/u);
+  const copying = gate.run("copy", () => new Promise((resolve) => { release = resolve; }));
+  assert.deepEqual([...gate.close("restart").running], ["copy"]);
+  release();
+  await copying;
+  await assert.rejects(gate.run("upload", async () => {}), /isn't a kind of the runner's work/u);
   assert.throws(() => gate.close("delete"), /closes for a restart or a stop/u);
-  assert.deepEqual([...RUNNER_WORK_KINDS], ["reply", "deletion"]);
+  assert.deepEqual([...RUNNER_WORK_KINDS], ["reply", "deletion", "copy"]);
 });
 
 test("the server asks the launcher with one fixed message, fails as unreachable when the channel can't take it, and has no link without a channel", async () => {
@@ -603,6 +607,7 @@ test("Stop asks once, and says the runner is stopped once nothing answers, with 
 test("a Restart or Stop the runner refuses says why in fixed words, and leaves the buttons working", async (t) => {
   const cases = [
     ["restart", { status: 409, body: { error: "Restart and Stop wait while a reply is being written or a case is being deleted: try again when it has finished.", code: "RUNNER_BUSY", running: ["reply"] } }, "Restart waits while a reply is being written: try again when it has finished."],
+    ["restart", { status: 409, body: { code: "RUNNER_BUSY", running: ["copy"] } }, "Restart waits while a journal copy is being imported: try again when it has finished."],
     ["stop", { status: 409, body: { code: "RUNNER_BUSY", running: ["reply", "deletion", PLANTED_WORD] } }, "Stop waits while a reply is being written and a case is being deleted: try again when it has finished."],
     ["restart", { status: 503, body: { error: "The launcher couldn't be reached: nothing was restarted or stopped.", code: "RUNNER_LAUNCHER_UNREACHABLE" } }, "The runner wasn't restarted. The launcher couldn't be reached: nothing was restarted or stopped."],
     ["stop", new TypeError("fetch failed"), "The runner wasn't stopped. The page can't reach it."]

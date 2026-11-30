@@ -30,7 +30,28 @@ const exec = promisify(execFile);
 const CASE = "case-00000000-0000-4000-8000-000000000000";
 const MARKERS = ["Privatepersonmarker", "Privatereplymarker", "Privateprovisionalmarker", "Privatefindingmarker", "Privatequotemarker", "Privateplanmarker", "Privatejournalmarker"];
 const at = Date.parse("2026-11-23T12:00:00.000Z");
-async function directory(t) { const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-log-test-")); t.after(() => fs.rm(dir, { recursive: true, force: true })); return dir; }
+const pendingLogs = new Map();
+async function directory(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-log-test-"));
+  t.after(async () => {
+    try { await pendingLogs.get(dir)?.(); }
+    finally {
+      pendingLogs.delete(dir);
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+  return dir;
+}
+async function listen(t, server) {
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => { server.off("error", reject); resolve(); });
+  });
+  t.after(() => new Promise((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+    server.closeAllConnections();
+  }));
+}
 async function openedMode(file) { const handle = await fs.open(file, "r"); try { return (await handle.stat()).mode; } finally { await handle.close(); } }
 const configFor = (dir, extra = {}) => loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: true, runnerTrialDir: dir, runnerTrialSettingsPath: null, runnerRulesRoot: null, runnerTrialCaseId: CASE, ...extra });
 async function fixture(t, { failure = false, dir = null, keptPlan = false, checkerFailure = false, retryWriter = false, retryChecker = false, unchangedRepair = false, incompleteChecklist = false } = {}) {
@@ -66,8 +87,9 @@ async function fixture(t, { failure = false, dir = null, keptPlan = false, check
   } }) });
   const config = configFor(dir, { runnerKeptPlanEnabled: keptPlan });
   const server = createInnerSignalServer({ config, providers: createProviders(config), privateCaseStore: store, privateTherapyController: trial.controller, runnerTrialEvents: trial.events, runnerTrialSettings: trial.settings });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  // A response can finish before its log has been written. Drain it before the temp directory goes away.
+  pendingLogs.set(dir, () => trial.flushLogs());
+  await listen(t, server);
   const base = `http://127.0.0.1:${server.address().port}`;
   return { dir, store, trial, base, run: async ({ exchangeId = "synthetic-exchange", userMessage = MARKERS[0] } = {}) => {
     const response = await fetch(`${base}/v1/therapy/respond`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ caseId: CASE, exchangeId, userMessage }) });
@@ -327,8 +349,7 @@ test("rebuilding after a restart keeps each stored configuration and leaves lega
   const settings = validateRunnerTrialSettings({ writerMode: "focused", checkerMode: "split" });
   const restarted = createRunnerTrialController({ privateCaseSource: f.store, config, settings, workerFor: () => { throw new Error("recovery must not call workers"); } });
   const server = createInnerSignalServer({ config, providers: createProviders(config), privateCaseStore: f.store, privateTherapyController: restarted.controller, runnerTrialEvents: restarted.events, runnerTrialSettings: restarted.settings });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  await listen(t, server);
   const base = `http://127.0.0.1:${server.address().port}`;
   const health = await (await fetch(`${base}/health`)).json();
   assert.notDeepEqual(health.runnerRules, original.runner_config.rules);
@@ -727,7 +748,7 @@ test("the log route has the runner page's origin, host, bearer, same-site and ca
   await assert.rejects(trial.controller.runLog({ caseId: CASE }), { code: "PRIVATE_CASE_ACCESS_DENIED" });
   const off = configFor(f.dir, { runnerTrialEnabled: false, runnerRulesRoot: "/missing/invalid" });
   const server = createInnerSignalServer({ config: off, providers: createProviders(off), privateCaseStore: f.store });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve)); t.after(() => new Promise((resolve) => server.close(resolve)));
+  await listen(t, server);
   const base = `http://127.0.0.1:${server.address().port}`;
   assert.equal((await fetch(`${base}/v1/runner/log?caseId=${CASE}`, { headers: { origin: base } })).status, 404);
   assert.equal(Object.hasOwn(await (await fetch(`${base}/health`)).json(), "runnerRules"), false);
@@ -777,7 +798,7 @@ test("rules extraction uses one quiet fetch, a local stable snapshot after fetch
   // Validate health through the server path, including a controller supplied by a caller.
   const f = await fixture(t, { dir });
   const server = createInnerSignalServer({ config, providers: createProviders(config), privateCaseStore: f.store, privateTherapyController: f.trial.controller, runnerTrialEvents: f.trial.events });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve)); t.after(() => new Promise((resolve) => server.close(resolve)));
+  await listen(t, server);
   const health = await (await fetch(`http://127.0.0.1:${server.address().port}/health`)).json();
   assert.deepEqual(health.runnerRules, rules);
   assert.throws(() => createRunnerTrialController({ privateCaseSource: f.store, config: configFor(dir, { runnerRulesRoot: outside }) }), { code: "BAD_CONFIG" });
@@ -835,7 +856,7 @@ test("the page's version, tabs, calm note and Run log are trial-only; State & tr
   p.context.health = health;
   assert.equal(vm.runInContext("runnerVersionText(health)", p.context), "Inner Signal runtime v0.15.2 · local repair 12345678");
   vm.runInContext("applyRunnerTrial(false)", p.context);
-  assert.ok([...p.document.querySelectorAll(".tab")].every((tab) => !tab.hidden));
+  assert.ok([...p.document.querySelectorAll(".tab")].every((tab) => tab.hidden === (tab.dataset.tab === "people")), "every tab but the trial's People tab");
   for (const id of ["#runner-run-log", "#runner-emergency-line", "#runner-tabs-note"]) assert.equal(p.document.querySelector(id).hidden, true);
   p.context.health = { version: "0.15.2", runnerTrial: "on", runnerRules: { version: "0.2.6", sha256: "2126edaf1234", source: "stable 123456789" } };
   assert.equal(vm.runInContext("runnerVersionText(health)", p.context), "InnerSignal runner trial · rules 0.2.6 (2126edaf) · page v0.15.2");
@@ -844,6 +865,7 @@ test("the page's version, tabs, calm note and Run log are trial-only; State & tr
   vm.runInContext("applyRunnerTrial(true)", p.context);
   for (const id of ["hypnosis", "guides", "supervisor", "data"]) assert.equal(p.document.querySelector(`[data-tab="${id}"]`).hidden, true);
   assert.equal(p.document.querySelector('[data-tab="case-state"]').hidden, false);
+  assert.equal(p.document.querySelector('[data-tab="people"]').hidden, false, "the People tab is the trial's");
   const line = p.document.querySelector("#runner-emergency-line");
   assert.equal(line.hidden, false); assert.equal(line.getAttribute("role"), "note");
   assert.ok(p.document.querySelector("#therapy-send").compareDocumentPosition(line) & p.document.defaultView.Node.DOCUMENT_POSITION_FOLLOWING);

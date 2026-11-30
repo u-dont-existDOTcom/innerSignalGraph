@@ -13,17 +13,20 @@
 
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { withOpenedRegularFile } from "../src/core/opened-regular-file.mjs";
 import { isOutside } from "../src/core/private-path.mjs";
-import { createJournalCopyKeyPair, importJournalCopy, journalCopyCorpusId, journalCopyRecipientDigest, journalCopySourceDigest, openJournalCopy, readSealedJournalCopy } from "../src/journal-import/journal-copy.mjs";
-import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, clientJournalFolder, journalConsentState, readRunnerClients, syncFolder, writeRunnerClients } from "../src/runner-trial/clients.mjs";
+import { createJournalCopyKeyPair, importJournalCopy, journalCopyRecipientDigest, journalCopySourceDigest, openJournalCopy, readSealedJournalCopy } from "../src/journal-import/journal-copy.mjs";
+import { MAX_SEALED_BYTES } from "../src/journal-import/sealed-copy-format.mjs";
+import { clientJournalFolder, journalConsentState, readRunnerClients, removeColdTestReceipts, writeRunnerClients } from "../src/runner-trial/clients.mjs";
+import { captureJournalConsent } from "../src/runner-trial/journal-consent-epoch.mjs";
 import { folderLockLeftNotice } from "../src/runner-trial/folder-lock.mjs";
 import { COLD_TEST_RULE } from "../src/runner-trial/cold-test-rule.mjs";
 import { COLD_QUESTIONS_TOOL } from "../src/runner-trial/cold-questions.mjs";
 import { COLD_TEST_JOB_WORDS, ColdTestJobError, createGptQuestionsWriter, runColdTestJob } from "../src/runner-trial/cold-test-job.mjs";
 import { validateColdQuestionsFile } from "../src/runner-trial/journal-cold-test.mjs";
+import { CLIENT_COPY_KEY_FILE, runnerJournalCopyCorpusId } from "../src/runner-trial/journal-server-copy.mjs";
+import { JOURNAL_STEP_GRANTS, oneTimeGrant } from "../src/runner-trial/journal-steps.mjs";
 import { SealedCodexWorker } from "../src/runner-trial/sealed-codex.mjs";
 import { createRunnerWorkerFactory } from "../src/runner-trial/settings.mjs";
 import { RUNNER_CLAUDE_CONFIG_DIR } from "../src/runner-trial/switch.mjs";
@@ -35,8 +38,7 @@ import { LAUNCHER_SETTINGS_FILE } from "./runner-launcher.mjs";
 
 // Each client's key for journal copies, in their journal folder: their Delete removes it, and with it the means to open any copy
 // sealed for them.
-export const CLIENT_COPY_KEY_FILE = "copy-key.json";
-const MAX_SEALED_BYTES = 1024 * 1024 * 1024;
+export { CLIENT_COPY_KEY_FILE };
 // The file that sets a trial folder apart for invented journals, the only place GPT's questions run until a consent in its new words
 // names them (--cold-test --gpt-questions; design, section 3). No command writes it.
 export const INVENTED_JOURNALS_ONLY_FILE = "invented-journals-only";
@@ -138,8 +140,8 @@ async function clientList(resolved) {
   catch { throw new StartError("The client list can't be read; it was left as it is."); }
 }
 
-async function writeClientList(resolved, list, then) {
-  try { await writeRunnerClients(resolved, list); }
+async function writeClientList(resolved, list, then, check) {
+  try { await writeRunnerClients(resolved, list, { check }); }
   catch (error) { throw new StartError(`The client list couldn't be written (${codeOf(error) ?? "failed"}); ${then}`); }
 }
 
@@ -208,32 +210,11 @@ export async function ensureJournalCopyKey({ home, number, lockWaitMs = COMMAND_
   }, { waitMs: lockWaitMs });
 }
 
-// A grant made in this process for one command and one case alone, with a random token only this process knows: the copy step's
-// write with the archive, organize_search and session_use purposes the store asks (design, point 4), or the cold test's read
-// with session use. Nothing of it is written.
-export function oneTimeGrant(caseId, { scopes, purposes }) {
-  const token = randomBytes(32).toString("base64url");
-  const authorizationProvider = Object.freeze({
-    async authorize({ caseId: asked, authContext, requiredScope }) {
-      const allowed = asked === caseId && authContext?.bearerToken === token && scopes.includes(requiredScope);
-      return { allowed, principalId: "runner-trial-journal-step", scopes: allowed ? [requiredScope] : [], purposes: allowed ? [...purposes] : [] };
-    }
-  });
-  return { authorizationProvider, authContext: { bearerToken: token } };
-}
-
-export const IMPORT_PURPOSES = Object.freeze([PRIVATE_JOURNAL_PURPOSES.ARCHIVE, PRIVATE_JOURNAL_PURPOSES.ORGANIZE_SEARCH, PRIVATE_JOURNAL_PURPOSES.SESSION_USE]);
-
-// A file of the client's journal folder removed (their cold-test receipt, whatever copy it names, or the marker of the cold test started
-// last), and that made durable.
-async function removeJournalFile(resolved, caseId, name) {
-  const folder = clientJournalFolder(resolved, caseId);
-  try { await fsp.unlink(path.join(folder, name)); } catch (error) {
-    if (error?.code === "ENOENT") return;
-    throw error;
-  }
-  await syncFolder(folder);
-}
+// A grant made in this process for one command and one case alone (src/runner-trial/journal-steps.mjs, shared with the server's journal
+// steps): the copy step's write with the archive, organize_search and session_use purposes the store asks (design, point 4), or the
+// cold test's read with session use. Nothing of it is written.
+export { oneTimeGrant };
+export const IMPORT_PURPOSES = JOURNAL_STEP_GRANTS.copy.purposes;
 
 // --import: the copy step's laptop half. Under the trial folder's lock and the vault's writer lock (which the running trial holds,
 // so the trial must be stopped), the sealed file is read where the owner put it and left there, opened with the chosen client's key (a
@@ -254,6 +235,7 @@ export async function importClientJournal({ home, number, sealedPath, lockWaitMs
   if (!outsideTrial) throw new StartError("The sealed file must be outside the trial folder; nothing was changed.");
   return withTrialFolderLock(resolved, async () => {
     const { list, client } = await clientByNumber(resolved, number);
+    const epoch = captureJournalConsent({ trialDir: resolved, entry: client });
     const keyPair = await readClientCopyKey(resolved, client, number);
     let bundle;
     try {
@@ -271,6 +253,7 @@ export async function importClientJournal({ home, number, sealedPath, lockWaitMs
       throw new StartError(`That file isn't a sealed journal copy that client ${number}'s key opens (${codeOf(error) ?? "unreadable"}); nothing was changed.`);
     }
     const sourceDigest = journalCopySourceDigest(bundle);
+    if (list.own_journal?.source_sha256 === sourceDigest) throw new StartError("That journal was already copied for you (or a copy of it begun); nothing was imported.");
     const other = list.clients.findIndex((entry) => entry !== client && entry.journal?.source_sha256 === sourceDigest);
     if (other >= 0) throw new StartError(`That journal was already copied for client ${other + 1} (or a copy of it begun); nothing was imported.`);
     const reserved = client.journal.source_sha256 ?? null;
@@ -279,10 +262,10 @@ export async function importClientJournal({ home, number, sealedPath, lockWaitMs
     }
     if (reserved === null) {
       client.journal = { ...client.journal, source_sha256: sourceDigest };
-      await writeClientList(resolved, list, "nothing was imported.");
+      await writeClientList(resolved, list, "nothing was imported.", epoch.check);
     }
     try {
-      return await importOpenedCopy({ resolved, list, client, number, bundle });
+      return await importOpenedCopy({ resolved, list, client, number, bundle, epoch });
     } catch (error) {
       throw new StartError(`${error instanceof StartError ? error.message : `The import didn't finish (${codeOf(error) ?? "failed"}).`} Until their Delete, client ${number}'s copies can come only from that server case; the same file can be imported again.`);
     }
@@ -297,7 +280,7 @@ export async function importClientJournal({ home, number, sealedPath, lockWaitMs
 // so one left for later would open the journal on an import that failed, or was killed, half-way. With both gone first, the order of what
 // follows doesn't matter. A removal that fails stops the import before it starts. All of it is under the folder's lock, which a cold test
 // takes to start and to give its receipt, so none comes back meanwhile.
-async function importOpenedCopy({ resolved, list, client, number, bundle }) {
+async function importOpenedCopy({ resolved, list, client, number, bundle, epoch }) {
   const providers = await trialProviders(resolved);
   let writerLock = null;
   try {
@@ -306,18 +289,25 @@ async function importOpenedCopy({ resolved, list, client, number, bundle }) {
       throw error;
     }
     try {
-      for (const name of [COLD_TEST_RECEIPT_FILE, COLD_TEST_ATTEMPT_FILE]) await removeJournalFile(resolved, client.case_id, name);
-      // Also when an earlier import had removed them and couldn't make that durable.
-      await syncFolder(clientJournalFolder(resolved, client.case_id));
+      await removeColdTestReceipts(clientJournalFolder(resolved, client.case_id));
     } catch (error) {
       throw new StartError(`Client ${number}'s cold-test receipt couldn't be removed for good (${codeOf(error) ?? "failed"}); nothing was imported.`);
     }
-    const grant = oneTimeGrant(client.case_id, { scopes: [PRIVATE_CASE_SCOPES.READ, PRIVATE_CASE_SCOPES.WRITE], purposes: IMPORT_PURPOSES });
+    const grant = oneTimeGrant(client.case_id, JOURNAL_STEP_GRANTS.copy);
     const service = createPrivateCaseAccessService({ rootDir: providers.rootDir, heldRootDir: providers.rootDir, authorizationProvider: grant.authorizationProvider,
       keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true });
-    const result = await importJournalCopy({ caseAccessService: service, caseId: client.case_id, corpusId: journalCopyCorpusId(bundle), authContext: grant.authContext, bundle });
+    const corpusId = await runnerJournalCopyCorpusId({ trialDir: resolved, caseId: client.case_id, bundle, caseAccessService: service, authContext: grant.authContext, check: epoch.check });
+    const guarded = Object.create(service, {
+      createJournalCorpus: { value: (...args) => epoch.currentThen(() => service.createJournalCorpus(...args)) },
+      publishJournalGeneration: { value: (...args) => epoch.currentThen(() => service.publishJournalGeneration(...args)) },
+      withJournalCorpus: { value: (caseId, id, options, operation, context) =>
+        service.withJournalCorpus(caseId, id, options, (state) => operation({
+          ...state, corpusStore: epoch.protectStore(state.corpusStore, { locked: true })
+        }), context) }
+    });
+    const result = await importJournalCopy({ caseAccessService: guarded, caseId: client.case_id, corpusId, authContext: grant.authContext, bundle });
     client.journal = { ...client.journal, corpus_id: result.corpus_id };
-    await writeClientList(resolved, list, "the copy is in the client's case, but nothing uses it.");
+    await writeClientList(resolved, list, "the copy is in the client's case, but nothing uses it.", epoch.check);
     return { number, corpus_id: result.corpus_id, passages_verified: result.passages_verified, records_verified: result.records_verified };
   } finally {
     await writerLock?.release();
