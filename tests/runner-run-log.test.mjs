@@ -17,6 +17,7 @@ import { createPrivateCaseAccessService } from "../src/storage/private-case-acce
 import { REPAIR_INDUCED_ERROR_CHECKS } from "../src/supervisor/private-candidate-lifecycle.mjs";
 import { deriveEvidenceFindings } from "../src/supervisor/response-evidence-contract.mjs";
 import { loadTherapyProtocol } from "../src/protocol/therapy-protocol.mjs";
+import { TRIAL_FOLDER_LOCK_FILE } from "../src/runner-trial/folder-lock.mjs";
 import { createRunnerTrialController } from "../src/runner-trial/trial-controller.mjs";
 import { createRunnerLogWriter, runnerLogFromRecord } from "../src/runner-trial/run-log.mjs";
 import { CHECKERS } from "../src/runner-trial/worker-prompts.mjs";
@@ -106,6 +107,32 @@ async function page(t) {
   vm.runInContext(app.slice(app.indexOf("// runner-trial-page:start"), app.indexOf("// runner-trial-page:end")), context);
   return { app, document, context };
 }
+
+test("an HTTP reply registers its run-log update before publishing under the folder lock", { timeout: 10_000 }, async (t) => {
+  const f = await fixture(t);
+  await f.trial.logWriter.flush();
+  const unlocking = Promise.withResolvers(), release = Promise.withResolvers();
+  const { rm } = fs;
+  const folderLock = path.join(f.dir, TRIAL_FOLDER_LOCK_FILE);
+  t.mock.method(fs, "rm", async (file, ...args) => {
+    if (file === folderLock) {
+      unlocking.resolve();
+      await release.promise;
+    }
+    return rm(file, ...args);
+  });
+  const response = f.run();
+  try {
+    await Promise.race([unlocking.promise, response.then(() => unlocking.promise)]);
+    await response;
+    await f.trial.logWriter.flush();
+    const rows = (await fs.readFile(path.join(f.dir, "runner-log.jsonl"), "utf8")).trimEnd().split("\n").map(JSON.parse);
+    assert.equal(rows[1]?.outcome.status, "delivered", "flushing after the reply includes the turn before the folder lock is released");
+  } finally {
+    release.resolve();
+    await f.trial.controller.shutdown();
+  }
+});
 
 test("a stand-in repair run has exact totals, one receipt per call, fixed findings, and no words in API, JSONL or rendered panel", async (t) => {
   const f = await fixture(t);

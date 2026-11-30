@@ -206,20 +206,32 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     return logWriters.get(fileName);
   };
   const logWriter = logWriterFor(config.runnerTrialCaseId ?? null);
-  const runReply = (input, operation, { forPage = false } = {}) => workGate.run("reply", () => {
+  const runReply = (input, operation, { publish } = {}) => workGate.run("reply", () => {
     const admission = journalSteps?.admit(input.caseId);
     const checkAdmission = admission ? () => journalSteps.check(admission) : undefined;
     return subprocesses.run({ caseId: input.caseId, kind: "reply" }, async () => {
+      let logScheduled = false;
+      // Register the deferred log before a page can read the response and
+      // flush it. Keep its deferred read outside the page's case-open guard.
+      const scheduleLog = AsyncLocalStorage.bind(() => {
+        if (logScheduled) return;
+        logScheduled = true;
+        logWriterFor(input.caseId).schedule(input.caseId, input.authContext);
+      });
       try {
         const request = { ...input, checkAdmission };
-        if (forPage) {
+        if (publish) {
           const fence = journalAccess && clientCases.has(input.caseId)
             ? await journalAccess.admitDeletionFence(input.caseId, checkAdmission) : null;
           const commitPublication = fence?.commit ?? ((send) => {
             const publish = () => { checkAdmission?.(); return send(); };
             return journalAccess ? journalAccess.lock(publish) : publish();
           });
-          const run = () => operation({ ...request, commitPublication });
+          const publishWithLog = (payload) => {
+            scheduleLog();
+            return publish(payload);
+          };
+          const run = () => operation({ ...request, commitPublication, publish: publishWithLog });
           return await (fence ? fence.readCase(run) : run());
         }
         if (!journalGate && clientCases.has(input.caseId)) await journalAccess?.requireNoPendingDeletion(input.caseId);
@@ -227,7 +239,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
         checkAdmission?.();
         return result;
       }
-      finally { logWriterFor(input.caseId).schedule(input.caseId, input.authContext); }
+      finally { scheduleLog(); }
     });
   });
   const loggedController = Object.freeze({
@@ -235,14 +247,14 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     workGate,
     run: (input) => runReply(input, (request) => controller.run(request)),
     reconcile: (input) => runReply(input, (request) => controller.reconcile(request)),
-    runForPage: (input, publish) => runReply(input, (request) => controller.run({ ...request, publish }), { forPage: true }),
+    runForPage: (input, publish) => runReply(input, (request) => controller.run(request), { publish }),
     // Includes the queue wait, kept-plan expiry and the page's actual publication.
     reconcileForPage: (input, publish) => runReply(input, (request) =>
       controller.reconcile({ ...request, publish: (response) => request.commitPublication(async () => {
         const payload = await response();
         request.checkAdmission?.();
-        return publish(payload);
-      }) }), { forPage: true }),
+        return request.publish(payload);
+      }) }), { publish }),
     shutdown() {
       shutdown ??= withinRunnerShutdownDeadline(journalSteps ? journalSteps.shutdown() : Promise.all([workGate.drain(), subprocesses.drain()]));
       return shutdown;
