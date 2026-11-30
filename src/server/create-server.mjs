@@ -40,7 +40,9 @@ import { createPrivateTherapyTurnController } from "../supervisor/private-therap
 import { createPrivateSupervisorDraftService } from "../supervisor/private-supervisor-draft.mjs";
 import { JOURNAL_UPLOAD_LIMIT, JOURNAL_UPLOAD_STATUS } from "../runner-trial/journal-previews.mjs";
 import { createRunnerTrialController, isRunnerEventHub, runnerEventLine } from "../runner-trial/trial-controller.mjs";
-import { loadRunnerRules } from "../runner-trial/released-rules.mjs";
+import { loadRunnerRules, runnerTrialDirectory } from "../runner-trial/released-rules.mjs";
+import { createTrialFolderLockTracker } from "../runner-trial/folder-lock.mjs";
+import { createTrackedRunnerJournalAccess } from "../runner-trial/journal-steps.mjs";
 import { runnerLogFromRecord } from "../runner-trial/run-log.mjs";
 import { runnerTurnDetailsFromRecord } from "../runner-trial/turn-details.mjs";
 import { runnerArrangement } from "../runner-trial/settings.mjs";
@@ -464,7 +466,7 @@ async function readRunnerBytes(req, res, limit, signal) {
   return body;
 }
 
-export function createInnerSignalServer({ config, providers, privateCaseStore = null, privateCaseAccessService = null, privateAuthContext = null, privateCaseAuthContexts = new Map(), privateTherapyController = null, privateSupervisorService = null, runnerTrialEvents = null, runnerTrialSettings = null, runnerLauncher = null, createJournalStepAccess = null }) {
+export function createInnerSignalServer({ config, providers, privateCaseStore = null, privateCaseAccessService = null, privateAuthContext = null, privateCaseAuthContexts = new Map(), privateTherapyController = null, privateSupervisorService = null, runnerTrialEvents = null, runnerTrialSettings = null, runnerLauncher = null, createJournalStepAccess = null, runnerListFolderLocks = createTrialFolderLockTracker() }) {
   const privateCaseSource = privateCaseAccessService ?? privateCaseStore;
   // The runner trial (INNER_SIGNAL_RUNNER_TRIAL): its controller and the hub that carries its events to the page. A caller that
   // brings its own controller (the loopback launcher, which shares one between its listeners, or a test) brings the hub too.
@@ -489,6 +491,8 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
       })
     : null);
   const runnerEvents = runnerTrial?.events ?? null;
+  const runnerFolder = runnerTrial && !automaticPrivateTherapy.journalSteps?.conversationCases ? runnerTrialDirectory(config) : null;
+  const configuredRunnerList = runnerFolder ? createTrackedRunnerJournalAccess(runnerFolder, runnerListFolderLocks) : null;
   const runnerRules = runnerTrial ? runnerTrial.runnerRules ?? loadRunnerRules(config).runnerRules : null;
   if (runnerTrial) automaticPrivateTherapy.startRunLog?.(privateAuthContext, privateCaseAuthContexts);
   // With the trial on: what the page's badge shows of its arrangement (from the settings of the trial built here, or those a caller
@@ -834,8 +838,12 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           // read from the client list now, for this page on this computer only. A client added since the start has no grant yet.
           res.setHeader("Cache-Control", "no-store");
           const steps = automaticPrivateTherapy.journalSteps;
-          if (!steps) return send(res, 200, runnerCasesView({ ownCaseId: runnerCaseId, clients: [], grantedCaseIds: [] }));
-          return await steps.conversationCases((view) => send(res, 200, view));
+          const publish = (view) => send(res, 200, view);
+          if (steps?.conversationCases) return await steps.conversationCases(publish);
+          if (configuredRunnerList) {
+            return await configuredRunnerList.conversationCases({ ownCaseId: runnerCaseId, grantedCaseIds: [...privateCaseAuthContexts.keys()] }, publish);
+          }
+          return publish(runnerCasesView({ ownCaseId: runnerCaseId, clients: [], grantedCaseIds: [] }));
         }
         if (url.pathname === "/v1/runner/people") {
           // The People tab (design of 26 Nov 2026, section 2): "You" and each client on the list, with their labels and consents, for

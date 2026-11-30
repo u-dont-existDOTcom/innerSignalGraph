@@ -139,14 +139,18 @@ See sections 4.2, 4.3 and 4.10 of the [journal design](superpowers/specs/2026-11
   withdrawn from the same place). A consent recorded in version 1's words still holds for what it named, and the page shows it as given
   in the earlier words, with "Ask again in the new words"; `--journal-consent confirm` now shows version 2's words and does the same.
 - **Delete this case** first stops the case's journal work and admits none until it is over (`createRunnerJournalSteps`,
-  `stopForDeletion`). If a worker cannot be confirmed stopped, the case stays closed to new work until Delete can finish on retry. Delete keeps both consent records.
+  `stopForDeletion`). A failed stop or deletion keeps the case closed to new work across restart. Retry Delete to finish clearing
+  the vault and journal data. Delete keeps both consent records.
 
 **Add journal** previews one PDF, UTF-8 text or Markdown, or Word file of up to 64 MB under version 2 consent. The filename stays in
-the browser. The preview shows counts and dates and stays in memory for up to 15 minutes. Cancel, journal consent withdrawal,
-Delete and restart drop it. An open panel checks again on focus and periodically so that a withdrawal in a terminal also clears it. The People tab and upload routes make no model calls. A `.sealed.json` server copy uses the same button
-under either standing consent version and goes straight into the encrypted vault after the import checks. **Key for a copy from
-the server** shows the public key for the export. A later pull request adds whole-journal reading, copying a file into the vault
-and using your own journal. See `src/runner-trial/journal-previews.mjs` and `tests/runner-journal-upload.test.mjs`.
+the browser. The preview shows counts and dates and stays in memory for up to 15 minutes. Cancel clears the details from the page
+immediately and asks the runner to drop the preview. Journal consent withdrawal, Delete and restart also drop it. An open panel
+checks its status on focus and periodically, so a withdrawal in a terminal also clears it. The People tab and upload routes make
+no model calls. A `.sealed.json` server copy uses the same button under either standing consent version and goes into the encrypted
+vault after the import checks. If you cancel an in-progress upload, its response tells you whether it stopped or had already kept the
+copy. **Key for a copy from the server** shows the public key for the export while that client's consent stands. A later pull
+request adds whole-journal reading, copying a file into the vault and using your own journal. See
+`src/runner-trial/journal-previews.mjs` and `tests/runner-journal-upload.test.mjs`.
 
 A change to the list waits up to ten seconds for the trial folder's lock. The page rejects a confirmation if the consent has changed
 since the question was shown. The page accepts a withdrawal from a stale view, even during an upload. Shutdown lets accepted People writes finish and release the lock. The routes use the Run log's
@@ -194,7 +198,8 @@ A client's journal can inform their replies only through the session-use journal
      node scripts/runner-trial-journal.mjs --import /absolute/path/copy.sealed.json
      ```
 
-     Both ask the client's number (the one `--journal-consent` shows). `--copy-key` makes that client's key once and prints its
+     Both ask the client's number (the one `--journal-consent` shows). The terminal `--copy-key` is available before consent.
+     It makes that client's key once and prints its
      public half; the private half stays in their journal folder, which their Delete removes, and with it the means to open any
      copy sealed for them. `--import` requires standing journal consent before reading the sealed file outside the trial folder or opening it with that client's key: a copy sealed for
      another key is refused, and so is a copy of a journal already copied for another client. A client's copies come from one
@@ -360,7 +365,9 @@ the case as shown or delivered: a withdrawal after that moment doesn't recall it
 the conversation again later, still carry it. While it is closed (a withdrawal, a lost or replaced receipt, a changed publication, reader
 or rule, a grant without the purpose), that case makes no model call at all and delivers nothing: every turn closes as a failed check,
 also an approved one a restart's reconcile finds, because the case's drafts, findings, evidence and delivered replies may hold the
-journal's words. Confirming the consent again (with the copy's receipt in place) opens it, and so does a passing cold test where only
+journal's words. A frozen journal snapshot records the original corpus and a digest of its passing receipt. A recovered draft needs
+that same copy and receipt for delivery. Confirming the consent again (with the copy's receipt in place) opens the gate for new turns,
+and so does a passing cold test where only
 the receipt was missing, or of another reader or rule; deleting the case removes the case, its copies, their journal folder (the key and the
 receipt) and everything drawn from it, and the list then names no copy and no server case of theirs (the consent stays as recorded),
 so the client starts afresh. The page says so under a client whose consent

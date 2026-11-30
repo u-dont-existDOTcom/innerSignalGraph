@@ -102,7 +102,7 @@ export async function addRunnerClientLocked({ trialDir, label, now = () => new D
   if (list.clients.length >= MAX_RUNNER_CLIENTS) throw fail("RUNNER_CLIENTS_FULL", `The client list holds at most ${MAX_RUNNER_CLIENTS} clients.`);
   if (list.clients.some((client) => client.label.toLocaleLowerCase("en") === checked.toLocaleLowerCase("en"))) throw fail("RUNNER_CLIENT_LABEL_TAKEN", "Another client already has that label; choose another.");
   let caseId;
-  do { caseId = `case-${randomUUID()}`; } while (Object.hasOwn(credentials.case_keys, caseId) || caseId === list.own_journal?.case_id);
+  do { caseId = `case-${randomUUID()}`; } while (Object.hasOwn(credentials.case_keys, caseId));
   credentials.case_keys[caseId] = newCaseKeys();
   await writePrivateTrialFile(credentialsPath, `${JSON.stringify(credentials, null, 2)}\n`);
   const added = { case_id: caseId, label: checked, added_at: now().toISOString(), journal: { corpus_id: null, consent: null, tab_consent: null } };
@@ -122,13 +122,13 @@ export const CONSENT_ACTIONS = Object.freeze(["confirm", "withdraw"]);
 // journal consent leaves the tab consent's record as it is. A withdrawal of what doesn't stand changes nothing. A confirmation that names
 // the consent revision it was asked on (`revision`, the page's and the command's) is refused when the records changed since; a withdrawal
 // always holds. One write for the request, with the time. Returns whether anything changed and the person's entry as recorded.
-export async function recordRunnerConsentLocked({ trialDir, ownCaseId = null, caseId, action, parts, words = null, revision = null, now = () => new Date() }) {
+export async function recordRunnerConsentLocked({ trialDir, caseId, action, parts, words = null, revision = null, now = () => new Date() }) {
   if (!CONSENT_ACTIONS.includes(action)) throw new ValidationError("A consent is confirmed or withdrawn.");
   if (!Array.isArray(parts) || parts.length < 1 || parts.length > 2 || parts.some((part) => !CONSENT_PARTS.includes(part)) || new Set(parts).size !== parts.length) {
     throw new ValidationError("A consent's parts are the journal and the Journal tab.");
   }
   const list = await readRunnerClients(trialDir);
-  const found = runnerListEntry(list, caseId, { ownCaseId });
+  const found = runnerListEntry(list, caseId);
   if (!found || found.kind !== "client") throw fail("RUNNER_CASE_UNKNOWN", "This case isn't one of the runner trial's cases.");
   if (action === "confirm" && revision !== null && revision !== consentRevision(found.entry)) {
     throw fail("RUNNER_CONSENT_CHANGED", "This consent changed since it was shown: look at it again before recording.");

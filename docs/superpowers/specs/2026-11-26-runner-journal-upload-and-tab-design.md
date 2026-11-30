@@ -318,39 +318,51 @@ a reading, a copy and its checks, as the command's import has; write with `delet
 they were minted at start. With the trial off, none of these routes or tabs exists.
 In stages 1 and 2, Delete drops the preview and drains admitted journal work, with the parser child tracked by the same process
 registry shutdown drains. Work keeps the person's consent revision from admission. A shared guard checks it when a preview is
-kept in memory and when an import commits. Withdrawal and Delete remain available during journal work. A failed drain keeps Delete pending on that runner until it can be retried.
+kept in memory and when an import commits. Withdrawal and Delete remain available during journal work. Before the drain, Delete
+stores its pending mark and a new random generation in one replacement under the trial folder's lock. A failed drain or deletion
+leaves the case pending across restart. Only a Delete that finishes the vault and journal-list and folder cleanup clears the mark.
 PR #259 uses the same consent ticket for the page, sealed copy imports, existing cold tests, and replies with journal material.
 It gets the ticket before joining a case queue and checks it at the protected write, publication, or worker handoff under the
 withdrawal lock. The ticket includes the case's deletion generation. Delete advances the generation on disk under that lock before
 removing the vault case. A reply or reconcile checks the running server's Delete mark again at the encrypted case write. A reply
-stores its consent epoch with the first journal-bearing snapshot. Recovery and delivery refuse an epoch that
-is stale or missing when stored material could carry the journal. A case that has never read its journal can still reply without it.
+stores its consent epoch, corpus ID and a digest of the passing receipt with the first journal-bearing snapshot. That record stays
+with its revisions. Recovery and delivery close the turn unanswered if the original consent, named corpus or exact passing receipt
+can no longer be proved. A case that has never read its journal can still reply without it.
 File previews, cold tests that use OpenAI and OpenAI worker handoffs in a case that has used its journal require standing
-consent in version 2's words. Sealed-copy verification checks the ticket before each object or chunk read without holding the folder
-lock for the scan. The page checks a ready preview against its original ticket on focus and periodically while it is open.
-Shutdown waits through release for every server operation that takes the trial folder lock. A failed release stops the launcher
-with an error about the lock.
+consent in version 2's words. Each sealed-copy object's commit holds the lock through rename, directory sync and its own bounded
+verification read. A bulk read checks the ticket before every further protected object or chunk, and checks again before returning
+the result. The page checks a ready preview against its original ticket on focus and periodically while it is open.
+Shutdown waits for admitted replies, reconciles and Delete attempts, including queued work and work with no child process. It also
+waits through release for server operations that hold the trial folder lock. An incomplete drain or failed release gives a nonzero
+exit that the launcher reports.
 The routes (`POST` with JSON unless said, and the preview with `application/octet-stream` alone, which a page of another site can't
 send here without a preflight the server never answers; no label, theme or file name ever goes in a URL):
 
 | Route | What it does |
 |---|---|
-| `GET /v1/runner/people` | shows each person and their consent state and words (4.3) |
+| `GET /v1/runner/people` | lists the owner and clients, with consent state and words for the client steps (4.3) |
 | `/v1/runner/people/add` | adds a client (4.2) |
 | `/v1/runner/consent` | records or withdraws a part of a consent (4.3) |
 | `/v1/runner/journal/preview` | takes the file's bytes, reads them and answers with numbers (4.4, 4.5) |
+| `POST /v1/runner/journal/preview/status` | checks whether a ready preview is still active under its original consent (4.5, stages 1 and 2) |
 | `/v1/runner/journal/copy-key` | shows the recipient's public key for a sealed server copy (4.4) |
-| `/v1/runner/journal/cancel` | cancels an upload or drops the preview (4.5). Cancelling a reading comes in stage 3. |
+| `/v1/runner/journal/cancel` | asks an active upload to stop or drops the matching ready preview (4.5). Cancelling a reading comes in stage 3. |
 | `/v1/runner/journal/read`, `/v1/runner/journal/read/stop` | starts, resumes or stops a reading, or reads pending pages again (4.6, stage 3) |
 | `/v1/runner/journal/copy` | rebuilds a file copy that failed before publication (4.7, stage 3) |
-| `/v1/runner/journal/cold-test`, `/v1/runner/journal/cold-test/stop` | starts or stops a person's test (4.9) |
-| `GET /v1/runner/journal/status?caseId=` | each person's journal state, in fixed words and numbers (4.6, 4.9) |
-| `GET /v1/runner/journal/days?caseId=`, `/v1/runner/journal/then-and-now` | the Journal tab (section 5) |
+| `/v1/runner/journal/cold-test`, `/v1/runner/journal/cold-test/stop` | starts or stops a person's test (4.9, later pull request 4) |
+| `GET /v1/runner/journal/status?caseId=` | the later reading and cold-test status in fixed words and numbers (stage 3 and pull request 4) |
+| `GET /v1/runner/journal/days?caseId=`, `/v1/runner/journal/then-and-now` | the Journal tab (section 5, later pull request 5) |
 | `/v1/runner/restart`, `/v1/runner/stop` | IS24's rest (built: pull request 254) |
 
-The preview reads `X-Runner-Case` and `X-Runner-Journal-Kind`. The page sends a random `X-Runner-Journal-Upload` ID so Cancel can
-name an active upload with `{caseId, uploadId}`. A finished file preview uses `{caseId, previewId}`. The server drops a finished
-preview if its response cannot be sent. The copy-key route returns only the public half on the person's row.
+The preview reads `X-Runner-Case` and `X-Runner-Journal-Kind`. The page sends a random `X-Runner-Journal-Upload` ID. Cancel with
+`{caseId, uploadId}` asks that case's active upload to stop and returns `{stopping: true}`. If no active upload matches, it returns
+`{stopping: false}`. The upload's own response gives its outcome, including a sealed copy already kept. Cancel with
+`{caseId, previewId}` drops the matched ready preview and returns `{cancelled: true}`. A missing, expired or other-case preview
+returns a preview-gone error. Status takes `{caseId, previewId}` in the body of its POST and returns only `{active: true}` for the
+matched ready preview if the original consent still holds. The server drops a finished preview if its response cannot be sent.
+The copy-key route returns only the public half on the client's row.
+On Cancel of a ready preview the page clears its details immediately, gives the request up to three seconds and keeps the details
+cleared if the request fails. While a sealed upload is still answering, the page waits for its own response after an upload Cancel.
 
 **4.2 Add a client.** A text field and "Add", with `validateClientLabel`'s rule (one line of 1 to 80 characters; no two labels alike
 but for capitals). The server does what `addClientLocked` does (the keys first, then the list), and the command and the page share
@@ -381,10 +393,10 @@ That is the gate as built when the owner chose 4a ("This is how it's built"): ea
 conversations get up to 20 turns of the earlier ones; a case that has never read its journal holds none of its words, and goes on,
 as the page's note says today. A withdrawal of the tab consent hides the tab alone. A confirmation gives the client's grant
 `session_use` at the next start, and the page says so; the upload, the reading and the test need no restart, since they use grants
-of their own. The owner's own case gets an `own_journal` entry with the same fields but no tab consent; the gate and the start script
-treat it as a client's (his grant holds `session_use` while his own consent stands, and his case, once it has read his journal, stops
-while its gate is closed). **The owner's own journal is stage 3, a later pull request.** The command `--journal-consent` shows
-and records version 2's words for the client's journal consent.
+of their own. **The owner's own journal is stage 3, a later pull request.** In stages 1 and 2, the People tab identifies the owner's
+case and exposes journal controls and consent state only for clients. The version 2 client-list format keeps `own_journal` as a
+null compatibility field. A value left there by the earlier draft cannot grant access or reserve a sealed server copy. The command
+`--journal-consent` shows and records version 2's words for the client's journal consent.
 A consent can be recorded for a client added since the start. The grant takes effect from the next start. The Journal-tab consent
 uses the words from draft pull request #256 for display and recording. Those words await the owner's approval.
 
@@ -417,7 +429,15 @@ export ("Key for a copy from the server"). So neither `--copy-key` nor `--import
 again: 1b is about an uploaded file, and a server copy is the server's published generation as it was built there, which the order
 leaves as it is; so it needs no reading, and a consent in version 1's words is enough for it, as today.
 
-As built (pull request 3, stage 2). A sealed server copy goes through the checked import on the upload route and returns counts. During a sealed import, Restart and Stop answer busy (`409 RUNNER_BUSY`). Ask again when it finishes. On Cancel, the page stays open for the upload's answer, including when the copy was already kept. The server re-reads the person's journal consent before each encrypted object or chunk and again under the trial lock before naming. A change to the journal consent stops that upload, including withdrawal followed by reconfirmation. While a file preview is running, it watches for changes to the client list and checks the same consent again before returning the preview. A stopped import attempts to remove its own fresh, unnamed corpus and any source reservation it made. A cancelled update may already have removed the previous copy's cold-test receipt and attempt marker. Naming takes the trial lock in the same hold as clearing both files again. If the following directory sync fails, the page says the copy was kept and asks the owner to restart before relying on it. If releasing the lock fails after the list was saved, the page says the copy was kept and asks the owner to stop the runner and follow the lock instructions when starting it again.
+During a sealed import, Restart and Stop answer busy (`409 RUNNER_BUSY`). The server checks the original consent before each
+encrypted object or chunk and under the trial lock when naming the copy. Withdrawal followed by reconfirmation still changes that
+consent revision. The response can show counts only while the original consent and deletion generation still hold after naming.
+Otherwise the response is limited to a fixed acknowledgment that the copy was kept, with any known warning. A stopped import
+attempts to remove its fresh, unnamed corpus and any source reservation it made. A cancelled update may already have removed the
+previous copy's cold-test receipt and attempt marker. Naming takes the trial lock in the same hold as clearing those files again.
+If the following directory sync fails, the page says the copy was kept and asks the owner to restart before relying on it. If
+releasing the lock fails after the list was saved, it says the copy was kept and asks the owner to stop the runner and follow the
+lock instructions when starting it again.
 
 The text upload recognizes the export's flat JSON envelope when its first 1,024 bytes contain the opening object and complete scalar fields up through the top-level `"kind": "runner_journal_copy_sealed"` field and its following comma or closing brace. It accepts a leading UTF-8 BOM and JSON escapes and applies the sealed import's own size limit. A reordered envelope with a long ciphertext before `kind` can pass the text check. The sealed import itself accepts reordered fields.
 
@@ -623,11 +643,11 @@ next packet, and with the server; a stopped test gives no receipt. Restart and S
 pull request 254 refuses them during a reply or a deletion (`RUNNER_WORK_KINDS`), and the copy and the test join those kinds with the
 pull requests that bring them into the server; a reading doesn't hold them up, and pauses instead (4.6).
 
-**4.10 Withdraw and Delete.** A withdrawal holds at once (4.3). Delete this case first stops the case's journal work (4.1: no new work
-admitted, the deletion count raised, the previews dropped, the reading and the test stopped, the copy waited for), then removes, as
-today, the case with all its copies (a tombstoned one and a reading's included), its journal fields on the list (the copies, the
-pending copy, the reading and the upload digests go; both consents stay as recorded) and its journal folder (the copy key, the reading
-key, the held-back digests, the receipts, the marker and the hidden passages of 5.4).
+**4.10 Withdraw and Delete.** A withdrawal holds at once (4.3). Delete records the case's pending mark and new generation before
+stopping its journal work (4.1). Once the drain finishes it removes the vault case and copies, clears the client's copy and source
+tie from the list and removes the case's journal folder. Both consent records stay. A failed drain or deletion keeps the pending
+mark after restart. Retry **Delete this case** to finish the cleanup. If removing the pending mark fails after cleanup, the result
+reports `JOURNAL_DELETE_FENCE` so Delete can be retried. Later journal work stored in those places is subject to the same deletion.
 
 ## 5. The Journal tab
 
@@ -934,6 +954,8 @@ approval.
   copy stays published and unused until consent is confirmed again or the case is deleted (i77 4a and i75 2a).
 - The existing owner-only Turn Details page can still show an unsent stored draft and checker findings after a withdrawal. Those
   records can contain journal wording. The Turn Details route checks owner and case access but has no journal-consent check.
+- The existing terminal `--copy-key` command can create or display a client's public recipient key without standing journal
+  consent. The page's key action and both sealed-copy import paths require standing journal consent.
 - Delete leaves a random generation keyed by the trial case ID in the private trial folder, so a terminal operation admitted before
   Delete cannot recreate the case's source tie. The generation carries no journal content.
 - The encrypted objects of a previous sealed copy can remain until Delete. A stopped sealed import can remove the fresh, unnamed

@@ -237,6 +237,7 @@ const RUNNER_LEFTOVERS = Object.freeze({
   VAULT_CLEANUP: "some of the vault's own files for the case",
   JOURNAL_LIST: "their journal copy's place on the client list",
   JOURNAL_FOLDER: "their journal folder (their key for journal copies and the cold-test receipt)",
+  JOURNAL_DELETE_FENCE: "the case's pending deletion mark",
   FOLDER_LOCK: "the trial folder's lock (stop the trial and remove .trial-folder.lock by hand first)",
   RUNTIME_STATE: "what the running trial remembers of the case",
   RUN_LOG: "the case's run log file"
@@ -770,7 +771,7 @@ function closeRunnerConsentForm() {
 
 const RUNNER_JOURNAL_FORMATS = Object.freeze({ pdf: "PDF", text: "Text or Markdown", docx: "Word document" });
 const RUNNER_JOURNAL_STATUS_INTERVAL_MS = 2_000;
-const RUNNER_JOURNAL_STATUS_TIMEOUT_MS = 3_000;
+const RUNNER_JOURNAL_REQUEST_TIMEOUT_MS = 3_000;
 const runnerJournal = { person: null, preview: null, request: 0, upload: null, statusTimer: null, statusCheck: null };
 const runnerJournalFormats = (person) => person.words === 2 ? ".pdf,.txt,.md,.markdown,.docx,.sealed.json" : ".sealed.json";
 const canAddRunnerJournal = (person) => person.kind === "client" && person.ready && person.consent === "confirmed";
@@ -818,8 +819,14 @@ function renderRunnerJournalPreview() {
   }
 }
 
-function cancelRunnerJournalPreview(person, preview) {
-  return sendRunnerPeopleChange("/v1/runner/journal/cancel", { caseId: person.caseId, previewId: preview.previewId });
+async function cancelRunnerJournalPreview(person, preview) {
+  const controller = new AbortController();
+  const timeout = document.defaultView.setTimeout(() => controller.abort(), RUNNER_JOURNAL_REQUEST_TIMEOUT_MS);
+  try {
+    return await sendRunnerPeopleChange("/v1/runner/journal/cancel", { caseId: person.caseId, previewId: preview.previewId }, controller.signal);
+  } finally {
+    document.defaultView.clearTimeout(timeout);
+  }
 }
 
 function stopRunnerJournalPreviewCheck() {
@@ -839,7 +846,7 @@ async function checkRunnerJournalPreview() {
   if (!person || !preview || runnerJournal.statusCheck) return;
   const controller = new AbortController();
   runnerJournal.statusCheck = controller;
-  const timeout = document.defaultView.setTimeout(() => controller.abort(), RUNNER_JOURNAL_STATUS_TIMEOUT_MS);
+  const timeout = document.defaultView.setTimeout(() => controller.abort(), RUNNER_JOURNAL_REQUEST_TIMEOUT_MS);
   let active = false;
   try {
     const answer = await fetch("/v1/runner/journal/preview/status", {
@@ -877,19 +884,13 @@ function clearRunnerJournal() {
 
 async function cancelReadyRunnerJournal(person, preview, request) {
   stopRunnerJournalPreviewCheck();
+  runnerJournal.preview = null;
+  renderRunnerJournalPreview();
   showRunnerJournalStatus("Cancelling the preview…");
   const answer = await cancelRunnerJournalPreview(person, preview);
   if (request !== runnerJournal.request) return;
-  if (answer.ok) {
-    runnerJournal.preview = null;
-    void clearRunnerJournal();
-  } else {
-    if (answer.code === "RUNNER_JOURNAL_PREVIEW_GONE") {
-      runnerJournal.preview = null;
-      renderRunnerJournalPreview();
-    } else if (runnerJournal.preview === preview) scheduleRunnerJournalPreviewCheck();
-    showRunnerJournalStatus(answer.words);
-  }
+  if (answer.ok || answer.code === "RUNNER_JOURNAL_PREVIEW_GONE") void clearRunnerJournal();
+  else showRunnerJournalStatus(answer.words);
 }
 
 async function cancelRunnerJournal() {
@@ -987,13 +988,13 @@ async function uploadRunnerJournal(file) {
     showRunnerJournalStatus("The runner couldn't show the preview.");
     return;
   }
-  runnerJournal.preview = result;
-  $("#runner-journal-date-order").value = result.preferred;
-  renderRunnerJournalPreview();
   if (upload.cancelling) {
     await cancelReadyRunnerJournal(person, result, request);
     return;
   }
+  runnerJournal.preview = result;
+  $("#runner-journal-date-order").value = result.preferred;
+  renderRunnerJournalPreview();
   scheduleRunnerJournalPreviewCheck();
   showRunnerJournalStatus("");
 }
@@ -1111,11 +1112,11 @@ function openRunnerConsentForm(person) {
   setRunnerPeopleStatus("");
 }
 
-async function sendRunnerPeopleChange(route, body) {
+async function sendRunnerPeopleChange(route, body, signal) {
   let response = null;
   let payload = {};
   try {
-    response = await fetch(route, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    response = await fetch(route, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal });
     payload = await response.json().catch(() => ({}));
   } catch { /* the page can't reach the runner */ }
   if (response?.ok) return { ok: true, payload };

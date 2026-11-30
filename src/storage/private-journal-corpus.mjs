@@ -29,7 +29,7 @@ async function assertDirectory(directory) {
   await fs.chmod(directory, 0o700);
 }
 
-async function durableWrite(file, value, signal, commit) {
+async function durableWrite(file, value, { signal, commit, verify }) {
   const body = Buffer.from(`${JSON.stringify(value)}\n`, "utf8");
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
   let handle;
@@ -39,13 +39,16 @@ async function durableWrite(file, value, signal, commit) {
     await handle.sync();
     await handle.close();
     handle = null;
-    const rename = () => {
+    const publish = async () => {
       signal?.throwIfAborted();
-      return fs.rename(temporary, file);
+      await fs.rename(temporary, file);
+      const directory = await fs.open(path.dirname(file), "r");
+      try { await directory.sync(); } finally { await directory.close(); }
+      // The same authorization covers publication and the one encrypted
+      // round-trip read. The next object takes its own publication guard.
+      await verify();
     };
-    await (commit ? commit(rename) : rename());
-    const directory = await fs.open(path.dirname(file), "r");
-    try { await directory.sync(); } finally { await directory.close(); }
+    await (commit ? commit(publish) : publish());
   } finally {
     body.fill(0);
     await handle?.close().catch(() => {});
@@ -118,13 +121,14 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     const expectedDigest = digest(plaintext);
     const envelope = encryptJournalObject({ plaintextBytes: plaintext, corpusKey: key, ...identity });
     try {
-      await durableWrite(file, envelope, signal, commit);
-      const reopened = decryptJournalObject({ envelope: await readRegularJson(file), corpusKey: key, expected: identity });
-      try {
-        if (reopened.byteLength !== plaintext.byteLength || !timingSafeEqual(createHash("sha256").update(reopened).digest(), createHash("sha256").update(plaintext).digest())) {
-          throw new ValidationError("Journal object encrypted round trip failed.");
-        }
-      } finally { reopened.fill(0); }
+      await durableWrite(file, envelope, { signal, commit, async verify() {
+        const reopened = decryptJournalObject({ envelope: await readRegularJson(file), corpusKey: key, expected: identity });
+        try {
+          if (reopened.byteLength !== plaintext.byteLength || !timingSafeEqual(createHash("sha256").update(reopened).digest(), createHash("sha256").update(plaintext).digest())) {
+            throw new ValidationError("Journal object encrypted round trip failed.");
+          }
+        } finally { reopened.fill(0); }
+      } });
       return Object.freeze({
         object_id: identity.objectId,
         object_version: identity.objectVersion,

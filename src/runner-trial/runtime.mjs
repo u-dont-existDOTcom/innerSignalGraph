@@ -231,19 +231,20 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     if (admission?.caseId === caseId) admission.checkDeletion?.();
   };
 
-  async function commitReply(caseId, operation, usesJournal = false) {
+  async function commitReply(caseId, operation, usesJournal = false, { binding, authContext } = {}) {
     checkReplyDeletion(caseId);
-    if (!(usesJournal || journalCases.has(caseId))) return operation();
+    if (!(usesJournal || binding || journalCases.has(caseId))) return operation();
     const ticket = journalTicket(caseId);
     if (!ticket) throw gateClosed();
     return ticket.commit(async () => {
+      if (binding && !await journalGate?.openNow({ caseId, authContext, ticket, binding })) throw gateClosed();
       const result = await operation(ticket.revision);
       if (usesJournal && holdsQuotation(result?.source_items)) journalCases.add(caseId);
       return result;
     });
   }
 
-  async function checkStoredReplyConsent(caseId, turn, { record = null, completed = null, required = false } = {}) {
+  async function checkStoredReplyConsent(caseId, turn, { record = null, completed = null, required = false, authContext } = {}) {
     const snapshots = (record?.response_evidence_snapshots ?? []).filter((snapshot) =>
       snapshot.owner?.kind === "runtime_turn" && snapshot.owner.runtime_turn_id === turn.id);
     const events = turn.events ?? [];
@@ -253,6 +254,8 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     if (snapshots.some((snapshot) => !snapshot.journal_consent_revision && (
       holdsQuotation(snapshot.source_items) || (caseUsedJournal && !snapshotOfConversationAlone(snapshot))
     ))) throw gateClosed();
+    // A legacy retrieval can name its generation but cannot prove which passing receipt authorized it.
+    if (snapshots.some((snapshot) => holdsQuotation(snapshot.source_items) && !snapshot.journal_access_binding)) throw gateClosed();
     if (caseUsedJournal && completed && !revisionOf(completed)) throw gateClosed();
     if (caseUsedJournal && record && turn.current_candidate_id) {
       const candidate = record.candidate_responses.find((entry) => entry.id === turn.current_candidate_id);
@@ -273,7 +276,12 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     if (!revisions.size && !required) return;
     const ticket = journalTicket(caseId);
     if (!ticket || revisions.size !== 1 || !revisions.has(ticket.revision)) throw gateClosed();
-    await ticket.check();
+    const binding = snapshots.find((snapshot) => snapshot.journal_access_binding)?.journal_access_binding;
+    if (!binding) { await ticket.check(); return; }
+    const bindingMatches = (other) => other.corpus_id === binding.corpus_id && other.receipt_sha256 === binding.receipt_sha256;
+    if (snapshots.some((snapshot) => snapshot.journal_access_binding && !bindingMatches(snapshot.journal_access_binding))) throw gateClosed();
+    if (!await journalGate?.openNow({ caseId, authContext, ticket, binding })) throw gateClosed();
+    return binding;
   }
 
   const loadRecord = (caseId, authContext) => typeof privateCaseSource.loadPrivateRuntimeCase === "function"
@@ -1103,7 +1111,10 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     async withReplyConsent(caseId, operation, checkDeletion) {
       // Capture the admission before queueing. A closed consent is also a
       // decision for this invocation, even if consent is confirmed while queued.
-      const ticket = journalGate ? await journalGate.admit(caseId, { optional: true, changed: gateClosed, checkDeletion }).catch(() => null) : null;
+      const ticket = journalGate ? await journalGate.admit(caseId, { optional: true, changed: gateClosed, checkDeletion }).catch((error) => {
+        if (["RUNNER_JOURNAL_CASE_DELETING", "RUNNER_DELETION_GENERATIONS_INVALID"].includes(error?.code)) throw error;
+        return null;
+      }) : null;
       checkDeletion?.();
       return replyConsent.run({ caseId, ticket, checkDeletion }, () =>
         checkDeletion ? withPrivateCaseWriteGuard(caseId, checkDeletion, operation) : operation());
@@ -1202,7 +1213,8 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     const ticket = journalTicket(caseId);
     if (!ticket) throw gateClosed();
     return ticket.commit(async () => {
-      if (!await journalGate.openNow({ caseId, authContext, ticket })) throw gateClosed();
+      const binding = responseEvidence?.snapshot?.journal_access_binding;
+      if (!await journalGate.openNow({ caseId, authContext, ticket, binding })) throw gateClosed();
       checkReplyDeletion(caseId);
       return launch();
     }, { minimumWords: provider === "openai" ? 2 : 1 });
@@ -1218,8 +1230,8 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     let publishing = false;
     try {
       return await ticket.commit(async () => {
-        if (delivering) await checkStoredReplyConsent(caseId, runtimeTurn, { record, required: true });
-        if (!await journalGate.openNow({ caseId, authContext, ticket })) throw gateClosed();
+        const binding = delivering ? await checkStoredReplyConsent(caseId, runtimeTurn, { record, required: true, authContext }) : null;
+        if (!binding && !await journalGate.openNow({ caseId, authContext, ticket })) throw gateClosed();
         checkReplyDeletion(caseId);
         publishing = true;
         return publish();

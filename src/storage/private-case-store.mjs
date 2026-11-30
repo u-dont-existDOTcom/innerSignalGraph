@@ -1159,8 +1159,8 @@ export function createEncryptedPrivateCaseStore({
           if ((input.journal?.source_items?.length ?? 0) !== journal.source_items.length) {
             throw new ValidationError("Response evidence replay unverifiable.", { code: "RESPONSE_EVIDENCE_INVALID", details: { reasons: ["omitted_input_replay_unverifiable"] } });
           }
-          const identity = (entry) => [entry.owner, entry.revision, entry.parent_snapshot_id, entry.revision_reason, entry.candidate_origin, entry.inbound, entry.history_requirements, entry.journal, entry.journal_consent_revision ?? null, entry.source_items.filter((item) => item.kind === "journal_quotation")];
-          const requested = { owner, revision: input.revision ?? 1, parent_snapshot_id: input.parentSnapshotId ?? null, revision_reason: input.revisionReason ?? "initial", candidate_origin: input.candidateOrigin ?? "backend_produced", inbound: input.inbound, history_requirements: input.historyRequirements ?? [], journal: journal.journal, journal_consent_revision: input.journalConsentRevision, source_items: journal.source_items };
+          const identity = (entry) => [entry.owner, entry.revision, entry.parent_snapshot_id, entry.revision_reason, entry.candidate_origin, entry.inbound, entry.history_requirements, entry.journal, entry.journal_consent_revision ?? null, entry.journal_access_binding ?? null, entry.source_items.filter((item) => item.kind === "journal_quotation")];
+          const requested = { owner, revision: input.revision ?? 1, parent_snapshot_id: input.parentSnapshotId ?? null, revision_reason: input.revisionReason ?? "initial", candidate_origin: input.candidateOrigin ?? "backend_produced", inbound: input.inbound, history_requirements: input.historyRequirements ?? [], journal: journal.journal, journal_consent_revision: input.journalConsentRevision, journal_access_binding: input.journalAccessBinding, source_items: journal.source_items };
           if (sha256Json(identity(existing)) !== sha256Json(identity(requested))) throw new ValidationError("Response evidence replay conflict.", { code: "RESPONSE_EVIDENCE_INVALID", details: { reasons: ["snapshot_replay_conflict"] } });
           frozen = existing;
           return null;
@@ -1172,6 +1172,9 @@ export function createEncryptedPrivateCaseStore({
         }
         const revision = input.revision ?? 1;
         const parent = owned.at(-1);
+        if (parent?.journal_access_binding && sha256Json(parent.journal_access_binding) !== sha256Json(input.journalAccessBinding ?? null)) {
+          throw new ValidationError("Response evidence journal binding changed during revision.", { code: "RESPONSE_EVIDENCE_INVALID" });
+        }
         const unusedReceived = runtime?.state === "RECEIVED" && input.revisionReason === "dependency_refresh"
           && !runtime.events.some(entry => entry.stage === "candidate" && entry.event_type === "INVOCATION_COMPLETED")
           && !record.candidate_responses.some(entry => owned.some(snapshot => entry.metadata.response_evidence?.snapshot_id === snapshot.id));

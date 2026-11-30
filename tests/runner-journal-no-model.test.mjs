@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
@@ -8,8 +9,10 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import { syncBuiltinESMExports } from "node:module";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { JSDOM } from "jsdom";
 import { createSpeechPlaybackController, deriveSpeechPlaybackUi } from "../apps/web/speech-playback.js";
@@ -52,10 +55,20 @@ function guardInference(t, providers) {
     throw new Error(`Unexpected inference boundary: ${boundary}`);
   };
   const browserFetch = globalThis.fetch;
+  const browserRequest = new AsyncLocalStorage();
   t.mock.method(globalThis, "fetch", () => refuse("server fetch"));
   for (const [name, network] of Object.entries({ http, https })) {
     for (const method of ["request", "get"]) t.mock.method(network, method, () => refuse(`node:${name}.${method}`));
   }
+  for (const method of ["connect", "createConnection"]) {
+    const connect = net[method];
+    t.mock.method(net, method, (...args) => browserRequest.getStore() ? connect(...args) : refuse(`node:net.${method}`));
+  }
+  const socketConnect = net.Socket.prototype.connect;
+  t.mock.method(net.Socket.prototype, "connect", function (...args) {
+    return browserRequest.getStore() ? socketConnect.apply(this, args) : refuse("node:net.Socket.connect");
+  });
+  t.mock.method(tls, "connect", () => refuse("node:tls.connect"));
   for (const method of ["exec", "execSync", "execFile", "execFileSync", "spawnSync"]) {
     t.mock.method(childProcess, method, () => refuse(`child_process.${method}`));
   }
@@ -98,7 +111,9 @@ function guardInference(t, providers) {
       const request = `${options.method ?? "GET"} ${url.pathname}`;
       if (url.origin !== base || !localRoutes.has(request)) return refuse("unlisted page route");
       pageRequests.push(request);
-      return browserFetch(url, { ...options, headers: { ...options.headers, origin: base }, redirect: "error" });
+      // The test browser connects only to this fixture. Its scope does not cross
+      // the socket into the production request handler.
+      return browserRequest.run(true, () => browserFetch(url, { ...options, headers: { ...options.headers, origin: base }, redirect: "error" }));
     }
   };
 }
@@ -322,6 +337,8 @@ test("Production People, Add journal and all four file previews never call a mod
       await waitFor(async () => assert.deepEqual(await fileDigests(home), beforePreview, "date-order changes and status checks left no journal data on disk"));
     }
     $("#runner-journal-cancel").click();
+    assert.equal($("#runner-journal-counts").textContent, "", "Cancel clears counts before the request returns");
+    assert.equal($("#runner-journal-date-choice").hidden, true, "Cancel clears the date choice before the request returns");
     await waitFor(() => assert.ok($("#runner-journal-preview").hidden));
   }
   assert.equal(guard.parserRuns(), 4, "each of the four files reaches the genuine sandboxed parser");

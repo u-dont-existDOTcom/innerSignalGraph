@@ -4,8 +4,6 @@ import { RuntimeError, ValidationError } from "../core/errors.mjs";
 import { PRIVATE_CASE_SCOPES, PRIVATE_JOURNAL_PURPOSES } from "../storage/private-case-access.mjs";
 import { createTrialFolderLockTracker } from "./folder-lock.mjs";
 import { createJournalAccess } from "./journal-access.mjs";
-import { COLD_TEST_RULE } from "./cold-test-rule.mjs";
-import { runnerCasesView } from "./clients.mjs";
 import { JOURNAL_SHUTDOWN_INCOMPLETE_WORDS, JOURNAL_WORKER_STILL_RUNNING_WORDS } from "./journal-work-status.mjs";
 import { createJournalPreviews } from "./journal-previews.mjs";
 
@@ -70,7 +68,7 @@ export function createTrackedRunnerJournalAccess(trialDir, folderLocks, lockWait
   return createJournalAccess({ trialDir, underLock });
 }
 
-export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCaseIds = [], inCaseQueue, lockWaitMs = JOURNAL_STEP_LOCK_WAIT_MS, now = () => new Date(), parseFile, createStepAccess, runCopy = (work) => work(),
+export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCaseIds = [], inCaseQueue, lockWaitMs = JOURNAL_STEP_LOCK_WAIT_MS, now = () => new Date(), parseFile, createStepAccess, runCopy = (work) => work(), drainWork = () => {},
   isClosing = () => false, subprocesses = createSubprocessRegistry(), folderLocks = createTrialFolderLockTracker(),
   journalAccess: sharedAccess } = {}) {
   if (typeof trialDir !== "string" || !trialDir) throw new ValidationError("The journal steps need the trial folder.");
@@ -156,24 +154,27 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
 
   // Stop the case's work before taking its queue. The deletion mark also
   // keeps new journal and reply work out until deletion finishes.
-  async function stopForDeletion(caseId) {
+  async function stopForDeletion(caseId, beforeDrain) {
     const entry = of(caseId);
+    const wasPending = entry.pendingDeletion;
     entry.deleting += 1;
     entry.pendingDeletion = true;
-    entry.count += 1;
+    const count = ++entry.count;
     previews.dropPreview(caseId);
     try {
+      if (beforeDrain) await beforeDrain();
       await stopAndDrain([...entry.work], { caseId }, lockWaitMs + 3_000);
     } catch (error) {
       entry.deleting -= 1;
+      if (error?.code === "PRIVATE_CASE_ACCESS_DENIED" && entry.count === count) entry.pendingDeletion = wasPending;
       throw error;
     }
     let released = false;
-    return () => {
+    return (completed = true) => {
       if (released) return;
       released = true;
       entry.deleting -= 1;
-      entry.pendingDeletion = false;
+      if (completed && entry.count === count) entry.pendingDeletion = false;
     };
   }
 
@@ -188,8 +189,9 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     shutdown() {
       shutdown ??= (async () => {
         previews.dropAllPreviews();
-        try { await stopAndDrain([...cases.values()].flatMap((entry) => [...entry.work])); }
-        finally { await folderLocks.drain(); }
+        const stopped = await Promise.allSettled([drainWork(), stopAndDrain([...cases.values()].flatMap((entry) => [...entry.work]))]);
+        await folderLocks.drain();
+        for (const result of stopped) if (result.status === "rejected") throw result.reason;
       })();
       return shutdown;
     },
@@ -203,18 +205,7 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     deleting,
     conversationCases(publish) {
       requireOpen({ duringClosing: true });
-      return journalAccess.lock(async () => {
-        const { clients } = await journalAccess.clientList();
-        const passed = new Set();
-        for (const client of clients) {
-          if (!granted.includes(client.case_id) || client.journal.corpus_id === null) continue;
-          const ticket = await journalAccess.admit(client.case_id, { optional: true }).catch(() => null);
-          const receipt = await ticket?.readColdTestReceipt().catch(() => null);
-          // A receipt naming another rule or copy does not open the journal.
-          if (receipt?.rule === COLD_TEST_RULE.version && receipt.corpus_id === client.journal.corpus_id) passed.add(client.case_id);
-        }
-        return publish(runnerCasesView({ ownCaseId, clients, grantedCaseIds: granted, receiptsFor: (caseId) => passed.has(caseId) }));
-      });
+      return journalAccess.conversationCases({ ownCaseId, grantedCaseIds: granted }, publish);
     },
     // What the People tab shows, read from the list now (design, section 2).
     people() {

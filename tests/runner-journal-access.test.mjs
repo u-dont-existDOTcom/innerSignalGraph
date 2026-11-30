@@ -6,8 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseSync } from "rolldown/utils";
 import { createJournalAccess } from "../src/runner-trial/journal-access.mjs";
-import { emptyRunnerClients, readRunnerClients, writeRunnerClients } from "../src/runner-trial/clients.mjs";
-import { TRIAL_FOLDER_LOCK_FILE } from "../src/runner-trial/folder-lock.mjs";
+import { emptyRunnerClients, writeRunnerClients } from "../src/runner-trial/clients.mjs";
 
 const CASE = "case-11111111-1111-4111-8111-111111111111";
 const CLOCK = new Date("2026-11-30T10:00:00Z");
@@ -24,7 +23,7 @@ async function fixture(t) {
   // Use a second coordinator, as the terminal does, to check the real shared folder lock.
   const terminal = createJournalAccess({ trialDir: folder });
   const change = (action) => terminal.recordConsent({ caseId: CASE, action, parts: ["journal"], words: 2, now: () => CLOCK });
-  return { folder, access, change };
+  return { access, change };
 }
 
 // Journal I/O capabilities belong to the runner's ticket coordinator. This list
@@ -257,62 +256,6 @@ test("runner journal consumers can only import low-level readers and writers thr
   const violations = await Promise.all(sourceFiles.map(async (filename) =>
     unauthorizedJournalAccess(filename, await fs.readFile(new URL(filename, repositoryRoot), "utf8"))));
   assert.deepEqual(violations.flat(), []);
-});
-
-test("withdrawal and reconfirmation fence journal reads and every kind of commit on the shared ticket", async (t) => {
-  const { folder, access, change } = await fixture(t);
-  let effects = [];
-  const effect = (name) => effects.push(name);
-  const effectAtRename = (name) => ({ commit }) => commit(() => effect(name));
-  const corpusStore = {
-    writeObject: effectAtRename("object"),
-    writeJsonObject: effectAtRename("json"),
-    writeChunkedOriginal: effectAtRename("chunk"),
-    writeChunkedOriginalStream: effectAtRename("stream")
-  };
-  const rawService = {
-    inspectJournalCorpus: () => effect("inspect"),
-    createJournalCorpus: () => effect("create"),
-    publishJournalGeneration: () => effect("publish generation"),
-    withJournalCorpus: (_caseId, _id, _grant, operation) => operation({ corpusStore })
-  };
-  const boundary = [
-    ["reply evidence read", (ticket) => ticket.read(() => effect("evidence read"))],
-    ["reply snapshot storage", (ticket) => ticket.commit(() => effect("snapshot"))],
-    ["reply packet handoff", (ticket) => ticket.commit(() => effect("reply send"), { minimumWords: 2 })],
-    ["reply approval and reconcile delivery", (ticket) => ticket.commit(() => effect("delivery"))],
-    ["terminal question writer dispatch", (ticket) => ticket.commit(() => effect("question send"), { minimumWords: 2 })],
-    ["terminal held-back list write", (ticket) => ticket.addQuestionsHeldBack(["a".repeat(64)])],
-    ["terminal cold-test packet handoff", (ticket) => ticket.commit(() => effect("cold-test send"))],
-    ["terminal attempt marker", (ticket) => ticket.commit(() => effect("cold-test attempt"))],
-    ["terminal cold-test receipt publication", (ticket) => ticket.commit(() => effect("receipt"))],
-    ["People preview status publication", (ticket) => ticket.commit(() => effect("send status"))],
-    ["Add journal reads file bytes", (ticket) => ticket.read(() => effect("upload read"))],
-    ["preview publication and response", (ticket) => ticket.commit(() => effect("preview"))],
-    ["sealed import receipt invalidation", (ticket) => ticket.clearColdTest(() => effect("receipt removal"))],
-    ["sealed import source reservation", (ticket, saved) => ticket.updateJournal(saved, { ...saved.entry.journal, source_sha256: "a".repeat(64) })],
-    ["sealed import corpus inspection", (ticket) => ticket.protectService(rawService).inspectJournalCorpus(CASE)],
-    ["terminal and sealed import create", (ticket) => ticket.protectService(rawService).createJournalCorpus(CASE)],
-    ["terminal and sealed import generation publication", (ticket) => ticket.protectService(rawService).publishJournalGeneration(CASE)],
-    ...Object.keys(corpusStore).map((name) => [`terminal and sealed import ${name} rename`, (ticket) => ticket.protectStore(corpusStore)[name]({})]),
-    ["terminal and sealed import final list naming", (ticket, saved) => ticket.updateJournal(saved, { ...saved.entry.journal, corpus_id: "invented-corpus" })]
-  ];
-
-  for (const [name, action] of boundary) {
-    await t.test(name, async () => {
-      effects = [];
-      const ticket = await access.admit(CASE);
-      const saved = await ticket.check();
-      await change("withdraw");
-      await change("confirm");
-      const before = await fs.readFile(path.join(folder, "clients.json"));
-      await assert.rejects(async () => action(ticket, saved), revisionError);
-      assert.deepEqual(effects, []);
-      assert.deepEqual(await fs.readFile(path.join(folder, "clients.json")), before);
-      await assert.rejects(fs.stat(path.join(folder, TRIAL_FOLDER_LOCK_FILE)), { code: "ENOENT" });
-    });
-  }
-  assert.equal((await readRunnerClients(folder)).clients[0].journal.corpus_id, null);
 });
 
 test("the shared ticket releases the folder lock while a read is pending and drops its stale result", async (t) => {

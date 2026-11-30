@@ -15,7 +15,9 @@ import { createProviders } from "../src/providers/factory.mjs";
 import { consentRevision, journalConsentCurrent, readRunnerClients, runnerClientsPath } from "../src/runner-trial/clients.mjs";
 import { acquireTrialFolderLock, TRIAL_FOLDER_LOCK_FILE } from "../src/runner-trial/folder-lock.mjs";
 import { createRunnerJournalSteps } from "../src/runner-trial/journal-steps.mjs";
-import { createRunnerEventHub } from "../src/runner-trial/trial-controller.mjs";
+import { RUNNER_SHUTDOWN_WAIT_MS } from "../src/runner-trial/journal-work-status.mjs";
+import { validateRunnerTrialSettings } from "../src/runner-trial/settings.mjs";
+import { createRunnerEventHub, createRunnerTrialController } from "../src/runner-trial/trial-controller.mjs";
 import { createRunnerWorkGate } from "../src/runner-trial/work-gate.mjs";
 import { listenInnerSignalLoopback } from "../src/server/listen-loopback.mjs";
 
@@ -69,7 +71,7 @@ test("the conversation-list route catches a lock refusal or invalid list and kee
   } finally { await fs.writeFile(list, saved); }
 
   const response = await get("/v1/runner/clients");
-  assert.equal(response.status, 200);
+        assert.equal(response.status, 200);
   assert.equal((await response.json()).clientsAwaitingRestart, 1);
 });
 
@@ -106,6 +108,170 @@ for (const route of ["/v1/runner/people", "/v1/runner/clients"]) {
     await assert.rejects(fs.access(lock), { code: "ENOENT" });
   });
 }
+
+test("an injected runner controller without journal steps still lists the configured cases and catches lock refusal", { timeout: 10_000 }, async (t) => {
+  const trialDir = await trialFolder(t);
+  const { caseId } = await prepareTrialFolder({ home: trialDir, provider: "codex" });
+  await addClient({ home: trialDir, label: "Invented granted client" });
+  await addClient({ home: trialDir, label: "Invented client awaiting restart" });
+  const { case_id: clientId } = (await readRunnerClients(trialDir)).clients[0];
+  const config = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: true,
+    runnerTrialCaseId: caseId, runnerTrialDir: trialDir });
+  const listener = await listenInnerSignalLoopback({ config, providers: createProviders(config), port: 0, runnerTrialEvents: createRunnerEventHub(),
+    privateCaseAuthContexts: new Map([[clientId, {}]]), privateTherapyController: { authorizeTurn() {}, reconcile() {}, deleteCase() {} } });
+  t.after(() => listener.close());
+  const get = () => fetch(listener.ipv4Url + "/v1/runner/clients", { headers: { origin: listener.ipv4Url } });
+  const good = await get();
+  assert.equal(good.status, 200);
+  assert.deepEqual(await good.json(), { cases: [
+    { caseId, kind: "own", number: null, label: null, journal: null },
+    { caseId: clientId, kind: "client", number: 1, label: "Invented granted client", journal: { consent: "none", copied: false, coldTestPassed: false } }
+  ], clientsAwaitingRestart: 1 });
+  const lock = path.join(trialDir, TRIAL_FOLDER_LOCK_FILE);
+  // The successful list is already sent during the lock hold. Wait for its
+  // release before creating a separate stale lock.
+  const finished = await acquireTrialFolderLock(trialDir, { waitMs: 1_000 });
+  await finished.release();
+  await fs.writeFile(lock, "999999999 invented-token\n", { mode: 0o600 });
+  try {
+    const refused = await get();
+    assert.equal(refused.status, 503);
+    assert.equal((await refused.json()).code, "RUNNER_FOLDER_LOCK_LEFT");
+  } finally { await fs.unlink(lock); }
+  const restored = await get();
+  assert.equal(restored.status, 200);
+  assert.equal((await restored.json()).clientsAwaitingRestart, 1);
+});
+
+async function trialWithPausedCase(privateCaseSource, trialDir) {
+  const config = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: true,
+    runnerTrialCaseId: CASE_A, ...(trialDir ? { runnerTrialDir: trialDir } : {}) });
+  const trial = createRunnerTrialController({ config, privateCaseSource, settings: validateRunnerTrialSettings({}),
+    workerFor() { return assert.fail("the fixture should never start a model worker"); } });
+  const listener = await listenInnerSignalLoopback({ config, providers: createProviders(config), port: 0,
+    privateTherapyController: trial.controller, runnerTrialEvents: trial.events });
+  return { ...trial, listener };
+}
+
+for (const operation of ["reply", "delete"]) {
+  test(`listener shutdown waits for an admitted ${operation} with no subprocess or folder lock`, { timeout: 10_000 }, async (t) => {
+    const trialDir = await trialFolder(t);
+    const began = Promise.withResolvers(), resume = Promise.withResolvers(), queued = Promise.withResolvers();
+    let loads = 0;
+    const trial = await trialWithPausedCase({
+      async loadPrivateRuntimeCase() {
+        if (++loads === 1 && operation === "reply") { began.resolve(); await resume.promise; }
+        if (loads === 2) queued.resolve();
+        return null;
+      },
+      async deletePrivateCase() {
+        began.resolve();
+        await resume.promise;
+        return { case_file_removed: false };
+      }
+    }, trialDir);
+    t.after(() => { resume.resolve(); return trial.listener.close(); });
+    const held = operation === "reply" ? trial.controller.reconcile({ caseId: CASE_A }) : trial.controller.deleteCase({ caseId: CASE_A });
+    await Promise.race([began.promise, held.then(() => assert.fail("the operation did not reach the pause"))]);
+    // Reconcile also represents a reply admission queued behind the earlier one.
+    const waiting = operation === "reply" ? trial.controller.reconcile({ caseId: CASE_A }) : null;
+    assert.deepEqual(trial.workGate.running(), [operation === "reply" ? "reply" : "deletion"]);
+    const shutdown = trial.listener.close();
+    let stopped = false, drained = false;
+    void shutdown.then(() => { stopped = true; }, () => { stopped = true; });
+    void trial.controller.shutdown().then(() => { drained = true; }, () => { drained = true; });
+    try {
+      await setImmediate();
+      assert.equal(stopped, false, "shutdown still waits for the admitted work");
+      assert.equal(drained, false, "the work barrier waits for the admitted operation");
+      await assert.rejects(trial.controller.reconcile({ caseId: CASE_A }), { code: "RUNNER_CLOSING" });
+    } finally { resume.resolve(); }
+    await held;
+    if (waiting) {
+      await waiting;
+      await queued.promise;
+    }
+    await shutdown;
+    assert.deepEqual(trial.workGate.running(), []);
+  });
+}
+
+test("a permanently paused reply causes a bounded incomplete shutdown", { timeout: 10_000 }, async (t) => {
+  const trialDir = await trialFolder(t);
+  const began = Promise.withResolvers(), resume = Promise.withResolvers();
+  const trial = await trialWithPausedCase({ async loadPrivateRuntimeCase() {
+    began.resolve();
+    await resume.promise;
+    return null;
+  } }, trialDir);
+  // Use the real timers with a shorter shutdown budget. Mocked time can also skip
+  // the actual child and network event-loop turns used by the listeners.
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (operation, delay, ...args) =>
+    schedule(operation, delay === RUNNER_SHUTDOWN_WAIT_MS ? 30 : delay, ...args));
+  const held = trial.controller.reconcile({ caseId: CASE_A });
+  try {
+    await began.promise;
+    await assert.rejects(trial.listener.close(), { code: "RUNNER_JOURNAL_SHUTDOWN_INCOMPLETE" });
+    await assert.rejects(trial.controller.shutdown(), { code: "RUNNER_JOURNAL_SHUTDOWN_INCOMPLETE" });
+  } finally {
+    resume.resolve();
+    await held;
+    await trial.listener.close().catch(() => {});
+  }
+});
+
+test("the CLI exits nonzero if shutdown times out waiting for reconcile", { timeout: 15_000 }, async (t) => {
+  const trialDir = await trialFolder(t);
+  const prepared = await prepareTrialFolder({ home: trialDir, provider: "codex" });
+  const probe = net.createServer();
+  probe.listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address();
+  await new Promise((resolve) => probe.close(resolve));
+  const controller = new URL("../src/supervisor/private-therapy-turn-controller.mjs", import.meta.url).href;
+  const inject = `
+    import { registerHooks } from "node:module";
+    const schedule = globalThis.setTimeout;
+    globalThis.setTimeout = (operation, delay, ...args) =>
+      schedule(operation, delay === ${RUNNER_SHUTDOWN_WAIT_MS} ? 40 : delay, ...args);
+    registerHooks({
+      load(url, context, nextLoad) {
+        const loaded = nextLoad(url, context);
+        if (url !== ${JSON.stringify(controller)}) return loaded;
+        const marker = "async function reconcileCase({ caseId, afterExchangeId, currentConversation = false, authContext }) {";
+        return { ...loaded, source: loaded.source.toString().replace(marker, marker +
+          ' console.log("Invented reconcile paused"); await new Promise(() => {});') };
+      }
+    });
+  `;
+  const child = spawn(process.execPath, ["--import", "data:text/javascript;base64," + Buffer.from(inject).toString("base64"),
+    fileURLToPath(new URL("../src/cli/serve.mjs", import.meta.url))], {
+    env: serverEnvironment({ ...prepared, trialDir, provider: "codex", port }),
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  const exited = once(child, "close");
+  t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await exited; });
+  const ready = Promise.withResolvers(), paused = Promise.withResolvers();
+  let stdout = "", stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    stdout += chunk;
+    if (stdout.includes("Inner Signal runtime listening")) ready.resolve();
+    if (stdout.includes("Invented reconcile paused")) paused.resolve();
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  const prematureEnd = exited.then(([code]) => assert.fail(`runner exited ${code} before the pause: ${stderr}`));
+  await Promise.race([ready.promise, prematureEnd]);
+  const base = `http://127.0.0.1:${port}`;
+  const reconcile = fetch(base + "/v1/runner/reconcile", {
+    method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify({ caseId: prepared.caseId })
+  });
+  void reconcile.catch(() => {});
+  await Promise.race([paused.promise, prematureEnd, reconcile.then(() => assert.fail("reconcile did not pause"))]);
+  child.kill("SIGTERM");
+  assert.deepEqual(await exited, [1, null], stderr);
+  assert.match(stderr, /The runner stopped waiting for journal work to finish/u);
+});
 
 test("the CLI exits nonzero after a finished People write fails to release its lock", { timeout: 15_000 }, async (t) => {
   const trialDir = await trialFolder(t);

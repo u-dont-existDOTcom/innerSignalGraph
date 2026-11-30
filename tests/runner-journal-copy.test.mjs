@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../src/core/config.mjs";
 import { ProviderError } from "../src/core/errors.mjs";
+import { createSubprocessRegistry } from "../src/core/subprocess.mjs";
 import { loadTherapyProtocol } from "../src/protocol/therapy-protocol.mjs";
 import { createPrivateCaseAccessService, loadDevelopmentPrivateCaseProviders, PRIVATE_JOURNAL_PURPOSES, PrivateCaseAccessDeniedError } from "../src/storage/private-case-access.mjs";
 import { createEncryptedPrivateCaseStore } from "../src/storage/private-case-store.mjs";
@@ -19,6 +20,7 @@ import { openPrivateJournalGraph } from "../src/journal-import/retrieval.mjs";
 import { SESSION_USE_READER_VERSION } from "../src/journal-import/response-evidence-journal.mjs";
 import { createJournalCopyKeyPair, exportJournalCopy, importJournalCopy, journalCopyCorpusId, openJournalCopy, sealJournalCopy, writeSealedJournalCopy } from "../src/journal-import/journal-copy.mjs";
 import { openSessionUseReader } from "../src/runner-trial/journal-access.mjs";
+import { createJournalAccess } from "../src/runner-trial/journal-access.mjs";
 import { createRunnerJournalGate } from "../src/runner-trial/journal-gate.mjs";
 import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, QUESTIONS_HELD_BACK_FILE, RUNNER_CLIENTS_FILE, clientJournalFolder, readColdTestAttempt, readColdTestReceipt, readRunnerClients, writeRunnerClients } from "../src/runner-trial/clients.mjs";
 import { acquireTrialFolderLock as acquireFolderLock, withTrialFolderLock as withFolderLock } from "../src/runner-trial/folder-lock.mjs";
@@ -704,14 +706,63 @@ async function copiedClient(t, { clients = 1, server = null } = {}) {
 
 // The trial's controller on a trial folder, with stand-in workers that are never called: for "Delete this case" of a client, or of the
 // owner's own case. `change` gives the vault another deletion.
-function deleting(trial, change = (source) => source) {
+function trialForDeletion(trial, { change = (source) => source, subprocesses } = {}) {
   const { prepared } = trial;
   const privateCaseSource = change(createPrivateCaseAccessService({ rootDir: trial.providers.rootDir, authorizationProvider: trial.providers.authorizationProvider, keyProvider: trial.providers.keyProvider, allowDevelopmentFileProvider: true }));
   const config = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: true, runnerTrialCaseId: prepared.caseId, runnerTrialDir: trial.home, runnerTrialSettingsPath: null, runnerClaudeConfigDir: null, runnerRulesRoot: null, responseEvidenceEnforced: false });
-  const { controller } = createRunnerTrialController({ privateCaseSource, config, clientCaseIds: Object.keys(prepared.clientTokens), settings: validateRunnerTrialSettings({ writerMode: "whole", checkerMode: "whole" }),
+  const { controller } = createRunnerTrialController({ privateCaseSource, config, clientCaseIds: Object.keys(prepared.clientTokens), settings: validateRunnerTrialSettings({ writerMode: "whole", checkerMode: "whole" }), subprocesses,
     parts: cutRuleParts(loadTherapyProtocol({ boxGuidance: true })), workerFor: () => ({ async call() { throw new Error("no worker is called"); } }) });
-  return (caseId) => controller.deleteCase({ caseId, authContext: { bearerToken: prepared.clientTokens[caseId] ?? prepared.token } });
+  const auth = (caseId) => ({ bearerToken: prepared.clientTokens[caseId] ?? prepared.token });
+  return { controller, auth, deleteCase: (caseId) => controller.deleteCase({ caseId, authContext: auth(caseId) }) };
 }
+
+const deleting = (trial, change) => trialForDeletion(trial, { change }).deleteCase;
+
+test("Delete fences live and fresh terminal packets before the drain, keeps the mark across failure and restart, and retires it on retry", { timeout: 25_000 }, async (t) => {
+  const trial = await copiedClient(t);
+  const { home, cases: [caseId], sealedPath } = trial;
+  const startPacket = Promise.withResolvers();
+  const maySend = Promise.withResolvers();
+  const startDrain = Promise.withResolvers();
+  const mayFail = Promise.withResolvers();
+  const workers = standIns();
+  const registry = createSubprocessRegistry();
+  const runner = trialForDeletion(trial, { subprocesses: { ...registry, async drain(scope) {
+    if (scope?.caseId !== caseId) return registry.drain(scope);
+    startDrain.resolve();
+    await mayFail.promise;
+    throw new ProviderError("Invented drain failure.", { code: "SUBPROCESS_GROUP_STILL_RUNNING" });
+  } } });
+  const terminal = trial.coldTest({ workerFor(role) {
+    const worker = workers.workerFor(role);
+    return { async call(request) {
+      let response;
+      startPacket.resolve();
+      await maySend.promise;
+      await request.withSend(() => { response = worker.call({ ...request, beforeSend: null }); });
+      return response;
+    } };
+  } });
+  const stopped = assert.rejects(terminal, /consent or copy changed during the cold test/u);
+  await startPacket.promise;
+  const deletion = assert.rejects(runner.deleteCase(caseId), { code: "SUBPROCESS_GROUP_STILL_RUNNING" });
+  await startDrain.promise;
+  try {
+    maySend.resolve();
+    await stopped;
+    assert.equal(workers.sent.length, 0);
+    await assert.rejects(trial.coldTest(using()), { code: "RUNNER_JOURNAL_CASE_DELETING" });
+  } finally { mayFail.resolve(); }
+  await deletion;
+
+  const restarted = trialForDeletion(trial);
+  await assert.rejects(importClientJournal({ home, number: 1, sealedPath }), { code: "RUNNER_JOURNAL_CASE_DELETING" });
+  await assert.rejects(restarted.controller.reconcile({ caseId, authContext: restarted.auth(caseId) }), { code: "RUNNER_JOURNAL_CASE_DELETING" });
+  assert.equal((await restarted.deleteCase(caseId)).case_file_removed, true);
+  const ticket = await createJournalAccess({ trialDir: home }).admit(caseId);
+  assert.equal(ticket.caseId, caseId);
+  await assert.rejects(trial.copier(caseId).loadPrivateRuntimeCase(caseId, { bearerToken: "synthetic-copy-step" }), { code: "PRIVATE_CASE_NOT_FOUND" });
+});
 
 test("a client's copies come from one server case: named on the list before the vault is touched, kept when an import fails, and no other accepted until their Delete", async (t) => {
   const first = await serverJournal(t);
@@ -900,6 +951,75 @@ test("terminal copy verification stops at the first object or source chunk after
   }
 });
 
+test("terminal import keeps the same consent lock from each encrypted object rename through its round-trip read", async (t) => {
+  const journal = generatedJournal([{ sourceId: "source:a", representationId: "repr-1", lines: ["An invented quote."],
+    filler: "x".repeat(JOURNAL_BINARY_CHUNK_BYTES) }]);
+  const server = await serverJournal(t, { journal, indexRepresentations: true });
+  const trial = await trialWith(t, 1, { consent: true });
+  const { home } = trial;
+  const outside = await temporaryFolder(t, "encrypted-round-trip");
+  const sealedPath = path.join(outside, "invented.sealed.json");
+  await writeSealedJournalCopy(sealedPath, await server.exportFor((await ensureJournalCopyKey({ home, number: 1 })).publicKey));
+
+  const prefix = `graph:${sha256(journal.graph.generation).slice(0, 20)}`;
+  const expected = new Map([
+    ["JSON record shard", `${prefix}:records:000000`, 0],
+    ["first source chunk", `${prefix}:representation:000000`, 0],
+    ["second source chunk", `${prefix}:representation:000000`, 1]
+  ].map(([label, id, chunk]) => [`${sha256([id, 1, chunk].join("\0"))}.journal-object.json`, label]));
+  const open = fs.open.bind(fs);
+  const rename = fs.rename.bind(fs);
+  const lock = path.join(home, ".trial-folder.lock");
+  const observations = new Map();
+  let current;
+  async function observe(point, file) {
+    const steps = observations.get(file) ?? [];
+    const holder = await fs.readFile(lock, "utf8").catch((error) => {
+      if (error?.code === "ENOENT") return null;
+      throw error;
+    });
+    const attempt = point === "rename" ? null : await setJournalConsent({ home, number: 1, action: "withdraw", lockWaitMs: 0 })
+      .then(() => "withdrawal committed", (error) => error.message);
+    steps.push({ point, holder, attempt });
+    observations.set(file, steps);
+  }
+  t.mock.method(fs, "rename", async (from, to) => {
+    if (typeof to === "string" && to.startsWith(trial.providers.rootDir + path.sep) && expected.has(path.basename(to))) {
+      await observe("rename", to);
+      current = to;
+    }
+    return rename(from, to);
+  });
+  t.mock.method(fs, "open", async (file, ...args) => {
+    if (current && file === current && args[0] === "r") {
+      await observe("round-trip read", current);
+      current = null;
+    }
+    const handle = await open(file, ...args);
+    if (!current || file !== path.dirname(current) || args[0] !== "r") return handle;
+    const object = current;
+    return {
+      sync: async () => {
+        await observe("directory sync", object);
+        return handle.sync();
+      },
+      close: () => handle.close()
+    };
+  });
+  const result = await importClientJournal({ home, number: 1, sealedPath }).catch((error) => error);
+  for (const [file, steps] of observations) {
+    const label = expected.get(path.basename(file));
+    assert.deepEqual(steps.map(({ point }) => point), ["rename", "directory sync", "round-trip read"], label);
+    const [published, synced, verified] = steps;
+    assert.ok(published.holder, label);
+    assert.deepEqual([synced.holder, verified.holder], [published.holder, published.holder], `${label}: the original consent hold spans the round trip`);
+    for (const { attempt } of [synced, verified]) assert.match(attempt, /Another runner-trial command is changing the trial folder/u, label);
+  }
+  assert.equal(observations.size, expected.size);
+  if (result instanceof Error) throw result;
+  assert.equal(result.passages_verified, 1);
+});
+
 test("no receipt survives an import that starts: it goes with its test's marker, for good, before anything is written, so an import that fails or is killed leaves the journal closed; one that can't start leaves them", async (t) => {
   const trial = await copiedClient(t);
   const { home, cases: [clientOne], prepared, server, outside, sealedPath, imported, receiptPath, coldTest } = trial;
@@ -941,17 +1061,12 @@ test("no receipt survives an import that starts: it goes with its test's marker,
   await running.release();
   assert.deepEqual([...(await there()), await open()], [receipt, marker, true]);
 
-  // A Delete that couldn't clear the list and the journal folder: the case and its copy are gone, and the key, the receipt, the marker and
-  // the list's naming of the copy are still there. Importing the same file again makes the very copy that receipt names.
-  const deleteCase = deleting(trial);
+  // Plant the stale receipt beneath a missing vault case. Removing the lower-level vault alone
+  // leaves the key, marker and client list intact, so a later import could recreate that exact copy.
   const leftBehind = async () => {
     await putBack();
-    const { rm } = fs;
-    const kept = t.mock.method(fs, "rm", async (where, options) => { if (where === folder) throw refuse("EACCES"); return rm.call(fs, where, options); });
-    try {
-      const deleted = await meanwhile({ naming: (to) => { if (to === list) throw refuse("EIO"); } }, () => deleteCase(clientOne));
-      assert.deepEqual([deleted.case_file_removed, deleted.journal_corpora_removed, deleted.cleanup_left], [true, 1, ["JOURNAL_LIST", "JOURNAL_FOLDER"]]);
-    } finally { kept.mock.restore(); }
+    const deleted = await trial.copier(clientOne).deletePrivateCase(clientOne, { bearerToken: "synthetic-copy-step" });
+    assert.deepEqual([deleted.case_file_removed, deleted.journal_corpora_removed], [true, 1]);
     assert.deepEqual([...(await there()), await open()], [receipt, marker, false]);
   };
   // After an import of that copy: no receipt, no marker, the journal closed for that alone (with them back, it would be open).
@@ -1157,11 +1272,16 @@ test("once the vault has deleted a client's case, Delete is done: what can't be 
   const failing = (codes) => {
     const { rename, rm, unlink } = fs;
     const forget = Set.prototype.delete;
+    let releases = 0;
     const places = [[folder, "JOURNAL_FOLDER"], [logOf(clientOne), "RUN_LOG"], [logOf(null), "RUN_LOG"], [lock, "FOLDER_LOCK"]];
     const mocked = [
       t.mock.method(fs, "unlink", async (file) => { if ([clientOne, prepared.caseId].some((caseId) => file === temporaryOf(caseId)) && codes.includes("VAULT_CLEANUP")) throw refuse("EIO"); return unlink.call(fs, file); }),
       t.mock.method(fs, "rename", async (from, to) => { if (to === list && codes.includes("JOURNAL_LIST")) throw refuse("EIO"); return rename.call(fs, from, to); }),
-      t.mock.method(fs, "rm", async (where, options) => { if (places.some(([place, code]) => place === where && codes.includes(code))) throw refuse("EACCES"); return rm.call(fs, where, options); }),
+      t.mock.method(fs, "rm", async (where, options) => {
+        if (where === lock && ++releases === 1) return rm.call(fs, where, options);
+        if (places.some(([place, code]) => place === where && codes.includes(code))) throw refuse("EACCES");
+        return rm.call(fs, where, options);
+      }),
       t.mock.method(Set.prototype, "delete", function forgetting(value) { if (value === clientOne && codes.includes("RUNTIME_STATE")) throw refuse("SYNTHETIC"); return forget.call(this, value); })
     ];
     return () => { for (const each of mocked) each.mock.restore(); };
@@ -1264,8 +1384,10 @@ test("once the vault has deleted a client's case, Delete is done: what can't be 
   const assertUntouched = async (before, caseId, advance, reason) => {
     const after = await snapshot();
     if (advance) {
-      assert.equal(typeof after.generations[caseId], "string");
-      assert.notEqual(after.generations[caseId], before.generations[caseId], "the admitted client has a new deletion fence");
+      const pending = after.generations[caseId];
+      assert.equal(pending.pending, true);
+      assert.equal(typeof pending.generation, "string");
+      assert.notEqual(pending.generation, before.generations[caseId]?.generation ?? before.generations[caseId], "the admitted client has a new deletion fence");
       assert.deepEqual({ ...after.generations, [caseId]: before.generations[caseId] }, before.generations);
       after.files[generationFile] = before.files[generationFile];
     }
@@ -1312,22 +1434,31 @@ test("a client's journal folder is removed for good, as is their place on the li
   const journalOf = async () => (await readRunnerClients(home)).clients[0].journal;
   const names = new Map([[home, "sync trial folder"], [parent, "sync journal folders"]]);
   const steps = [];
-  // A Delete syncs its generation before the vault changes, then the list, the journal folder's parent, and the run log's folder.
+  // A Delete syncs the pending fence, the list and journal folder, then retires the fence before syncing the run log's folder.
   const recorded = async (syncing = () => {}, using = deleteCase) => {
-    const { open, rm } = fs;
+    const { open, rename, rm } = fs;
+    const generationFile = path.join(home, "case-deletion-generations.json");
+    let generationRenames = 0;
+    let deletionSync = null;
     steps.length = 0;
     const mocked = [
       t.mock.method(fs, "rm", async (where, options) => { if (where === folder) steps.push("rm folder"); return rm.call(fs, where, options); }),
+      t.mock.method(fs, "rename", async (from, to) => {
+        await rename.call(fs, from, to);
+        if (to === generationFile) deletionSync = ++generationRenames === 1 ? "sync deletion generation" : "sync deletion retirement";
+      }),
       t.mock.method(fs, "open", async (where, ...args) => {
         const handle = await open.call(fs, where, ...args);
         if (!names.has(where)) return handle;
-        const name = where === home && steps.length === 0 ? "sync deletion generation" : names.get(where);
+        const name = where === home && deletionSync ? deletionSync : names.get(where);
+        if (where === home) deletionSync = null;
         return Object.assign(Object.create(handle), { sync: async () => { steps.push(name); syncing(name); return handle.sync(); }, close: () => handle.close() });
       })
     ];
     try { return await using(clientOne); } finally { for (const each of mocked) each.mock.restore(); }
   };
-  const ORDER = ["sync deletion generation", "sync trial folder", "rm folder", "sync journal folders", "sync trial folder"];
+  const PENDING_ORDER = ["sync deletion generation", "sync trial folder", "rm folder", "sync journal folders", "sync trial folder"];
+  const ORDER = [...PENDING_ORDER.slice(0, -1), "sync deletion retirement", PENDING_ORDER.at(-1)];
   const failing = (code, name = "sync journal folders") => (at) => { if (at === name) throw Object.assign(new Error("Synthetic words."), { code }); };
   const made = async () => {
     await ensureJournalCopyKey({ home, number: 1 });
@@ -1341,7 +1472,7 @@ test("a client's journal folder is removed for good, as is their place on the li
   assert.deepEqual(await journalOf(), tied);
   assert.ok(await trial.copier(clientOne).loadPrivateRuntimeCase(clientOne, { bearerToken: "synthetic-copy-step" }));
   assert.deepEqual((await recorded(failing("EIO", "sync trial folder"))).cleanup_left, ["JOURNAL_LIST"]);
-  assert.deepEqual([steps, (await journalOf()).corpus_id], [ORDER, null]);
+  assert.deepEqual([steps, (await journalOf()).corpus_id], [PENDING_ORDER, null]);
   assert.deepEqual((await recorded(failing("EIO", "sync trial folder"))).cleanup_left, ["JOURNAL_LIST"]);
   assert.equal(Object.hasOwn(await recorded(), "cleanup_left"), false);
   assert.deepEqual(steps, ORDER);
@@ -1350,7 +1481,7 @@ test("a client's journal folder is removed for good, as is their place on the li
   for (const code of ["EIO", "ENOSPC", "EACCES"]) {
     await made();
     const left = await recorded(failing(code));
-    assert.deepEqual([left.cleanup_left, steps], [["JOURNAL_FOLDER"], ORDER], code);
+    assert.deepEqual([left.cleanup_left, steps], [["JOURNAL_FOLDER"], PENDING_ORDER], code);
     await absent(folder);
     assert.equal(Object.hasOwn(await recorded(), "cleanup_left"), false, code);
     assert.deepEqual(steps, ORDER, code);
@@ -1369,7 +1500,7 @@ test("a client's journal folder is removed for good, as is their place on the li
   await writeRunnerClients(home, list);
   for (const [syncing, codes] of [[failing("EIO", "sync trial folder"), ["VAULT_CLEANUP", "JOURNAL_LIST"]], [failing("EIO", "sync trial folder"), ["VAULT_CLEANUP", "JOURNAL_LIST"]], [undefined, ["VAULT_CLEANUP"]]]) {
     assert.deepEqual((await recorded(syncing, unfinished)).cleanup_left, codes);
-    assert.deepEqual([steps, await journalOf()], [ORDER, { ...tied, corpus_id: null }]);
+    assert.deepEqual([steps, await journalOf()], [PENDING_ORDER, { ...tied, corpus_id: null }]);
   }
   assert.equal(Object.hasOwn(await recorded(), "cleanup_left"), false);
   assert.deepEqual([steps, await journalOf()], [ORDER, { corpus_id: null, consent: tied.consent, tab_consent: null }]);
@@ -1452,7 +1583,8 @@ test("the trial folder's lock on release: gone already is quiet, one that can't 
   const deleteCase = deleting(trial);
   for (const code of ["EACCES", "EIO"]) {
     await ensureJournalCopyKey({ home, number: 1 });
-    const deleted = await meanwhile({ looking: failingWith(code) }, () => deleteCase(clientOne));
+    let releases = 0;
+    const deleted = await meanwhile({ looking: () => { if (++releases === 2) failingWith(code)(); } }, () => deleteCase(clientOne));
     assert.deepEqual(deleted.cleanup_left, ["FOLDER_LOCK"], code);
     assert.equal(await held(), true, code);
     await absent(clientJournalFolder(home, clientOne));

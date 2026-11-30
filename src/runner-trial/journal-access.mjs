@@ -4,10 +4,11 @@ import path from "node:path";
 import { RuntimeError } from "../core/errors.mjs";
 import {
   journalConsentCurrent, journalConsentRevision, journalConsentWords, readColdTestAttempt, readColdTestMarker, readColdTestReceipt, readQuestionsHeldBack,
-  readReadingHeldBack, readRunnerClients, removeColdTestReceipts, runnerListEntry, runnerPeopleView, updateRunnerJournal,
+  readReadingHeldBack, readRunnerClients, removeColdTestReceipts, runnerCasesView, runnerListEntry, runnerPeopleView, updateRunnerJournal,
   addQuestionsHeldBack, clientJournalFolder as journalFolder, readPrivateFile
 } from "./clients.mjs";
 import { withTrialFolderLock } from "./folder-lock.mjs";
+import { COLD_TEST_RULE } from "./cold-test-rule.mjs";
 import { assertUniqueUpload, ensureJournalFingerprintKey, withJournalFingerprintKey } from "./journal-fingerprints.mjs";
 import { ensureJournalCopyKeyLocked, readJournalCopyKey, runnerJournalCopyCorpusId } from "./journal-server-copy.mjs";
 import { addRunnerClientLocked, recordRunnerConsentLocked, writePrivateTrialFile } from "./people.mjs";
@@ -15,12 +16,14 @@ import { RUNNER_TRIAL_CASE_ID_PATTERN } from "./switch.mjs";
 
 const DELETION_GENERATIONS_FILE = "case-deletion-generations.json";
 const DELETION_GENERATION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
+const isGeneration = (value) => typeof value === "string" && DELETION_GENERATION.test(value);
 
 const refusal = (reason) => {
   const [message, code] = {
     unknown: ["This case isn't one of the runner trial's clients.", "RUNNER_CASE_UNKNOWN"],
     missing: ["Record this person's journal consent first.", "RUNNER_JOURNAL_CONSENT"],
     words: ["Ask again in the new words before continuing.", "RUNNER_JOURNAL_CONSENT_WORDS"],
+    pending: ["This case is being deleted. Retry Delete to finish it.", "RUNNER_JOURNAL_CASE_DELETING"],
     deleted: ["This case was deleted meanwhile: nothing more of it is written.", "RUNNER_JOURNAL_CASE_DELETED"],
     changed: ["This person's journal consent changed. Start the journal work again.", "RUNNER_JOURNAL_CONSENT"]
   }[reason];
@@ -48,30 +51,56 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
 
   async function deletionGenerations() {
     const invalid = () => new RuntimeError("The trial's case deletion generations can't be read.", { code: "RUNNER_DELETION_GENERATIONS_INVALID" });
-    const contents = await readPrivateFile(generationFile, DELETION_GENERATIONS_FILE);
+    const contents = await readPrivateFile(generationFile, DELETION_GENERATIONS_FILE).catch(() => { throw invalid(); });
     if (contents === null) return {};
     let generations;
     try { generations = JSON.parse(contents); } catch { throw invalid(); }
-    if (!generations || Object.getPrototypeOf(generations) !== Object.prototype || Object.entries(generations).some(([id, generation]) =>
-      !RUNNER_TRIAL_CASE_ID_PATTERN.test(id) || typeof generation !== "string" || !DELETION_GENERATION.test(generation))) throw invalid();
+    if (!generations || Object.getPrototypeOf(generations) !== Object.prototype || Object.entries(generations).some(([id, value]) =>
+      !RUNNER_TRIAL_CASE_ID_PATTERN.test(id) || (!isGeneration(value) &&
+        !(value && Object.keys(value).length === 2 && value.pending === true && isGeneration(value.generation))))) throw invalid();
     return generations;
   }
 
-  // The generation outlives the encrypted case, the client journal folder and the source tie.
-  // Replace it durably before Delete changes the vault, while holding the same lock as ticket commits.
-  function withDeletion(caseId, operation, options) {
+  async function deletionState(caseId) {
+    const value = (await deletionGenerations())[caseId];
+    return { generation: typeof value === "string" ? value : value?.generation ?? null, pending: value?.pending === true };
+  }
+
+  const writeDeletionGenerations = (generations) => writePrivateTrialFile(generationFile, `${JSON.stringify(generations, null, 2)}\n`);
+
+  // Publish both parts of the deletion fence in one replacement before draining. A later failure
+  // leaves the durable mark in place, even if this runner exits before the owner retries Delete.
+  function beginDeletion(caseId, options) {
     return lock(async () => {
       if (!RUNNER_TRIAL_CASE_ID_PATTERN.test(caseId)) throw refusal("unknown");
       const generations = await deletionGenerations();
-      generations[caseId] = randomUUID();
-      await writePrivateTrialFile(generationFile, `${JSON.stringify(generations, null, 2)}\n`);
-      return operation();
+      const generation = randomUUID();
+      generations[caseId] = { generation, pending: true };
+      await writeDeletionGenerations(generations);
+      return generation;
     }, options);
+  }
+
+  function finishDeletion(caseId, generation, operation, options) {
+    return lock(async () => {
+      const generations = await deletionGenerations();
+      if (generations[caseId]?.generation !== generation || generations[caseId]?.pending !== true) throw refusal("deleted");
+      return operation(async () => {
+        generations[caseId] = generation;
+        await writeDeletionGenerations(generations);
+      });
+    }, options);
+  }
+
+  async function requireNoPendingDeletion(caseId) {
+    if ((await deletionState(caseId)).pending) throw refusal("pending");
   }
 
   async function admit(caseId, { minimumWords = 1, optional = false, revision, changed = refusal, signal, checkDeletion = () => {} } = {}) {
     return lock(async () => {
       checkDeletion();
+      const { generation, pending } = await deletionState(caseId);
+      if (pending) throw refusal("pending");
       const found = runnerListEntry(await readList(), caseId);
       const entry = found?.kind === "client" ? found.entry : null;
       const reason = !entry ? "unknown" : !journalConsentCurrent(entry) ? "missing"
@@ -81,7 +110,6 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
         throw changed(revision === undefined ? reason : "changed");
       }
       if (revision !== undefined && revision !== journalConsentRevision(entry)) throw changed("changed");
-      const generation = (await deletionGenerations())[caseId] ?? null;
       checkDeletion();
       return makeTicket(caseId, entry, { minimumWords, changed, signal, generation, checkDeletion });
     }, { signal });
@@ -91,22 +119,35 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
     const protectedServices = new WeakSet();
     const revision = journalConsentRevision(entry);
     const words = journalConsentWords(entry);
-    async function checked(minimum = minimumWords) {
-      signal?.throwIfAborted();
+    async function checked(minimum = minimumWords, stop = signal) {
+      stop?.throwIfAborted();
       checkDeletion();
       const list = await readList();
       const found = runnerListEntry(list, caseId);
       if (found?.kind !== "client" || !journalConsentCurrent(found.entry)
           || journalConsentRevision(found.entry) !== revision) throw changed("changed");
       if (!journalConsentCurrent(found.entry, { words: Math.max(minimum, minimumWords) })) throw changed("words");
-      if (((await deletionGenerations())[caseId] ?? null) !== generation) throw changed("deleted");
+      const deletion = await deletionState(caseId);
+      if (deletion.generation !== generation) throw changed("deleted");
+      if (deletion.pending) throw changed("pending");
       checkDeletion();
-      signal?.throwIfAborted();
+      stop?.throwIfAborted();
       return { list, found, entry: found.entry, ticket };
     }
 
+    const runCommit = (operation, minimum, stop) => lock(async () => {
+      const current = await checked(minimum, stop);
+      // The durable fence is stable under the lock. The local Delete mark can
+      // rise before it gets that lock, so call the operation in the same turn.
+      checkDeletion();
+      stop?.throwIfAborted();
+      return operation(current);
+    }, { signal: stop });
     const commit = (operation, { minimumWords: minimum = minimumWords, signal: stop = signal } = {}) =>
-      lock(async () => operation(await checked(minimum)), { signal: stop });
+      runCommit(operation, minimum, stop);
+    // A completed naming may be acknowledged after Cancel. Reuse the original
+    // consent and Delete fence, with only the receipt's own cancellation signal.
+    const commitNamedResult = (operation, { signal: stop = null } = {}) => runCommit(operation, minimumWords, stop);
     const check = (options) => commit((current) => current, options);
     async function read(operation) {
       const current = await check();
@@ -116,9 +157,9 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
     }
 
     function protectStore(store, { signal: stop = signal, beforeCommit = () => {} } = {}) {
-      const atRename = (rename) => commit(async () => {
+      const publishObject = (publish) => commit(async () => {
         await beforeCommit();
-        return rename();
+        return publish();
       }, { signal: stop });
       // The atomic client list gives readers a current snapshot without taking the
       // withdrawal lock for every shard. The enclosing read checks under the lock
@@ -137,10 +178,10 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
         readJsonObject: guardedRead("readJsonObject"),
         iterateOriginal: (manifest) => store.iterateOriginal(manifest, { beforeRead }),
         reassembleOriginal: (manifest) => store.reassembleOriginal(manifest, { beforeRead }),
-        writeObject: (input) => store.writeObject({ ...input, signal: stop, commit: atRename }),
-        writeJsonObject: (input) => store.writeJsonObject({ ...input, signal: stop, commit: atRename }),
-        writeChunkedOriginal: (input) => store.writeChunkedOriginal({ ...input, signal: stop, commit: atRename }),
-        writeChunkedOriginalStream: (input) => store.writeChunkedOriginalStream({ ...input, signal: stop, commit: atRename })
+        writeObject: (input) => store.writeObject({ ...input, signal: stop, commit: publishObject }),
+        writeJsonObject: (input) => store.writeJsonObject({ ...input, signal: stop, commit: publishObject }),
+        writeChunkedOriginal: (input) => store.writeChunkedOriginal({ ...input, signal: stop, commit: publishObject }),
+        writeChunkedOriginalStream: (input) => store.writeChunkedOriginalStream({ ...input, signal: stop, commit: publishObject })
       };
     }
 
@@ -178,7 +219,7 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
     const clearColdTest = (checkBefore = () => {}) => commit(() => removeColdTestReceipts(clientJournalFolder(), checkBefore));
     const clientJournalFolder = () => journalFolder(trialDir, caseId);
     const ticket = Object.freeze({
-      caseId, revision, words, generation, check, commit, read, protectStore, protectService,
+      caseId, revision, words, generation, check, commit, commitNamedResult, read, protectStore, protectService,
       readCopyKey: () => read(() => readJournalCopyKey(trialDir, caseId)),
       copyKey: (checkBefore) => commit(() => ensureJournalCopyKeyLocked(trialDir, caseId, checkBefore)),
       copyCorpusId: (input) => commit(() => runnerJournalCopyCorpusId({ ...input, trialDir, caseId })),
@@ -284,7 +325,7 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
   }
 
   return Object.freeze({
-    lock, admit, withDeletion, rollbackSealedCopy,
+    lock, admit, beginDeletion, finishDeletion, requireNoPendingDeletion, rollbackSealedCopy,
     clientList: () => readList(),
     cleanupColdTestAttempt: (caseId, attempt, cleanup) => lock(async () => {
       const marked = await readColdTestAttempt(trialDir, caseId);
@@ -292,6 +333,19 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
       return marked !== null && marked !== attempt;
     }),
     people: (input) => lock(async () => runnerPeopleView({ ...input, list: await readList() })),
+    conversationCases({ ownCaseId, grantedCaseIds }, publish) {
+      return lock(async () => {
+        const { clients } = await readList();
+        const passed = new Set();
+        for (const client of clients) {
+          if (!grantedCaseIds.includes(client.case_id) || client.journal.corpus_id === null) continue;
+          const ticket = await admit(client.case_id, { optional: true }).catch(() => null);
+          const receipt = await ticket?.readColdTestReceipt().catch(() => null);
+          if (receipt?.rule === COLD_TEST_RULE.version && receipt.corpus_id === client.journal.corpus_id) passed.add(client.case_id);
+        }
+        return publish(runnerCasesView({ ownCaseId, clients, grantedCaseIds, receiptsFor: (caseId) => passed.has(caseId) }));
+      });
+    },
     addClient: (input) => lock(() => addRunnerClientLocked({ ...input, trialDir })),
     recordConsent: (input, afterCommit) => lock(async () => {
       const result = await recordRunnerConsentLocked({ ...input, trialDir });

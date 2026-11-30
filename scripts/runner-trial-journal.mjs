@@ -262,7 +262,6 @@ export async function importClientJournal({ home, number, sealedPath, lockWaitMs
   const sourceDigest = await ticket.copySourceDigest(bundle);
   await ticket.commit(async (state) => {
     const { list, entry } = state;
-    if (list.own_journal?.source_sha256 === sourceDigest) throw new StartError("That journal was already copied for you (or a copy of it begun); nothing was imported.");
     const other = list.clients.findIndex((client) => client.case_id !== ticket.caseId && client.journal?.source_sha256 === sourceDigest);
     if (other >= 0) throw new StartError(`That journal was already copied for client ${other + 1} (or a copy of it begun); nothing was imported.`);
     const reserved = entry.journal.source_sha256 ?? null;
@@ -498,7 +497,7 @@ export async function runMain(argv, { log = console.log, logError = console.erro
   try { return await main(argv, { log, askQuestion, workerFor, questionWorker }); } catch (error) {
     const refusal = error instanceof StartError;
     const code = codeOf(error);
-    logError(refusal ? error.message : `The journal command failed${code ? `: ${code}` : ""}.`);
+    logError(refusal || code === "RUNNER_JOURNAL_CASE_DELETING" ? error.message : `The journal command failed${code ? `: ${code}` : ""}.`);
     const lockLeft = folderLockLeftNotice(error);
     if (lockLeft) logError(lockLeft);
     return refusal ? error.exitCode : 1;

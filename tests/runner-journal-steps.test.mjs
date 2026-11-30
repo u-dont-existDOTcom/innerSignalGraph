@@ -29,7 +29,7 @@ import {
 } from "../src/runner-trial/clients.mjs";
 import { JOURNAL_PREVIEW_TTL_MS, JOURNAL_UPLOAD_LIMIT } from "../src/runner-trial/journal-previews.mjs";
 import { createStoredZip } from "../src/core/zip.mjs";
-import { exportJournalCopy, journalCopyCorpusId, openJournalCopy } from "../src/journal-import/journal-copy.mjs";
+import { exportJournalCopy, journalCopyCorpusId, journalCopySourceDigest, openJournalCopy } from "../src/journal-import/journal-copy.mjs";
 import { inventoryJournalUpload } from "../src/journal-import/journal-upload.mjs";
 import { parseSourceFile } from "../src/journal-import/parsers/index.mjs";
 import { hasSealedJournalCopyPrefix, MAX_SEALED_BYTES } from "../src/journal-import/sealed-copy-format.mjs";
@@ -41,7 +41,7 @@ import { recordRunnerConsentLocked } from "../src/runner-trial/people.mjs";
 import { addClient, prepareTrialFolder, runListCommand, setJournalConsent } from "../scripts/runner-trial-start.mjs";
 import { createJournalAccess } from "../src/runner-trial/journal-access.mjs";
 import { journalContentFingerprint } from "../src/runner-trial/journal-fingerprints.mjs";
-import { runClientColdTest } from "../scripts/runner-trial-journal.mjs";
+import { importClientJournal, runClientColdTest } from "../scripts/runner-trial-journal.mjs";
 
 // The journal steps' stage 1 (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, 4.1, 4.2, 4.3 and 4.10;
 // 4.4 and 4.5): the service's lock order and Delete wins, its one-time grants, adding a
@@ -182,14 +182,12 @@ test("the client list's version 2: a version 1 file is read as version 2 with it
   await writeRunnerClients(home, v1);
   assert.equal(JSON.parse(await fs.readFile(path.join(home, "clients.json"), "utf8")).schema_version, 2, "written as version 2");
   const consent = { confirmed_at: T0, withdrawn_at: null, words: 2 };
-  assert.doesNotThrow(() => validateRunnerClients(listWith([client(CASE_A, "Synthetic A", { consent, tab_consent: { confirmed_at: T0, withdrawn_at: null } })], { case_id: OWN, corpus_id: null, consent })));
+  assert.doesNotThrow(() => validateRunnerClients(listWith([client(CASE_A, "Synthetic A", { consent, tab_consent: { confirmed_at: T0, withdrawn_at: null } })])));
   for (const bad of [
     listWith([client(CASE_A, "Synthetic A", { consent: { confirmed_at: T0, withdrawn_at: null } })]),
     listWith([client(CASE_A, "Synthetic A", { consent: { ...consent, words: 3 } })]),
     listWith([client(CASE_A, "Synthetic A", { tab_consent: { confirmed_at: T0, withdrawn_at: null, words: 2 } })]),
     listWith([{ ...client(CASE_A, "Synthetic A"), journal: { corpus_id: null, consent: null } }]),
-    listWith([client(CASE_A, "Synthetic A")], { case_id: CASE_A, corpus_id: null, consent }),
-    listWith([client(CASE_A, "Synthetic A")], { case_id: OWN, corpus_id: null, consent, tab_consent: null }),
     { schema_version: 2, clients: [] },
     { schema_version: 1, own_journal: null, clients: [] },
     { schema_version: 3, own_journal: null, clients: [] }
@@ -223,8 +221,8 @@ test("two consent parts, in every order of confirming and withdrawing: the Journ
   await writeRunnerClients(home, listWith([client(CASE_A, "Synthetic A")]));
   await recordRunnerConsentLocked({ trialDir: home, caseId: CASE_A, action: "confirm", parts: ["tab", "journal"], words: 2, now: () => new Date(T0) });
   assert.deepEqual((await readRunnerClients(home)).clients[0].journal, { corpus_id: null, consent: { confirmed_at: T0, withdrawn_at: null, words: 2 }, tab_consent: { confirmed_at: T0, withdrawn_at: null } });
-  await assert.rejects(recordRunnerConsentLocked({ trialDir: home, ownCaseId: OWN, caseId: OWN, action: "confirm", parts: ["tab"], words: 2 }), { code: "RUNNER_CASE_UNKNOWN" });
-  await assert.rejects(recordRunnerConsentLocked({ trialDir: home, ownCaseId: OWN, caseId: CASE_B, action: "confirm", parts: ["journal"], words: 2 }), { code: "RUNNER_CASE_UNKNOWN" });
+  await assert.rejects(recordRunnerConsentLocked({ trialDir: home, caseId: OWN, action: "confirm", parts: ["tab"], words: 2 }), { code: "RUNNER_CASE_UNKNOWN" });
+  await assert.rejects(recordRunnerConsentLocked({ trialDir: home, caseId: CASE_B, action: "confirm", parts: ["journal"], words: 2 }), { code: "RUNNER_CASE_UNKNOWN" });
   for (const bad of [{ action: "maybe", parts: ["journal"] }, { action: "confirm", parts: [] }, { action: "confirm", parts: ["journal", "journal"] }, { action: "confirm", parts: ["other"] }]) {
     await assert.rejects(recordRunnerConsentLocked({ trialDir: home, caseId: CASE_A, words: 2, ...bad }), { code: "VALIDATION_ERROR" }, JSON.stringify(bad));
   }
@@ -264,7 +262,10 @@ test("consent versions: a confirmation records version 2's words over a standing
 
 test("the owner row offers no journal work in this build, including direct route requests", async (t) => {
   const s = await trialServer(t, { labels: [LABEL] });
-  const recorded = await post(s.base, "/v1/runner/consent", { caseId: s.ownCase, action: "confirm", parts: ["journal"], words: 2, revision: await revisionOf(s.base, s.ownCase) });
+  const owner = (await people(s.base)).json.people.find(({ caseId }) => caseId === s.ownCase);
+  assert.deepEqual(owner, { caseId: s.ownCase, kind: "own", number: null, label: null, ready: true, journal: null });
+  const recorded = await post(s.base, "/v1/runner/consent", { caseId: s.ownCase, action: "confirm", parts: ["journal"], words: 2,
+    revision: await revisionOf(s.base, s.clientCases[0]) });
   assert.equal(recorded.status, 404);
   assert.equal((await post(s.base, "/v1/runner/journal/copy-key", { caseId: s.ownCase })).status, 404);
   assert.equal((await upload(s.base, s.ownCase, "text", Buffer.from("Invented owner journal."))).status, 404);
@@ -441,7 +442,7 @@ test("a journal step takes the case's queue first and the folder's lock inside i
   await assert.rejects(quick.recordConsent({ caseId, action: "confirm", parts: ["journal"], words: 2, revision: "0123456789abcdef" }), (error) => error.code === "RUNNER_FOLDER_BUSY" && error.message === JOURNAL_STEP_WORDS.RUNNER_FOLDER_BUSY);
 });
 
-test("Delete wins: no journal work of a case is admitted while it is deleted; work admitted before stops at its next check; the work running is stopped and waited for before Delete takes the case's queue; the mark goes however the deletion ends", async (t) => {
+test("Delete wins: no journal work enters after the mark, old work stops and releases the queue, and a failed deletion stays pending until a retry succeeds", async (t) => {
   const s = await trialServer(t, { labels: [LABEL] });
   const steps = s.trial.journalSteps;
   const caseId = s.clientCases[0];
@@ -476,14 +477,17 @@ test("Delete wins: no journal work of a case is admitted while it is deleted; wo
   assert.equal(trace.includes("late"), false);
   assert.doesNotThrow(() => steps.check(other), "another case's work goes on");
   assert.equal(await steps.inQueue(steps.admit(caseId), async () => "ran", { lock: true }), "ran", "the case starts afresh once the deletion is over");
-  // A Delete the vault refuses lets the mark go all the same, and work admitted before it still stops.
+  // This authorized Delete reached the vault, so failure leaves the mark set.
   const beforeFailure = steps.admit(caseId);
   s.refuseNextDelete();
   await assert.rejects(s.trial.controller.deleteCase({ caseId, authContext: s.authFor(caseId) }), { code: "PRIVATE_CASE_ACCESS_DENIED" });
   assert.equal(trace.at(-1), "vault refused");
+  assert.equal(steps.deleting(caseId), true);
+  assert.throws(() => steps.admit(caseId), { code: "RUNNER_JOURNAL_CASE_DELETING" });
+  assert.throws(() => steps.check(beforeFailure), { code: "RUNNER_JOURNAL_CASE_DELETED" });
+  await s.trial.controller.deleteCase({ caseId, authContext: s.authFor(caseId) });
   assert.equal(steps.deleting(caseId), false);
   assert.doesNotThrow(() => steps.admit(caseId));
-  assert.throws(() => steps.check(beforeFailure), { code: "RUNNER_JOURNAL_CASE_DELETED" });
 });
 
 test("a confirmation names the consent it was asked on: one asked on a view that changed since is refused, from the page and from the command, and a withdrawal always holds", async (t) => {
@@ -779,6 +783,39 @@ async function sealedFor(t, trial, caseId, paragraphs) {
   assert.equal(status, 200);
   const exported = await sealedExporter(t, trial, trial.ownCase, inventedPages(paragraphs));
   return exported(json.publicKey);
+}
+
+for (const via of ["page", "terminal"]) {
+  test(`a draft owner's consent or server-copy reservation cannot affect a client's ${via} import`, async (t) => {
+    const s = await trialServer(t, { labels: [LABEL] });
+    const [caseId] = s.clientCases;
+    await setWords(s.home, stampConsent(2));
+    const bytes = await sealedFor(t, s, caseId, ["Invented passage for the client import."]);
+    const sourceDigest = journalCopySourceDigest({ source: { case_id: s.ownCase } });
+    const clientList = await readRunnerClients(s.home);
+    const draftList = { ...clientList, own_journal: { case_id: s.ownCase, corpus_id: "draft-stage-three-copy",
+      consent: stampConsent(2), source_sha256: sourceDigest } };
+    const file = path.join(s.home, "clients.json");
+    await fs.writeFile(file, JSON.stringify(draftList), { mode: 0o600 });
+    const listing = await people(s.base);
+    assert.equal(listing.status, 200, via);
+    const owner = listing.json.people.find(({ caseId }) => caseId === s.ownCase);
+    assert.equal(owner.journal, null, via);
+    assert.equal(Object.hasOwn(owner, "revision"), false, via);
+    if (via === "page") {
+      const response = await upload(s.base, caseId, "sealed", bytes);
+      assert.equal(response.status, 200, JSON.stringify(await response.json()));
+    } else {
+      const outside = await tempDir(t, "runner-sealed-owner-residue");
+      const sealedPath = path.join(outside, "copy.sealed.json");
+      await fs.writeFile(sealedPath, bytes, { mode: 0o600 });
+      await importClientJournal({ home: s.home, number: 1, sealedPath });
+    }
+    const stored = JSON.parse(await fs.readFile(file, "utf8"));
+    assert.equal(stored.own_journal, null, via);
+    assert.equal(stored.clients[0].journal.source_sha256, sourceDigest, via);
+    assert.match(stored.clients[0].journal.corpus_id, /^journal-copy-/u, via);
+  });
 }
 
 test("the preview byte route is owner-only, octet-stream only, case- and consent-gated before reading, and caps both declared and streamed bodies", async (t) => {
@@ -1443,6 +1480,9 @@ test("People uploads bytes without a filename, shows both date orders and the ne
   assert.deepEqual([...p.document.querySelectorAll("#runner-journal-preview button")].map((button) => button.textContent), ["Cancel"]);
   p.document.querySelector("#runner-journal-cancel").click();
   assert.equal(p.document.querySelector("#runner-journal-preview").hidden, false);
+  assert.equal(counts.textContent, "", "Cancel removes the dates and counts before the server responds");
+  assert.equal(note.hidden, true);
+  assert.equal(p.document.querySelector("#runner-journal-date-choice").hidden, true);
   assert.deepEqual(JSON.parse(p.fetched.find(({ url }) => url === cancelRoute).body), { caseId: CASE_A, previewId });
   cancelAnswer.resolve({ ok: true, json: async () => ({ cancelled: true }) });
   await p.settle();
@@ -1450,6 +1490,48 @@ test("People uploads bytes without a filename, shows both date orders and the ne
   p.button(1, "Key for a copy from the server").click();
   await p.settle();
   assert.equal(p.document.querySelector("#runner-people output:not([hidden])").textContent, "SyntheticPublicKey");
+});
+
+test("a ready-preview Cancel clears details even while its request stalls and aborts at its timeout", async (t) => {
+  const stats = { entries: 1, passages: 1, undatedEntries: 0, firstDate: "2020-04-03", lastDate: "2020-04-03", writingDays: 1,
+    ambiguousDates: 1, outOfOrder: 0, addMore: null, questionFloorMet: false,
+    reading: { pages: 1, unreadablePages: 0, heldBackPages: 0, calls: 2, minimumSeconds: 30, maximumSeconds: 90 } };
+  const previewId = "7".repeat(64);
+  let requestSignal;
+  const p = await peoplePage(t, {
+    view: viewOf([clientEntry({ consent: "confirmed", words: 2 })]),
+    answers: {
+      [previewRoute]: [{ status: 200, body: { previewId, kind: "text", bytes: inventedText.length, pdf: null,
+        preferred: "day_first", dateOrders: { day_first: stats, month_first: stats } } }],
+      [cancelRoute]: [({ signal }) => {
+        requestSignal = signal;
+        return new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      }]
+    }
+  });
+  const window = p.document.defaultView;
+  const setTimer = window.setTimeout.bind(window);
+  let expire;
+  t.mock.method(window, "setTimeout", (callback, delay, ...args) => {
+    if (delay === 3_000) expire = callback;
+    return setTimer(callback, delay, ...args);
+  });
+  p.button(0, "Add journal").click();
+  await vm.runInContext('uploadRunnerJournal({name:"invented.txt",size:20})', p.context);
+  const counts = p.document.querySelector("#runner-journal-counts");
+  assert.match(counts.textContent, /2020-04-03/u);
+  p.document.querySelector("#runner-journal-cancel").click();
+  assert.equal(counts.textContent, "", "Cancel clears the visible dates and counts synchronously");
+  assert.equal(p.document.querySelector("#runner-journal-date-choice").hidden, true);
+  assert.equal(p.document.querySelector("#runner-journal-note").hidden, true);
+  assert.equal(typeof expire, "function", "the Cancel request has a bounded timeout");
+  assert.equal(requestSignal?.aborted, false);
+  expire();
+  await p.settle();
+  assert.equal(requestSignal.aborted, true);
+  assert.match(p.document.querySelector("#runner-journal-status").textContent, /can't reach the runner/u);
+  assert.equal(counts.textContent, "", "a failed Cancel never restores a preview");
+  assert.equal(p.fetched.some(({ url }) => url === previewStatusRoute), false);
 });
 
 for (const trigger of ["focus", "poll"]) {
@@ -1560,7 +1642,8 @@ for (const chunks of [false, true]) {
     const text = chunks ? `Invented passage. ${" ".repeat(JOURNAL_BINARY_CHUNK_BYTES)}` : "Invented passage.";
     const { s, caseId, bytes, directory, assertUnmadeCopy } = await pendingSealedCopy(t, undefined, [text]);
     const rename = fs.rename.bind(fs);
-    const open = fs.open.bind(fs);
+    const remove = fs.rm.bind(fs);
+    const folderLock = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
     let withdrawAfterWrite = false;
     let stopped = false;
     let writesAfterWithdrawal = 0;
@@ -1574,19 +1657,13 @@ for (const chunks of [false, true]) {
       }
       withdrawAfterWrite = true;
     });
-    const afterWrite = t.mock.method(fs, "open", async (file, ...args) => {
-      const handle = await open(file, ...args);
-      if (file !== directory || !withdrawAfterWrite) return handle;
+    const afterWrite = t.mock.method(fs, "rm", async (file, ...args) => {
+      await remove(file, ...args);
+      if (file !== folderLock || !withdrawAfterWrite) return;
       withdrawAfterWrite = false;
-      return {
-        async sync() {
-          await handle.sync();
-          await commandConsent(s.home, "withdraw");
-          if (chunks) await commandConsent(s.home, "confirm");
-          stopped = true;
-        },
-        close: () => handle.close()
-      };
+      await commandConsent(s.home, "withdraw");
+      if (chunks) await commandConsent(s.home, "confirm");
+      stopped = true;
     });
     try {
       const response = await upload(s.base, caseId, "sealed", bytes);
@@ -1622,11 +1699,12 @@ test("disconnect during sealed corpus writes removes the unpublished staging cop
 });
 
 for (const stop of ["Cancel", "consent withdrawal", "Delete", "an encrypted write failure"]) {
-  test(`${stop} removes the staged sealed copy and reservation and allows the same file to be retried`, { timeout: 15_000 }, async (t) => {
+  test(`${stop} removes the staged sealed copy and reservation`, { timeout: 15_000 }, async (t) => {
     const { s, caseId, bytes, directory, assertUnmadeCopy } = await pendingSealedCopy(t);
     const uploadId = randomUUID();
     const rename = fs.rename.bind(fs);
-    const open = fs.open.bind(fs);
+    const remove = fs.rm.bind(fs);
+    const folderLock = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
     let withdrawAfterWrite = false;
     let stopped = false;
     let deletion;
@@ -1650,18 +1728,12 @@ for (const stop of ["Cancel", "consent withdrawal", "Delete", "an encrypted writ
         throw new Error("Synthetic failure after the first encrypted write");
       }
     });
-    const afterWrite = t.mock.method(fs, "open", async (file, ...args) => {
-      const handle = await open(file, ...args);
-      if (file !== directory || !withdrawAfterWrite) return handle;
+    const afterWrite = t.mock.method(fs, "rm", async (file, ...args) => {
+      await remove(file, ...args);
+      if (file !== folderLock || !withdrawAfterWrite) return;
       withdrawAfterWrite = false;
-      return {
-        async sync() {
-          await handle.sync();
-          const withdrawn = await post(s.base, "/v1/runner/consent", { caseId, action: "withdraw", parts: ["journal"] });
-          assert.equal(withdrawn.status, 200);
-        },
-        close: () => handle.close()
-      };
+      const withdrawn = await post(s.base, "/v1/runner/consent", { caseId, action: "withdraw", parts: ["journal"] });
+      assert.equal(withdrawn.status, 200);
     });
     let response;
     try {
@@ -1686,7 +1758,13 @@ for (const stop of ["Cancel", "consent withdrawal", "Delete", "an encrypted writ
         words: 2, revision: await revisionOf(s.base, caseId) });
       assert.equal(consent.status, 200);
     }
-    assert.equal((await upload(s.base, caseId, "sealed", bytes)).status, 200);
+    if (stop === "Delete") {
+      const waiting = await upload(s.base, caseId, "sealed", bytes);
+      assert.equal(waiting.status, 409);
+      assert.equal((await waiting.json()).code, "RUNNER_JOURNAL_CASE_DELETING");
+      assert.equal((await post(s.base, "/v1/case/delete", { caseId, confirmation: "DELETE" })).status, 200);
+      assert.equal(s.trial.journalSteps.deleting(caseId), false);
+    } else assert.equal((await upload(s.base, caseId, "sealed", bytes)).status, 200);
   });
 }
 
@@ -1724,7 +1802,10 @@ test("the sealed upload reports success if Cancel arrives after the copy was nam
   try {
     const response = await upload(s.base, caseId, "sealed", bytes, { "x-runner-journal-upload": uploadId });
     assert.equal(response.status, 200);
-    assert.equal((await response.json()).kind, "sealed");
+    const body = await response.json();
+    assert.equal(body.kind, "sealed");
+    assert.equal(body.passages, 1, "late Cancel alone leaves the original ticket current");
+    assert.ok(body.records > 0);
     assert.equal(cancelled, true);
     assert.equal((await readRunnerClients(s.home)).clients[0].journal.corpus_id, corpusId);
   } finally { intercepted.mock.restore(); }
@@ -1749,6 +1830,57 @@ test("a named sealed copy returns only a fixed acknowledgment after withdrawal a
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { kind: "sealed", kept: true });
   assert.equal((await readRunnerClients(s.home)).clients[0].journal.corpus_id, corpusId);
+});
+
+test("a named sealed copy returns only a fixed acknowledgment when Delete has marked the case", { timeout: 15_000 }, async (t) => {
+  const { s, caseId, bytes, corpusId } = await pendingSealedCopy(t);
+  const lock = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
+  const remove = fs.rm.bind(fs);
+  let deletion;
+  const intercepted = t.mock.method(fs, "rm", async (file, ...options) => {
+    const inject = file === lock && !deletion
+      && (await readRunnerClients(s.home)).clients[0].journal.corpus_id === corpusId;
+    await remove(file, ...options);
+    if (!inject) return;
+    // Exercise the process mark without changing the on-disk generation.
+    deletion = s.trial.journalSteps.stopForDeletion(caseId);
+    assert.equal(s.trial.journalSteps.deleting(caseId), true);
+  });
+  try {
+    const response = await upload(s.base, caseId, "sealed", bytes);
+    assert.ok(deletion, "triggered Delete after the named copy's write");
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { kind: "sealed", kept: true });
+    assert.equal((await readRunnerClients(s.home)).clients[0].journal.corpus_id, corpusId);
+  } finally {
+    intercepted.mock.restore();
+    if (deletion) (await deletion)();
+  }
+});
+
+test("a named sealed copy cannot expose counts under a replacement Delete generation", { timeout: 15_000 }, async (t) => {
+  const { s, caseId, bytes, corpusId } = await pendingSealedCopy(t);
+  const lock = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
+  const remove = fs.rm.bind(fs);
+  let advanced = false;
+  const intercepted = t.mock.method(fs, "rm", async (file, ...options) => {
+    const inject = file === lock && !advanced
+      && (await readRunnerClients(s.home)).clients[0].journal.corpus_id === corpusId;
+    await remove(file, ...options);
+    if (!inject) return;
+    advanced = true;
+    const access = createJournalAccess({ trialDir: s.home });
+    const generation = await access.beginDeletion(caseId);
+    await access.finishDeletion(caseId, generation, (retire) => retire());
+  });
+  try {
+    const response = await upload(s.base, caseId, "sealed", bytes);
+    assert.equal(advanced, true);
+    assert.equal(s.trial.journalSteps.deleting(caseId), false, "independent access did not raise the in-process mark");
+    assert.equal((await readRunnerClients(s.home)).clients[0].journal.consent.withdrawn_at, null);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { kind: "sealed", kept: true });
+  } finally { intercepted.mock.restore(); }
 });
 
 for (const warning of ["list_not_synced", "lock_left"]) {
@@ -1784,8 +1916,11 @@ for (const warning of ["list_not_synced", "lock_left"]) {
     assert.equal(faulted, true);
     const body = await response.json();
     assert.equal(response.status, 200, JSON.stringify(body));
-    assert.deepEqual([body.kind, body.passages, body.warning], ["sealed", 1, warning]);
-    assert.ok(body.records > 0);
+    if (warning === "lock_left") assert.deepEqual(body, { kind: "sealed", kept: true, warning });
+    else {
+      assert.deepEqual([body.kind, body.passages, body.warning], ["sealed", 1, warning]);
+      assert.ok(body.records > 0);
+    }
     assert.ok(await named());
     assert.ok((await fs.readdir(directory)).length > 0);
 

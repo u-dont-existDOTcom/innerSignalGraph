@@ -113,7 +113,8 @@ export function createPrivateTherapyTurnController({
       const [caseId, input] = args;
       const usesJournal = input.journal?.source_items?.some(({ kind }) => kind === "journal_quotation");
       return commitReply(caseId, (revision) => privateCaseSource[method](caseId,
-        revision ? { ...input, journalConsentRevision: revision } : input, authContext), usesJournal);
+        revision ? { ...input, journalConsentRevision: revision } : input, authContext), usesJournal,
+        { binding: input.journalAccessBinding, authContext });
     }
     if (commitReply && ["commitPrivateRuntimeCandidate", "commitPrivateRuntimeAudit", "commitPrivateRuntimeEvidenceStale", "transitionPrivateRuntimeTurn"].includes(method)) {
       return commitReply(args[0], () => privateCaseSource[method](...args, authContext));
@@ -252,14 +253,18 @@ export function createPrivateTherapyTurnController({
       journal = { availability: "unavailable", retrieval_status: "failed" };
     }
     if (!journal) {
-      const expansion = questions ? { questions, addsTo: responseEvidenceRefreshJournal(record, previous) } : null;
+      const expansion = questions ? { questions, addsTo: responseEvidenceRefreshJournal(record, previous), priorBinding: previous.journal_access_binding } : null;
       journal = reason === "dependency_refresh" ? responseEvidenceRefreshJournal(record, previous) : await journalPart({ caseId, query, expansion, authContext });
     }
+    const { binding, ...journalPartForStore } = journal;
+    // A repair can use an earlier draft even if this revision adds no quotation.
+    const journalAccessBinding = previous?.journal_access_binding
+      ?? (journalPartForStore.source_items?.length ? binding : undefined);
     return call("freezeResponseEvidence", [caseId, {
       snapshotId: `snapshot:runtime:${operationKey}:r${revision}`, owner: { kind: "runtime_turn", runtime_turn_id: runtimeTurn.id },
       revision, parentSnapshotId: previous?.id ?? null, revisionReason: reason, candidateOrigin: "backend_produced",
       inbound: { turn_id: runtimeTurn.user_turn_id, exact_text_sha256: runtimeTurn.inbound.sha256, audience: "client", source_kind: "exact_client_turn" },
-      historyRequirements: [], journal
+      historyRequirements: [], journal: journalPartForStore, journalAccessBinding
     }], authContext);
   };
   const evidenceExhausted = () => new RuntimeError("InnerSignal could not safely complete this response. Nothing unaudited was delivered.", {
@@ -293,7 +298,7 @@ export function createPrivateTherapyTurnController({
     const events = runtimeTurn.events.filter((event) => event.stage === stage && event.input_sha256 === inputSha256);
     const completed = [...events].reverse().find((event) => event.event_type === "INVOCATION_COMPLETED");
     if (completed) {
-      await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { record, completed });
+      await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { record, completed, authContext });
       return normalizeInvocationOutput(completed.details.output);
     }
     if (events.some((event) => event.event_type === "INVOCATION_FAILED" && event.details?.error_code === "PRIVATE_DISCRIMINATOR_EVIDENCE_BLOCKED")) {
@@ -399,7 +404,7 @@ export function createPrivateTherapyTurnController({
     };
     const loadReplyInput = async (runtimeTurn) => {
       const record = await loadCase(caseId, authContext);
-      await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { record });
+      await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { record, authContext });
       return record;
     };
     // One step of the turn's lifecycle, from its stored state. On the runner trial's path, a failed check with no time left for a

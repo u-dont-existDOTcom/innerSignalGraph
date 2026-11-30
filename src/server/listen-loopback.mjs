@@ -3,6 +3,8 @@ import { createPrivateTherapyModelRuntime } from "../supervisor/private-therapy-
 import { createPrivateTherapyTurnController } from "../supervisor/private-therapy-turn-controller.mjs";
 import { createPrivateSupervisorDraftService } from "../supervisor/private-supervisor-draft.mjs";
 import { createRunnerTrialController } from "../runner-trial/trial-controller.mjs";
+import { createTrialFolderLockTracker } from "../runner-trial/folder-lock.mjs";
+import { withinRunnerShutdownDeadline } from "../runner-trial/journal-work-status.mjs";
 
 function listen(server, port, host) {
   return new Promise((resolve, reject) => {
@@ -70,6 +72,7 @@ export async function listenInnerSignalLoopback({
       })
     : null);
   const sharedRunnerTrialEvents = runnerTrial?.events ?? runnerTrialEvents;
+  const runnerListFolderLocks = createTrialFolderLockTracker();
   // One supervisor draft service for both listeners, so one case's reviews are taken one at a time across them.
   const sharedPrivateSupervisorService = privateSupervisorService ?? (privateCaseSource
     ? createPrivateSupervisorDraftService({
@@ -90,7 +93,8 @@ export async function listenInnerSignalLoopback({
     runnerTrialEvents: sharedRunnerTrialEvents,
     // The trial's settings, so /health can show the page its arrangement.
     runnerTrialSettings: runnerTrial?.settings ?? null,
-    runnerLauncher
+    runnerLauncher,
+    runnerListFolderLocks
   };
   const ipv4 = createInnerSignalServer(serverOptions);
   await listen(ipv4, port, "127.0.0.1");
@@ -109,17 +113,24 @@ export async function listenInnerSignalLoopback({
     }
   }
 
+  let closing;
   return {
     port: actualPort,
     url: `http://localhost:${actualPort}`,
     ipv4Url: `http://127.0.0.1:${actualPort}`,
     ipv6Available: Boolean(ipv6),
     servers: [ipv4, ...(ipv6 ? [ipv6] : [])],
-    async close() {
-      const drained = sharedPrivateTherapyController?.shutdown?.();
-      const closed = Promise.all([closeServer(ipv4, drained), closeServer(ipv6, drained)]);
-      try { await drained; }
-      finally { await closed; }
+    close() {
+      closing ??= (async () => {
+        const drained = sharedRunnerTrialEvents ? withinRunnerShutdownDeadline((async () => {
+          const barriers = await Promise.allSettled([sharedPrivateTherapyController?.shutdown?.(), runnerListFolderLocks.drain()]);
+          for (const result of barriers) if (result.status === "rejected") throw result.reason;
+        })()) : sharedPrivateTherapyController?.shutdown?.();
+        const closed = Promise.all([closeServer(ipv4, drained), closeServer(ipv6, drained)]);
+        try { await drained; }
+        finally { await closed; }
+      })();
+      return closing;
     }
   };
 }

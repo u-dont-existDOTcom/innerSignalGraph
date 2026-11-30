@@ -26,8 +26,8 @@ export const QUESTIONS_HELD_BACK_FILE = "questions-held-back.json";
 export const MAX_RUNNER_CLIENTS = 50;
 export const CLIENT_LABEL_MAX = 80;
 // The list's version (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, 4.3): version 2 adds the words a journal
-// consent was confirmed in, the Journal-tab consent and the owner's own journal. A version 1 file is read as version 2, its consents
-// confirmed in version 1's words; every write is version 2.
+// consent was confirmed in and the Journal-tab consent. A version 1 file is read as version 2, its consents confirmed in version 1's
+// words. Every write is version 2 with a null own_journal field for compatibility with earlier draft builds.
 export const RUNNER_CLIENTS_VERSION = 2;
 // The journal consent's words, version 2, exactly as the design gives them (4.3): what a person agrees to, read out by the owner. Version
 // 1 was the command's ("their words and excerpts going to the companies running the workers"), which names neither the reading nor OpenAI.
@@ -74,8 +74,8 @@ function validateConsent(value, name, { words = false } = {}) {
 
 // A journal's fields on the list: the copy the list names, the consent, a client's tab consent (version 2) and, once a first import has
 // touched the vault, the server case its copies come from.
-function validateJournalFields(journal, name, { version, tab }) {
-  const fields = ["corpus_id", "consent", ...(version === 2 && tab ? ["tab_consent"] : [])];
+function validateJournalFields(journal, name, version) {
+  const fields = ["corpus_id", "consent", ...(version === 2 ? ["tab_consent"] : [])];
   const optional = ["source_sha256", ...(version === 2 ? ["uploads"] : [])].filter((field) => Object.hasOwn(journal ?? {}, field));
   exactKeys(journal, [...fields, ...optional], `${name}.journal`);
   if (Object.hasOwn(journal, "uploads") && (!Array.isArray(journal.uploads)
@@ -84,7 +84,7 @@ function validateJournalFields(journal, name, { version, tab }) {
   if (Object.hasOwn(journal, "source_sha256") && !/^[0-9a-f]{64}$/u.test(journal.source_sha256 ?? "")) invalid(`${name}'s journal source is invalid.`);
   if (journal.corpus_id !== null && (typeof journal.corpus_id !== "string" || !CORPUS_ID.test(journal.corpus_id))) invalid(`${name}'s journal corpus id is invalid.`);
   validateConsent(journal.consent, `${name}'s journal consent`, { words: version === 2 });
-  if (version === 2 && tab) validateConsent(journal.tab_consent, `${name}'s Journal-tab consent`);
+  if (version === 2) validateConsent(journal.tab_consent, `${name}'s Journal-tab consent`);
 }
 
 export function validateRunnerClients(value) {
@@ -108,16 +108,10 @@ export function validateRunnerClients(value) {
     // `source_sha256`: a digest of the server case the client's copies come from (scripts/runner-trial-journal.mjs, --import), written
     // before the first import touches the vault and kept until a Delete of theirs that the vault finishes: no other server case can be
     // imported for them, and this one for no other client. Absent before a first import.
-    validateJournalFields(client.journal, name, { version, tab: true });
+    validateJournalFields(client.journal, name, version);
   });
-  // The owner's own journal (version 2): its case and the same fields as a client's, without a tab consent; null until he records one.
-  if (version === 2 && value.own_journal !== null) {
-    const own = value.own_journal;
-    if (!plainObject(own) || typeof own.case_id !== "string" || !RUNNER_TRIAL_CASE_ID_PATTERN.test(own.case_id) || caseIds.has(own.case_id)) invalid("The owner's own journal names no case of his.");
-    const { case_id: _caseId, ...fields } = own;
-    validateJournalFields(fields, "The owner's own journal", { version, tab: false });
-  }
-  return value;
+  // Stages 1 and 2 use only client journals. A draft's own-journal field is inert and cannot make the client list unavailable.
+  return version === 2 && value.own_journal !== null ? { ...value, own_journal: null } : value;
 }
 
 // A list of either version as version 2: a version 1 consent was confirmed in version 1's words, and no tab consent or own journal was
@@ -175,17 +169,9 @@ export function consentRevision(entry) {
 // The Journal-tab consent counts only while both it and the journal consent stand (design, 4.3).
 export const tabConsentCounts = (client) => tabConsentState(client) === "confirmed" && journalConsentCurrent(client);
 
-// The list's entry for a case, in one shape for both kinds: a client's, or the owner's own journal as `{ case_id, journal }` (its case
-// named on the list, or `ownCaseId` before he has recorded anything). Null for a case that is neither.
-export function runnerListEntry(list, caseId, { ownCaseId = null } = {}) {
-  const client = list.clients.find((entry) => entry.case_id === caseId);
-  if (client) return { kind: "client", number: list.clients.indexOf(client) + 1, entry: client };
-  const own = list.own_journal ?? null;
-  if (typeof caseId === "string" && (own?.case_id === caseId || (!own && caseId === ownCaseId))) {
-    const { case_id: _caseId, ...journal } = own ?? { case_id: caseId, corpus_id: null, consent: null };
-    return { kind: "own", number: null, entry: { case_id: caseId, journal } };
-  }
-  return null;
+export function runnerListEntry(list, caseId) {
+  const index = list.clients.findIndex((entry) => entry.case_id === caseId);
+  return index === -1 ? null : { kind: "client", number: index + 1, entry: list.clients[index] };
 }
 
 export function journalConsentState(client) {
@@ -250,8 +236,7 @@ export async function writeRunnerClients(trialDir, value, { check = () => {}, on
 }
 
 export function updateRunnerJournal(trialDir, list, found, journal, options) {
-  if (found.kind === "own") list.own_journal = { case_id: found.entry.case_id, ...journal };
-  else found.entry.journal = journal;
+  found.entry.journal = journal;
   return writeRunnerClients(trialDir, list, options);
 }
 
@@ -267,9 +252,8 @@ export async function forgetClientCopy(trialDir, caseId, { keepSource = false } 
   const { journal } = found.entry;
   const tied = Object.hasOwn(journal, "source_sha256");
   if (journal.corpus_id === null && !Object.hasOwn(journal, "uploads") && (keepSource || !tied)) return syncFolder(trialDir);
-  const cleared = { corpus_id: null, consent: journal.consent, ...(keepSource && tied ? { source_sha256: journal.source_sha256 } : {}) };
-  if (found.kind === "own") list.own_journal = { case_id: caseId, ...cleared };
-  else found.entry.journal = { ...cleared, tab_consent: journal.tab_consent };
+  found.entry.journal = { corpus_id: null, consent: journal.consent, tab_consent: journal.tab_consent,
+    ...(keepSource && tied ? { source_sha256: journal.source_sha256 } : {}) };
   await writeRunnerClients(trialDir, list);
 }
 
@@ -488,8 +472,7 @@ export function runnerPeopleView({ ownCaseId, list, grantedCaseIds }) {
   const granted = new Set(grantedCaseIds);
   const people = [];
   if (ownCaseId) {
-    const own = runnerListEntry(list, ownCaseId, { ownCaseId })?.entry ?? null;
-    people.push({ caseId: ownCaseId, kind: "own", number: null, label: null, ready: true, revision: consentRevision(own), journal: { consent: journalConsentState(own), words: journalConsentWords(own) } });
+    people.push({ caseId: ownCaseId, kind: "own", number: null, label: null, ready: true, journal: null });
   }
   for (const [index, client] of list.clients.entries()) {
     people.push({

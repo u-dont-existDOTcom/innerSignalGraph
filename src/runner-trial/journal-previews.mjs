@@ -71,7 +71,6 @@ function sniff(bytes, kind) {
   }
 }
 
-const entries = (list) => [...list.clients, ...(list.own_journal ? [{ case_id: list.own_journal.case_id, journal: list.own_journal }] : [])];
 const newest = (entry) => entry.journal.corpus_id;
 
 export function createJournalPreviews({ trialDir, granted, admit, track, inQueue, inRollback, check, grantFor,
@@ -136,7 +135,7 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
     const { caseAccessService, authContext } = access(ticket, "copy", guard);
     const locked = (operation) => inQueue(ticket, () => consent.commit(operation));
     function checkSource({ list, found }) {
-      if (entries(list).some((person) => person.case_id !== ticket.caseId && person.journal.source_sha256 === source)) {
+      if (list.clients.some((person) => person.case_id !== ticket.caseId && person.journal.source_sha256 === source)) {
         throw error("RUNNER_COPY_SOURCE_IN_USE", "This server journal was already copied for another person, or a copy of it was begun.");
       }
       const journal = found.entry.journal;
@@ -203,27 +202,19 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
   }
 
   async function publishSealedOutcome(consent, result, publish) {
-    if (result.warning === "lock_left") {
-      // The original lock still excludes consent changes.
-      publish(result);
-      return result;
+    let sent = false;
+    if (result.warning !== "lock_left") {
+      try {
+        await consent.commitNamedResult(() => {
+          sent = true;
+          publish(result);
+        }, { signal: AbortSignal.timeout(1_500) });
+      } catch { /* An unverifiable count disclosure falls back to a fixed acknowledgment. */ }
     }
-    let outcome;
-    try {
-      await journalAccess.lock(async () => {
-        // A Cancel can end the upload after the copy was named. Reuse its
-        // epoch without its abort signal to authorize only the response counts.
-        await journalAccess.admit(consent.caseId, { revision: consent.revision, minimumWords: consent.words });
-        outcome = result;
-        publish(outcome);
-      }, { signal: AbortSignal.timeout(1_500) });
-    } catch {
-      if (!outcome) {
-        outcome = { kind: "sealed", kept: true, ...(result.warning ? { warning: result.warning } : {}) };
-        publish(outcome);
-      }
-    }
-    return outcome;
+    if (sent) return result;
+    const kept = { kind: "sealed", kept: true, ...(result.warning ? { warning: result.warning } : {}) };
+    publish(kept);
+    return kept;
   }
 
   async function preview({ caseId, kind, uploadId, readBytes, signal, publish = () => {} }) {
@@ -240,7 +231,9 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
     if (uploadId !== undefined) requests.set(uploadId, { caseId, controller });
     try {
       const result = await track(ticket, async () => {
-        const consent = await journalAccess.admit(caseId, { minimumWords: kind === "sealed" ? 1 : 2, signal: uploadSignal });
+        const consent = await journalAccess.admit(caseId, {
+          minimumWords: kind === "sealed" ? 1 : 2, signal: uploadSignal, checkDeletion: () => check(ticket)
+        });
         requireReady(ticket);
         slot.consent = consent;
         const rereadConsent = async () => {
