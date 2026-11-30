@@ -819,14 +819,19 @@ function renderRunnerJournalPreview() {
   }
 }
 
-async function cancelRunnerJournalPreview(person, preview) {
+async function withRunnerJournalCancelDeadline(operation) {
   const controller = new AbortController();
   const timeout = document.defaultView.setTimeout(() => controller.abort(), RUNNER_JOURNAL_REQUEST_TIMEOUT_MS);
   try {
-    return await sendRunnerPeopleChange("/v1/runner/journal/cancel", { caseId: person.caseId, previewId: preview.previewId }, controller.signal);
+    return await operation(controller.signal);
   } finally {
     document.defaultView.clearTimeout(timeout);
   }
+}
+
+function cancelRunnerJournalPreview(person, preview) {
+  return withRunnerJournalCancelDeadline((signal) =>
+    sendRunnerPeopleChange("/v1/runner/journal/cancel", { caseId: person.caseId, previewId: preview.previewId }, signal));
 }
 
 function stopRunnerJournalPreviewCheck() {
@@ -904,17 +909,19 @@ async function cancelRunnerJournal() {
   upload.cancelling = true;
   showRunnerJournalStatus("Stopping the journal upload…");
   // Keep the upload response open: it reports whether cancellation won or a copy was named.
-  while (runnerJournal.upload === upload) {
-    const answer = await sendRunnerPeopleChange("/v1/runner/journal/cancel", { caseId: person.caseId, uploadId: upload.id });
-    if (runnerJournal.upload !== upload || answer.payload?.stopping) return;
-    if (!answer.ok) {
-      upload.cancelling = false;
-      showRunnerJournalStatus(answer.words);
-      return;
+  await withRunnerJournalCancelDeadline(async (signal) => {
+    while (runnerJournal.upload === upload) {
+      const answer = await sendRunnerPeopleChange("/v1/runner/journal/cancel", { caseId: person.caseId, uploadId: upload.id }, signal);
+      if (runnerJournal.upload !== upload || answer.payload?.stopping) return;
+      if (!answer.ok) {
+        upload.cancelling = false;
+        showRunnerJournalStatus(answer.words);
+        return;
+      }
+      // A Cancel can arrive on another connection before the upload reaches the server.
+      await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    // A Cancel can arrive on another connection before the upload reaches the server.
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
+  });
 }
 
 function clearRunnerJournalForCase(caseId) {

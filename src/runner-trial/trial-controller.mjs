@@ -206,14 +206,14 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     return logWriters.get(fileName);
   };
   const logWriter = logWriterFor(config.runnerTrialCaseId ?? null);
-  const runReply = (input, operation) => workGate.run("reply", () => {
+  const runReply = (input, operation, { hasPublicationGuard = false } = {}) => workGate.run("reply", () => {
     const admission = journalSteps?.admit(input.caseId);
     const checkAdmission = admission ? () => journalSteps.check(admission) : undefined;
     return subprocesses.run({ caseId: input.caseId, kind: "reply" }, async () => {
       try {
         if (!journalGate && clientCases.has(input.caseId)) await journalAccess?.requireNoPendingDeletion(input.caseId);
         const result = await operation({ ...input, checkAdmission });
-        checkAdmission?.();
+        if (!hasPublicationGuard) checkAdmission?.();
         return result;
       }
       finally { logWriterFor(input.caseId).schedule(input.caseId, input.authContext); }
@@ -224,6 +224,20 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     workGate,
     run: (input) => runReply(input, (request) => controller.run(request)),
     reconcile: (input) => runReply(input, (request) => controller.reconcile(request)),
+    // Includes the queue wait, kept-plan expiry and the page's actual publication.
+    reconcileForPage: (input, publish) => runReply(input, async (request) => {
+      const commitWithFence = journalAccess && clientCases.has(input.caseId)
+        ? await journalAccess.admitDeletionFence(input.caseId, request.checkAdmission)
+        : (operation) => journalAccess ? journalAccess.lock(operation) : operation();
+      const publishChecked = (response) => commitWithFence(async () => {
+        const payload = await response();
+        request.checkAdmission?.();
+        // Publication already won the ordering check inside the lock. A
+        // subsequent Delete must not turn that sent response into an error.
+        return publish(payload);
+      });
+      return controller.reconcile({ ...request, publish: publishChecked });
+    }, { hasPublicationGuard: true }),
     shutdown() {
       shutdown ??= withinRunnerShutdownDeadline(journalSteps ? journalSteps.shutdown() : Promise.all([workGate.drain(), subprocesses.drain()]));
       return shutdown;

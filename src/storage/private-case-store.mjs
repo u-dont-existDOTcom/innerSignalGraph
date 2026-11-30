@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
+import { withOpenedRegularFile } from "../core/opened-regular-file.mjs";
 import {
   RESPONSE_EVIDENCE_POLICY_VERSION, RESPONSE_EVIDENCE_BUDGETS, assessResponseEvidenceAdmission,
   buildEvidenceModelView, buildResponseEvidenceSnapshot, responseEvidenceSnapshotCurrent, responseEvidenceDependenciesCurrent, normalizeResponseEvidenceJournal,
@@ -642,9 +643,16 @@ function assertAppendOnly(previous, next, discardedCorpusId) {
 }
 
 const caseWriteGuard = new AsyncLocalStorage();
+const caseReadGuard = new AsyncLocalStorage();
 
 export function withPrivateCaseWriteGuard(caseId, check, operation) {
   return caseWriteGuard.run({ caseId, check }, operation);
+}
+
+// A journal operation also opens the encrypted case to get its corpus key and reference.
+// Only the matching case's file handle open needs to share the journal ticket's lock.
+export function withPrivateCaseReadGuard(caseId, openWithin, operation) {
+  return caseReadGuard.run({ caseId, openWithin }, operation);
 }
 
 async function durableEncryptedWrite(file, envelope, check) {
@@ -747,7 +755,14 @@ export function createEncryptedPrivateCaseStore({
   const readExistingWithEnvelope = async (caseId) => {
     ensureOpen();
     let serialized;
-    try { serialized = JSON.parse(await fs.readFile(fileFor(caseId), "utf8")); }
+    try {
+      const file = fileFor(caseId);
+      const guard = caseReadGuard.getStore();
+      const text = guard?.caseId === caseId
+        ? await withOpenedRegularFile(file, (handle) => handle.readFile("utf8"), { openWithin: guard.openWithin })
+        : await fs.readFile(file, "utf8");
+      serialized = JSON.parse(text);
+    }
     catch (error) { if (error?.code === "ENOENT") return null; throw error; }
     const envelope = deserializeVaultEnvelope(serialized);
     const plaintext = await openEnvelopePlaintext(envelope);

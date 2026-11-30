@@ -1108,6 +1108,19 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     checkReplyDeletion,
     checkStoredReplyConsent,
 
+    async reconciledTurns({ caseId, turns, recovered, record, authContext }) {
+      // A recovery can commit a draft while consent stands and then pause while
+      // the page checks whether to offer a kept plan. Recheck before first send.
+      // Already-delivered transcript remains available through reconciliation.
+      if (!recovered.length || !caseReadJournal(record)) return turns;
+      const withheld = new Set();
+      for (const turn of recovered) {
+        try { await checkStoredReplyConsent(caseId, turn, { record, required: true, authContext }); }
+        catch { withheld.add(turn.exchange_id); }
+      }
+      return turns.filter((turn) => !withheld.has(turn.exchangeId));
+    },
+
     async withReplyConsent(caseId, operation, checkDeletion) {
       // Capture the admission before queueing. A closed consent is also a
       // decision for this invocation, even if consent is confirmed while queued.

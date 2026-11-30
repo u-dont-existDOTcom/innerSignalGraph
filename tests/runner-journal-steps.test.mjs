@@ -5,7 +5,7 @@ import fsPromises from "node:fs/promises";
 import { Readable } from "node:stream";
 import { EventEmitter, once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
-import { fork } from "node:child_process";
+import childProcess, { fork } from "node:child_process";
 import * as fsSync from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
@@ -29,7 +29,7 @@ import {
 } from "../src/runner-trial/clients.mjs";
 import { JOURNAL_PREVIEW_TTL_MS, JOURNAL_UPLOAD_LIMIT } from "../src/runner-trial/journal-previews.mjs";
 import { createStoredZip } from "../src/core/zip.mjs";
-import { exportJournalCopy, journalCopyCorpusId, journalCopySourceDigest, openJournalCopy } from "../src/journal-import/journal-copy.mjs";
+import { exportJournalCopy, journalCopyCorpusId, journalCopySourceDigest, openJournalCopy, sealJournalCopy } from "../src/journal-import/journal-copy.mjs";
 import { inventoryJournalUpload } from "../src/journal-import/journal-upload.mjs";
 import { parseSourceFile } from "../src/journal-import/parsers/index.mjs";
 import { hasSealedJournalCopyPrefix, MAX_SEALED_BYTES } from "../src/journal-import/sealed-copy-format.mjs";
@@ -785,6 +785,86 @@ async function sealedFor(t, trial, caseId, paragraphs) {
   return exported(json.publicKey);
 }
 
+test("sealed server preflight uses guarded parser IPC and withdrawal reaps it without reserving the copy", { timeout: 15_000 }, async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const invented = "Synthetic preflight words on the paper ship.";
+  const bytes = await sealedFor(t, s, caseId, [invented]);
+  const lockPath = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
+  const entering = Promise.withResolvers();
+  const start = childProcess.fork.bind(childProcess);
+  const parser = t.mock.method(childProcess, "fork", (...args) => {
+    const child = start(...args);
+    if (!args[0].endsWith("/parser-child.mjs")) return child;
+    const send = child.send.bind(child);
+    child.send = (message, ...options) => {
+      if (message.format !== "sealed_copy_preflight") return send(message, ...options);
+      // Hold this actual parser before its work completes, independently of machine speed.
+      entering.resolve({ child, guarded: fsSync.existsSync(lockPath), hadPlaintext: message.inputBytes.includes(Buffer.from(invented)), options: args[2] });
+      return true;
+    };
+    return child;
+  });
+  syncBuiltinESMExports();
+  try {
+    const pending = upload(s.base, caseId, "sealed", bytes);
+    const preflight = await Promise.race([entering.promise, pending.then(() => null)]);
+    assert.ok(preflight, "the HTTP upload used the real preflight process");
+    assert.equal(preflight.guarded, true);
+    assert.equal(preflight.hadPlaintext, true);
+    assert.ok(preflight.options.execArgv.includes("--permission"));
+    assert.ok(preflight.options.execArgv.every((arg) => !arg.includes(s.home) && !arg.startsWith("--allow-fs-write")));
+    await commandConsent(s.home, "withdraw");
+    const refused = await pending;
+    assert.equal(refused.status, 409);
+    assert.equal((await refused.json()).code, "RUNNER_JOURNAL_CONSENT");
+    assert.ok(preflight.child.exitCode !== null || preflight.child.signalCode !== null, "the registry reaped the refused preflight");
+    const { journal } = (await readRunnerClients(s.home)).clients[0];
+    assert.equal(journal.source_sha256, undefined);
+    assert.equal(journal.corpus_id, null);
+  } finally {
+    parser.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("sealed server preflight rejects a graph build conflict before changing the existing receipt or reserving its source", { timeout: 15_000 }, async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const bytes = await sealedFor(t, s, caseId, ["Synthetic graph conflict."]);
+  const folder = clientJournalFolder(s.home, caseId);
+  const key = JSON.parse(await fs.readFile(path.join(folder, "copy-key.json"), "utf8"));
+  const bundle = openJournalCopy(JSON.parse(bytes), { publicKey: key.public_key, privateKey: key.private_key });
+  const seal = () => {
+    bundle.content_sha256 = createHash("sha256").update(JSON.stringify({ graph: bundle.graph, source_representations: bundle.source_representations,
+      extra_indexes: bundle.extra_indexes, index_representations: bundle.index_representations })).digest("hex");
+    return Buffer.from(JSON.stringify(sealJournalCopy(bundle, key.public_key)));
+  };
+  // The bundle shape permits this index but the graph's own builder reserves its name.
+  bundle.extra_indexes.record_lookup = [];
+  const receipt = path.join(folder, COLD_TEST_RECEIPT_FILE);
+  await fs.writeFile(receipt, "invented previous receipt\n", { mode: 0o600 });
+  const refused = await upload(s.base, caseId, "sealed", seal());
+  assert.equal(refused.status, 409);
+  const previousReceipt = await fs.readFile(receipt, "utf8").catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  assert.equal(previousReceipt, "invented previous receipt\n", "preflight preserved the current receipt");
+  assert.equal((await refused.json()).error, "The journal in this sealed copy couldn't be built. Export a new copy.");
+  const { journal } = (await readRunnerClients(s.home)).clients[0];
+  assert.equal(journal.source_sha256, undefined);
+  assert.equal(journal.corpus_id, null);
+
+  delete bundle.extra_indexes.record_lookup;
+  bundle.extra_indexes.synthetic_extra = [["entry", ["p".repeat(70 * 1024)]]];
+  const accepted = await upload(s.base, caseId, "sealed", seal());
+  assert.equal(accepted.status, 200, "the real encrypted build uses the larger shard size chosen during preflight");
+  assert.match((await readRunnerClients(s.home)).clients[0].journal.corpus_id, /^journal-copy-[a-f0-9]{32}$/u);
+});
+
 for (const via of ["page", "terminal"]) {
   test(`a draft owner's consent or server-copy reservation cannot affect a client's ${via} import`, async (t) => {
     const s = await trialServer(t, { labels: [LABEL] });
@@ -1125,6 +1205,138 @@ test("preview slot and HTTP response publication hold the withdrawal lock", asyn
   const { previewId } = await response.json();
   assert.deepEqual(await steps.previewStatus({ caseId, previewId }), { active: true });
 });
+
+test("slot installation holds the consent lock and a withdrawal as it releases stops the upload", { timeout: 15_000 }, async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  const steps = s.trial.journalSteps;
+  await setWords(s.home, stampConsent(2));
+  const lockPath = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
+  const remove = fs.rm.bind(fs);
+  let installed = false;
+  let installedUnderLock = false;
+  let changed = false;
+  let closed = false;
+  let read = false;
+  const watching = t.mock.method(fsSync.default, "watch", () => {
+    installed = true;
+    installedUnderLock = fsSync.existsSync(lockPath);
+    return { close() { closed = true; }, on() {} };
+  });
+  syncBuiltinESMExports();
+  const lock = t.mock.method(fs, "rm", async (file, ...options) => {
+    await remove(file, ...options);
+    if (file !== lockPath || !installed || changed) return;
+    changed = true;
+    await commandConsent(s.home, "withdraw");
+    await commandConsent(s.home, "confirm");
+  });
+  try {
+    const outcome = await steps.preview({ caseId, kind: "text", readBytes: async () => {
+      read = true;
+      return inventedText;
+    } }).catch((error) => error);
+    assert.equal(installedUnderLock, true, "the initial slot and watcher are installed before releasing the consent lock");
+    assert.equal(changed, true);
+    assert.equal(outcome.code, "RUNNER_JOURNAL_CONSENT");
+    assert.equal(read, false, "a stale slot never reads the body");
+    assert.equal(closed, true);
+  } finally {
+    lock.mock.restore();
+    watching.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal((await upload(s.base, caseId, "text", inventedText)).status, 200, "fresh consent can admit another upload");
+});
+
+test("a ready preview is cancelled immediately while the case queue is held", async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let paused = false;
+  let cleanedUp = false;
+  const watcher = t.mock.method(fsSync.default, "watch", () => ({ close() { cleanedUp = true; }, on() {} }));
+  syncBuiltinESMExports();
+  const steps = createRunnerJournalSteps({ trialDir: s.home, grantedCaseIds: [caseId], async inCaseQueue(_id, operation) {
+    if (paused) {
+      entered.resolve();
+      await release.promise;
+    }
+    return operation();
+  } });
+  let queued, cancellation;
+  try {
+    const { previewId } = await steps.preview({ caseId, kind: "text", readBytes: async () => inventedText });
+    paused = true;
+    queued = steps.inQueue(steps.admit(caseId), () => {});
+    await entered.promise;
+    cancellation = steps.cancel({ caseId, previewId });
+    assert.equal(cleanedUp, false, "watcher cleanup does not block invalidating the slot");
+    await assert.rejects(steps.previewStatus({ caseId, previewId }), { code: "RUNNER_JOURNAL_PREVIEW_GONE" });
+    assert.deepEqual(await cancellation, { cancelled: true });
+    assert.equal(cleanedUp, true);
+  } finally {
+    release.resolve();
+    await Promise.allSettled([queued, cancellation]);
+    await steps.shutdown();
+    watcher.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+for (const withdraw of [false, true]) {
+  test(`production parser IPC ${withdraw ? "sends no bytes after withdrawal before handoff" : "starts sending bytes while holding the consent lock"}`, { timeout: 15_000 }, async (t) => {
+    const s = await trialServer(t);
+    const [caseId] = s.clientCases;
+    await setWords(s.home, stampConsent(2));
+    const lockPath = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
+    const start = childProcess.fork.bind(childProcess);
+    const open = fs.open.bind(fs);
+    let worker;
+    let changed = false;
+    const sends = [];
+    const parser = t.mock.method(childProcess, "fork", (...args) => {
+      const child = start(...args);
+      if (path.basename(args[0]) !== "parser-child.mjs") return child;
+      worker = child;
+      const send = child.send.bind(child);
+      child.send = (message, ...options) => {
+        sends.push({ held: fsSync.existsSync(lockPath), bytes: message.inputBytes?.byteLength });
+        return send(message, ...options);
+      };
+      return child;
+    });
+    syncBuiltinESMExports();
+    const lock = t.mock.method(fs, "open", async (file, ...options) => {
+      if (withdraw && worker && file === lockPath && !changed) {
+        changed = true;
+        await commandConsent(s.home, "withdraw");
+        await commandConsent(s.home, "confirm");
+      }
+      return open(file, ...options);
+    });
+    try {
+      const response = await upload(s.base, caseId, "text", inventedText);
+      assert.ok(worker, "ran the actual sandboxed parser");
+      if (withdraw) {
+        assert.equal(changed, true);
+        assert.deepEqual(sends, [], "the child received no journal bytes after the ticket went stale");
+        assert.equal(response.status, 409);
+        assert.equal((await response.json()).code, "RUNNER_JOURNAL_CONSENT");
+      } else {
+        assert.equal(response.status, 200);
+        assert.deepEqual(sends, [{ held: true, bytes: inventedText.length }]);
+      }
+      assert.ok(worker.exitCode !== null || worker.signalCode !== null, "the parser was reaped before the upload finished");
+    } finally {
+      lock.mock.restore();
+      parser.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}
 
 test("a file preview queued for publication cannot use consent confirmed while it waits", async (t) => {
   const s = await trialServer(t);
@@ -1608,6 +1820,48 @@ for (const kept of [false, true]) {
   });
 }
 
+test("Cancel during an upload times out without aborting the original response and can be retried", async (t) => {
+  const sending = Promise.withResolvers();
+  const answer = Promise.withResolvers();
+  const cancelling = Promise.withResolvers();
+  const p = await peoplePage(t, { view: viewOf([clientEntry({ consent: "confirmed", words: 2 })]), answers: {
+    [previewRoute]: [(init) => { sending.resolve(init); return answer.promise; }],
+    [cancelRoute]: [({ signal }) => {
+      const stalled = Promise.withResolvers();
+      signal?.addEventListener("abort", () => stalled.reject(signal.reason), { once: true });
+      cancelling.resolve(signal);
+      return stalled.promise;
+    }, { status: 200, body: { stopping: true } }]
+  } });
+  const window = p.document.defaultView;
+  const setTimer = window.setTimeout.bind(window);
+  let expire;
+  t.mock.method(window, "setTimeout", (callback, delay, ...args) => {
+    if (delay === 3_000) expire = callback;
+    return setTimer(callback, delay, ...args);
+  });
+  p.button(0, "Add journal").click();
+  const upload = vm.runInContext('uploadRunnerJournal({name:"invented.sealed.json",size:15})', p.context);
+  const { signal: uploading } = await sending.promise;
+  const cancel = p.document.querySelector("#runner-journal-cancel");
+  cancel.click();
+  const stopping = await cancelling.promise;
+  assert.equal(typeof expire, "function", "the in-flight Cancel has a three-second deadline");
+  assert.equal(stopping?.aborted, false);
+  expire();
+  await p.settle();
+  assert.equal(stopping.aborted, true);
+  assert.equal(uploading.aborted, false);
+  const status = p.document.querySelector("#runner-journal-status");
+  assert.match(status.textContent, /can't reach the runner/u);
+  cancel.click();
+  await p.settle();
+  assert.equal(p.fetched.filter(({ url }) => url === cancelRoute).length, 2);
+  answer.resolve({ ok: true, json: async () => ({ kind: "sealed", kept: true }) });
+  await upload;
+  assert.match(status.textContent, /already kept/u);
+});
+
 async function pendingSealedCopy(t, options, paragraphs = ["Invented passage for cancellation."]) {
   const s = await trialServer(t, options);
   const [caseId] = s.clientCases;
@@ -2038,6 +2292,8 @@ test("Delete stops a sealed import between its first and second encrypted chunks
   const bytes = await sealedFor(t, s, caseId, [`Invented passage. ${" ".repeat(JOURNAL_BINARY_CHUNK_BYTES)}`]);
   const rename = fs.rename.bind(fs);
   const chunks = [];
+  const firstChunk = Promise.withResolvers();
+  const release = Promise.withResolvers();
   let deletion;
   const intercepted = t.mock.method(fs, "rename", async (from, to) => {
     await rename(from, to);
@@ -2046,18 +2302,29 @@ test("Delete stops a sealed import between its first and second encrypted chunks
     if (object.case_id !== caseId || !object.object_id.includes(":representation:")) return;
     chunks.push(object.chunk_index);
     if (chunks.length === 1) {
-      deletion = post(s.base, "/v1/case/delete", { caseId, confirmation: "DELETE" });
-      // The Delete route raises its guard before it waits for the current import.
-      while (!s.trial.journalSteps.deleting(caseId)) await new Promise((resolve) => setImmediate(resolve));
+      firstChunk.resolve();
+      await release.promise;
     }
   });
+  const importing = upload(s.base, caseId, "sealed", bytes);
   try {
-    const response = await upload(s.base, caseId, "sealed", bytes);
+    await Promise.race([firstChunk.promise, importing]);
+    assert.deepEqual(chunks, [0], "the first chunk is held at the write boundary");
+    deletion = post(s.base, "/v1/case/delete", { caseId, confirmation: "DELETE" });
+    // The independent Delete request raises its guard while the import is still held.
+    while (!s.trial.journalSteps.deleting(caseId)) await new Promise((resolve) => setImmediate(resolve));
+    release.resolve();
+    const response = await importing;
     assert.equal(response.status, 409);
     assert.equal((await response.json()).code, "RUNNER_JOURNAL_CASE_DELETED");
     assert.deepEqual(chunks, [0]);
   } finally {
+    release.resolve();
     intercepted.mock.restore();
-    if (deletion) assert.equal((await deletion).status, 200);
+    await Promise.allSettled([importing]);
+    if (deletion) {
+      const removed = await deletion;
+      assert.equal(removed.status, 200, JSON.stringify(removed.json));
+    }
   }
 });

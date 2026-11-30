@@ -83,10 +83,12 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
     const slot = slots.get(caseId);
     if (!slot) return;
     slots.delete(caseId);
-    clearTimeout(slot.timer);
-    slot.consentWatch?.close();
     slot.preview = null;
     slot.controller.abort(reason);
+    queueMicrotask(() => {
+      clearTimeout(slot.timer);
+      slot.consentWatch?.close();
+    });
   }
 
   function expireAfterDelay(caseId, slot) {
@@ -123,10 +125,12 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
     const pair = await consent.readCopyKey();
     if (!pair) throw error("RUNNER_COPY_INVALID", "Show this person's key first and export the journal from the server for it.");
     let bundle;
-    try { bundle = await consent.openSealedCopy(sealed, pair); }
+    try { bundle = await consent.preflightServerCopy(sealed, pair, signal); }
     catch (failure) {
-      if (failure?.code === "RUNNER_JOURNAL_CONSENT") throw failure;
+      guard();
+      if (["RUNNER_JOURNAL_CONSENT", "RUNNER_JOURNAL_CASE_DELETED", "RUNNER_JOURNAL_CASE_DELETING", "SUBPROCESS_GROUP_STILL_RUNNING"].includes(failure?.code)) throw failure;
       if (failure?.code === "JOURNAL_COPY_OTHER_RECIPIENT") throw error("RUNNER_COPY_OTHER_RECIPIENT", "This copy was sealed for another key.");
+      if (failure?.code === "JOURNAL_COPY_BUILD_INVALID") throw error("RUNNER_COPY_IMPORT_FAILED", "The journal in this sealed copy couldn't be built. Export a new copy.");
       throw error("RUNNER_COPY_INVALID", "This sealed copy couldn't be opened with this person's key.");
     }
     guard();
@@ -241,20 +245,19 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
           guard();
           return state;
         };
-        const { found } = await rereadConsent();
-        expire();
-        guard();
-        const previous = slots.get(caseId);
-        if (active.has(caseId)) throw error("RUNNER_JOURNAL_UPLOAD_BUSY", "This person's previous upload is still finishing.");
-        if (!previous && new Set([...slots.keys(), ...active]).size >= MAX_PREVIEWS) throw error("RUNNER_JOURNAL_PREVIEWS_FULL", "Cancel one of the three open journal previews first.");
-        drop(caseId);
-        slots.set(caseId, slot);
-        active.add(caseId);
-        admitted = true;
-        if (kind !== "sealed" && found.entry.journal.source_sha256) {
-          throw error("RUNNER_JOURNAL_BASE_SERVER", "Bring this server journal up to date with a newer sealed copy from the server.");
-        }
-        {
+        const { found } = await consent.commit((current) => {
+          guard();
+          if (kind !== "sealed" && current.found.entry.journal.source_sha256) {
+            throw error("RUNNER_JOURNAL_BASE_SERVER", "Bring this server journal up to date with a newer sealed copy from the server.");
+          }
+          expire();
+          const previous = slots.get(caseId);
+          if (active.has(caseId)) throw error("RUNNER_JOURNAL_UPLOAD_BUSY", "This person's previous upload is still finishing.");
+          if (!previous && new Set([...slots.keys(), ...active]).size >= MAX_PREVIEWS) throw error("RUNNER_JOURNAL_PREVIEWS_FULL", "Cancel one of the three open journal previews first.");
+          drop(caseId);
+          slots.set(caseId, slot);
+          active.add(caseId);
+          admitted = true;
           // Watch the folder, since the CLI replaces clients.json with an atomic rename.
           const stop = (failure) => {
             if (!uploadSignal.aborted && slots.get(caseId) === slot) {
@@ -267,8 +270,8 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
             }
           });
           slot.consentWatch.on("error", stop);
-          await rereadConsent();
-        }
+          return current;
+        });
         guard();
         const bytes = await consent.read(() => readBytes(uploadSignal));
         guard();
@@ -395,11 +398,9 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
       return { stopping: true };
     }
     const ticket = admit(caseId);
-    return track(ticket, () => inQueue(ticket, () => {
-      getPreviewSlot(ticket, previewId);
-      drop(caseId);
-      return { cancelled: true };
-    }));
+    getPreviewSlot(ticket, previewId);
+    drop(caseId);
+    return { cancelled: true };
   }
 
   async function copyKey({ caseId }) {

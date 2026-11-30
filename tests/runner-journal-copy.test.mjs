@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import crypto, { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -910,7 +912,7 @@ test("Delete invalidates a terminal import paused before the vault writer lock w
   await assert.rejects(trial.copier(caseId).loadPrivateRuntimeCase(caseId, { bearerToken: "synthetic-copy-step" }), { code: "PRIVATE_CASE_NOT_FOUND" });
 });
 
-test("terminal copy verification stops at the first object or source chunk after withdrawal", async (t) => {
+test("terminal copy verification opens every object or chunk under its ticket and stops after withdrawal", async (t) => {
   const representationId = "repr-1";
   const journal = generatedJournal([{ sourceId: "source:a", representationId, lines: ["An invented quote from the source."],
     filler: "x".repeat(JOURNAL_BINARY_CHUNK_BYTES) }]);
@@ -929,26 +931,124 @@ test("terminal copy verification stops at the first object or source chunk after
     await t.test(label, async (subtest) => {
       let matched = 0;
       let withdrawn = false;
+      let withdrawalDuringOpen;
       const laterReads = [];
       subtest.mock.method(fs, "open", async (file, ...args) => {
         if (typeof file === "string" && file.startsWith(trial.providers.rootDir + path.sep) && file.endsWith(".journal-object.json")) {
           const name = path.basename(file);
           if (withdrawn) laterReads.push(name);
           if (name === target && ++matched === occurrence) {
-            // This read has already passed its check. Withdrawal can complete while
-            // it is in flight, but verification must never start the next read.
-            await setJournalConsent({ home, number: 1, action: "withdraw" });
-            await setJournalConsent({ home, number: 1, action: "confirm" });
-            withdrawn = true;
+            withdrawalDuringOpen = await setJournalConsent({ home, number: 1, action: "withdraw", lockWaitMs: 0 })
+              .then(() => "withdrawal committed", (error) => error.message);
+            const handle = await open(file, ...args);
+            return {
+              stat: () => handle.stat(),
+              close: () => handle.close(),
+              async readFile(...options) {
+                // A withdrawal must be able to commit before consuming the
+                // already-open handle. A subsequent open needs a fresh check.
+                await setJournalConsent({ home, number: 1, action: "withdraw", lockWaitMs: 0 });
+                await setJournalConsent({ home, number: 1, action: "confirm", lockWaitMs: 0 });
+                withdrawn = true;
+                return handle.readFile(...options);
+              }
+            };
           }
         }
         return open(file, ...args);
       });
       await assert.rejects(importClientJournal({ home, number: 1, sealedPath }), /journal consent changed during the import/u);
-      assert.equal(withdrawn, true, "reached the intended verification read");
-      assert.deepEqual(laterReads, [], "the old ticket authorized no new decryptions");
+      assert.match(withdrawalDuringOpen, /Another runner-trial command is changing the trial folder/u, "the ticket and the actual open share a lock hold");
+      assert.equal(withdrawn, true, "withdrawal completed after open and before reading the handle");
+      assert.deepEqual(laterReads, [], "the old ticket authorized no subsequent file opens");
     });
   }
+});
+
+test("terminal sealed import opens the key and sealed file and starts deciphering under its ticket", async (t) => {
+  const { home, cases: [caseId], sealedPath, imported } = await copiedClient(t);
+  const keyFile = path.join(clientJournalFolder(home, caseId), CLIENT_COPY_KEY_FILE);
+  const lockFile = path.join(home, ".trial-folder.lock");
+  const withdrawal = (lockWaitMs) => setJournalConsent({ home, number: 1, action: "withdraw", lockWaitMs });
+  const open = fs.open.bind(fs);
+  const observed = [];
+  let sealedHandle;
+  let awaitingDecrypt = false;
+  const opens = t.mock.method(fs, "open", async (file, ...args) => {
+    if ([keyFile, sealedPath].includes(file)) {
+      const refused = await withdrawal(0).then(() => "withdrawal committed", (error) => error.message);
+      observed.push({ point: file === keyFile ? "key open" : "sealed file open", refused });
+    }
+    const handle = await open(file, ...args);
+    if (file === sealedPath) sealedHandle = handle;
+    return handle;
+  });
+  // The sealed reader consumes the FileHandle by passing it to fs.readFile.
+  const readFile = fs.readFile.bind(fs);
+  const reads = t.mock.method(fs, "readFile", async (file, ...args) => {
+    if (file === sealedHandle) {
+      await absent(lockFile, "the sealed bytes are read after releasing their handle's ticket lock");
+      awaitingDecrypt = true;
+    }
+    return readFile(file, ...args);
+  });
+  const decipher = crypto.createDecipheriv.bind(crypto);
+  const deciphers = t.mock.method(crypto, "createDecipheriv", (...args) => {
+    if (awaitingDecrypt) {
+      awaitingDecrypt = false;
+      let holder;
+      try { holder = readFileSync(lockFile, "utf8"); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      observed.push({ point: "decipher", holder });
+    }
+    return decipher(...args);
+  });
+  syncBuiltinESMExports();
+  let result;
+  try { result = await importClientJournal({ home, number: 1, sealedPath }).catch((error) => error); }
+  finally {
+    [opens, reads, deciphers].forEach((replacement) => replacement.mock.restore());
+    syncBuiltinESMExports();
+  }
+  const [key, sealed, decrypt] = observed;
+  assert.deepEqual(observed.map(({ point }) => point), ["key open", "sealed file open", "decipher"]);
+  for (const { point, refused } of [key, sealed]) assert.match(refused, /Another runner-trial command is changing the trial folder/u, point);
+  assert.ok(decrypt.holder, "authenticated decryption began while the original ticket was checked under the folder lock");
+  assert.deepEqual(result, imported);
+});
+
+test("terminal cold-test questions open under the ticket and withdrawal prevents any launch or receipt change", async (t) => {
+  const { home, questionsPath, receiptPath, coldTest } = await copiedClient(t);
+  assert.equal((await coldTest(using())).passed, true);
+  const receipt = await fs.readFile(receiptPath, "utf8");
+  const open = fs.open.bind(fs);
+  const withdraw = () => setJournalConsent({ home, number: 1, action: "withdraw", lockWaitMs: 0 });
+  let duringOpen, afterOpen;
+  const interception = t.mock.method(fs, "open", async (file, ...args) => {
+    if (file !== questionsPath) return open(file, ...args);
+    duringOpen = await withdraw().then(() => "withdrawal committed", (error) => error.message);
+    const handle = await open(file, ...args);
+    return {
+      stat: () => handle.stat(),
+      close: () => handle.close(),
+      async readFile(...options) {
+        afterOpen = (await withdraw()).changed;
+        return handle.readFile(...options);
+      }
+    };
+  });
+  syncBuiltinESMExports();
+  const workers = standIns();
+  let refusal;
+  try { refusal = await coldTest(using(workers)).catch((error) => error); }
+  finally {
+    interception.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.match(duringOpen, /Another runner-trial command is changing the trial folder/u);
+  assert.equal(afterOpen, true);
+  assert.match(refusal.message, /consent or copy changed during the cold test/u);
+  assert.equal(workers.sent.length, 0);
+  assert.equal(await fs.readFile(receiptPath, "utf8"), receipt);
 });
 
 test("terminal import keeps the same consent lock from each encrypted object rename through its round-trip read", async (t) => {

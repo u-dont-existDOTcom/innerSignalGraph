@@ -2,6 +2,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { RuntimeError } from "../core/errors.mjs";
+import { withPrivateCaseReadGuard } from "../storage/private-case-store.mjs";
+import { withOpenedRegularFile } from "../core/opened-regular-file.mjs";
 import {
   journalConsentCurrent, journalConsentRevision, journalConsentWords, readColdTestAttempt, readColdTestMarker, readColdTestReceipt, readQuestionsHeldBack,
   readReadingHeldBack, readRunnerClients, removeColdTestReceipts, runnerCasesView, runnerListEntry, runnerPeopleView, updateRunnerJournal,
@@ -96,6 +98,24 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
     if ((await deletionState(caseId)).pending) throw refusal("pending");
   }
 
+  // Reconcile can publish already-sent turns even when a client has no
+  // standing journal consent. Its Delete fence is independent of consent.
+  function admitDeletionFence(caseId, checkDeletion) {
+    return lock(async () => {
+      checkDeletion?.();
+      const { generation, pending } = await deletionState(caseId);
+      if (pending) throw refusal("pending");
+      checkDeletion?.();
+      return (publish) => lock(async () => {
+        checkDeletion?.();
+        const current = await deletionState(caseId);
+        if (current.pending || current.generation !== generation) throw refusal("deleted");
+        checkDeletion?.();
+        return publish();
+      });
+    });
+  }
+
   async function admit(caseId, { minimumWords = 1, optional = false, revision, changed = refusal, signal, checkDeletion = () => {} } = {}) {
     return lock(async () => {
       checkDeletion();
@@ -155,29 +175,22 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
       await check();
       return result;
     }
+    const readRegularFile = (file, readOpened) => read(() =>
+      withOpenedRegularFile(file, readOpened, { openWithin: (open) => commit(open) }));
 
     function protectStore(store, { signal: stop = signal, beforeCommit = () => {} } = {}) {
       const publishObject = (publish) => commit(async () => {
         await beforeCommit();
         return publish();
       }, { signal: stop });
-      // The atomic client list gives readers a current snapshot without taking the
-      // withdrawal lock for every shard. The enclosing read checks under the lock
-      // again before returning any of the verified material.
-      const beforeRead = async () => {
-        stop?.throwIfAborted();
-        await checked();
-        stop?.throwIfAborted();
-      };
-      const guardedRead = (method) => async (input) => {
-        await beforeRead();
-        return store[method](input);
-      };
+      // Admission and the actual open are one action. The store reads through
+      // that handle after release, then takes a fresh ticket hold for each shard.
+      const openOptions = { openWithin: (open) => commit(open, { signal: stop }) };
       return { ...store,
-        readObject: guardedRead("readObject"),
-        readJsonObject: guardedRead("readJsonObject"),
-        iterateOriginal: (manifest) => store.iterateOriginal(manifest, { beforeRead }),
-        reassembleOriginal: (manifest) => store.reassembleOriginal(manifest, { beforeRead }),
+        readObject: (input) => store.readObject(input, openOptions),
+        readJsonObject: (input) => store.readJsonObject(input, openOptions),
+        iterateOriginal: (manifest) => store.iterateOriginal(manifest, openOptions),
+        reassembleOriginal: (manifest) => store.reassembleOriginal(manifest, openOptions),
         writeObject: (input) => store.writeObject({ ...input, signal: stop, commit: publishObject }),
         writeJsonObject: (input) => store.writeJsonObject({ ...input, signal: stop, commit: publishObject }),
         writeChunkedOriginal: (input) => store.writeChunkedOriginal({ ...input, signal: stop, commit: publishObject }),
@@ -188,9 +201,11 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
     function protectService(service, options = {}) {
       if (protectedServices.has(service)) return service;
       const forCase = (id) => { if (id !== caseId) throw changed("changed"); };
+      const openWithin = (open) => commit(open, { signal: options.signal });
+      const readCase = (operation) => read(() => withPrivateCaseReadGuard(caseId, openWithin, operation));
       const snapshotCall = (method) => (id, ...args) => {
         forCase(id);
-        return read(() => service[method](id, ...args));
+        return readCase(() => service[method](id, ...args));
       };
       const commitCall = (method) => (id, ...args) => {
         forCase(id);
@@ -208,7 +223,7 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
         publishJournalGeneration: commitCall("publishJournalGeneration"),
         withJournalCorpus(id, corpusId, grant, operation, auth) {
           forCase(id);
-          return read(() => service.withJournalCorpus(id, corpusId, grant,
+          return readCase(() => service.withJournalCorpus(id, corpusId, grant,
             (state) => operation({ ...state, corpusStore: protectStore(state.corpusStore, options) }), auth));
         }
       });
@@ -219,21 +234,39 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
     const clearColdTest = (checkBefore = () => {}) => commit(() => removeColdTestReceipts(clientJournalFolder(), checkBefore));
     const clientJournalFolder = () => journalFolder(trialDir, caseId);
     const ticket = Object.freeze({
-      caseId, revision, words, generation, check, commit, commitNamedResult, read, protectStore, protectService,
-      readCopyKey: () => read(() => readJournalCopyKey(trialDir, caseId)),
+      caseId, revision, words, generation, check, commit, commitNamedResult, read, readRegularFile, protectStore, protectService,
+      readCopyKey: () => commit(() => readJournalCopyKey(trialDir, caseId)),
       copyKey: (checkBefore) => commit(() => ensureJournalCopyKeyLocked(trialDir, caseId, checkBefore)),
       copyCorpusId: (input) => commit(() => runnerJournalCopyCorpusId({ ...input, trialDir, caseId })),
-      async readSealedCopy(handle) {
+      async readSealedCopy(file, checkFile) {
         const { readSealedJournalCopy } = await import("../journal-import/journal-copy.mjs");
-        return read(() => readSealedJournalCopy(handle));
+        return readRegularFile(file, (handle, stat) => {
+          checkFile?.(stat);
+          return readSealedJournalCopy(handle);
+        });
       },
       async parseSealedCopy(bytes) {
         const { parseSealedJournalCopy } = await import("../journal-import/journal-copy.mjs");
         return read(() => parseSealedJournalCopy(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
       },
       async openSealedCopy(sealed, pair) {
-        const { openJournalCopy } = await import("../journal-import/journal-copy.mjs");
-        return read(() => openJournalCopy(sealed, pair));
+        const { decryptJournalCopy, parseJournalCopyPlaintext } = await import("../journal-import/journal-copy.mjs");
+        let plaintext;
+        try {
+          await commit(() => { plaintext = decryptJournalCopy(sealed, pair); });
+          const bundle = parseJournalCopyPlaintext(plaintext);
+          await check();
+          return bundle;
+        } finally { plaintext?.fill(0); }
+      },
+      async preflightServerCopy(sealed, pair, signal) {
+        const { decryptJournalCopy, preflightServerJournalCopy } = await import("../journal-import/journal-copy.mjs");
+        let plaintext;
+        try {
+          await commit(() => { plaintext = decryptJournalCopy(sealed, pair); }, { signal });
+          return await read(() => preflightServerJournalCopy({ inputBytes: plaintext, caseId, signal,
+            commitHandoff: (send) => commit(send, { signal }) }));
+        } finally { plaintext?.fill(0); }
       },
       async copySourceDigest(bundle) {
         const { journalCopySourceDigest } = await import("../journal-import/journal-copy.mjs");
@@ -245,7 +278,7 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
       },
       async parseFile(input) {
         const { parseSourceFile } = await import("../journal-import/parsers/index.mjs");
-        return read(() => parseSourceFile(input));
+        return read(() => parseSourceFile({ ...input, commitHandoff: (send) => commit(send) }));
       },
       async readUploadBase(input) {
         const { readJournalUploadBase } = await import("../journal-import/journal-copy.mjs");
@@ -259,24 +292,27 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
         ]);
         return read(() => readQuestionPassages({ ...options, caseId, openGraph: openPrivateJournalGraph, service: protectService(service) }));
       },
-      readReadingHeldBack: () => read(() => readReadingHeldBack(trialDir, caseId)),
-      readQuestionsHeldBack: () => read(() => readQuestionsHeldBack(trialDir, caseId)),
+      readReadingHeldBack: () => commit(() => readReadingHeldBack(trialDir, caseId)),
+      readQuestionsHeldBack: () => commit(() => readQuestionsHeldBack(trialDir, caseId)),
       addQuestionsHeldBack: (digests) => commit(() => addQuestionsHeldBack(trialDir, caseId, digests, { check: checked })),
-      withFingerprintKey: (operation, options) => read(() => withJournalFingerprintKey(trialDir, caseId, operation, options)),
+      withFingerprintKey: (operation, options) => read(() =>
+        withJournalFingerprintKey(trialDir, caseId, operation, { ...options, openWithin: (open) => commit(open) })),
       async withQuestionsFingerprint(operation) {
         const { questionsHoldFingerprint } = await import("./journal-fingerprints.mjs");
         await commit(async () => {
           const held = await readQuestionsHeldBack(trialDir, caseId);
           await ensureJournalFingerprintKey(trialDir, caseId, () => check(), { create: ![...held].some((digest) => digest.startsWith("hmac:")) });
         });
-        return withJournalFingerprintKey(trialDir, caseId, (key) => operation((digest) => questionsHoldFingerprint(key, digest)));
+        return read(() => withJournalFingerprintKey(trialDir, caseId, (key) => operation((digest) => questionsHoldFingerprint(key, digest)),
+          { openWithin: (open) => commit(open) }));
       },
-      readColdTestReceipt: () => read(() => readColdTestReceipt(trialDir, caseId)),
-      readColdTestAttempt: () => read(() => readColdTestAttempt(trialDir, caseId)),
-      readColdTestMarker: () => read(() => readColdTestMarker(trialDir, caseId)),
+      readColdTestReceipt: () => commit(() => readColdTestReceipt(trialDir, caseId)),
+      readColdTestAttempt: () => commit(() => readColdTestAttempt(trialDir, caseId)),
+      readColdTestMarker: () => commit(() => readColdTestMarker(trialDir, caseId)),
       removeColdTestReceipts: clearColdTest,
       clearColdTest,
-      assertUniqueUpload: (list, digest) => read(() => assertUniqueUpload(trialDir, list, caseId, digest)),
+      assertUniqueUpload: (list, digest) => read(() => assertUniqueUpload(trialDir, list, caseId, digest,
+        { openWithin: (open) => commit(open) })),
       updateJournal: (_observed, journal, options = {}) => commit(({ list, found, entry: current }) => updateRunnerJournal(trialDir, list, found, {
         ...journal, consent: current.journal.consent, tab_consent: current.journal.tab_consent
       }, {
@@ -325,7 +361,7 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
   }
 
   return Object.freeze({
-    lock, admit, beginDeletion, finishDeletion, requireNoPendingDeletion, rollbackSealedCopy,
+    lock, admit, admitDeletionFence, beginDeletion, finishDeletion, requireNoPendingDeletion, rollbackSealedCopy,
     clientList: () => readList(),
     cleanupColdTestAttempt: (caseId, attempt, cleanup) => lock(async () => {
       const marked = await readColdTestAttempt(trialDir, caseId);

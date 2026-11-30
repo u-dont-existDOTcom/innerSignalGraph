@@ -882,11 +882,18 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           // shows its earlier turns asks for those after the last one it shows.
           const currentConversation = input.conversation === "current";
           const afterExchangeId = currentConversation || input.afterExchangeId == null ? null : safeEntryId(input.afterExchangeId, null);
-          const turns = await automaticPrivateTherapy.reconcile({ caseId, afterExchangeId, currentConversation, authContext });
+          const options = { caseId, afterExchangeId, currentConversation, authContext };
           // With the kept plan on, whether to ask "Pick up where we left off?": the case has a conversation and the next message opens
           // a new one. Nothing in it says whether a plan is kept.
+          const publish = ({ turns, resume }) => send(res, 200, {
+            caseId, turns, ...(resume ? { resume: { hasConversation: resume.hasConversation === true, nextStartsNewConversation: resume.nextStartsNewConversation === true } } : {})
+          });
+          if (automaticPrivateTherapy.reconcileForPage) {
+            return await automaticPrivateTherapy.reconcileForPage({ ...options, includeResume: runnerKeptPlan }, publish);
+          }
+          const turns = await automaticPrivateTherapy.reconcile(options);
           const resume = runnerKeptPlan ? await automaticPrivateTherapy.resumeStatus({ caseId, authContext }) : null;
-          return send(res, 200, { caseId, turns, ...(resume ? { resume: { hasConversation: resume.hasConversation === true, nextStartsNewConversation: resume.nextStartsNewConversation === true } } : {}) });
+          return publish({ turns, resume });
         }
         if (url.pathname === "/v1/runner/kept-plan/delete") {
           // The page's "Delete the kept plan", after the person confirmed its plain words. The answer is the same whether or not a

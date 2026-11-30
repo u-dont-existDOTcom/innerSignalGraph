@@ -145,7 +145,7 @@ a test or in a log.
    and, separately and optionally, that he may see their Journal tab. Each can be withdrawn from the same place. Using his own
    journal is **stage 3, a later pull request**. A consent recorded in the earlier words, which didn't name the reading, is
    shown as such, and Add journal asks for it again (4.3).
-4. **Add journal.** He chooses a file, or drops it on the person's row. The kinds accepted are PDF with text, `.txt`, Markdown,
+4. **Add journal.** He opens the file picker from the client's row. The kinds accepted are PDF with text, `.txt`, Markdown,
    Word `.docx` and a sealed server copy. A PDF, text, Markdown or Word upload stays in memory for preview. A sealed server copy
    goes through the checked import to the encrypted vault.
 5. **What it read.** The page shows numbers and dates only, never words: entries, the first and last date, days with writing,
@@ -324,17 +324,22 @@ leaves the case pending across restart. Only a Delete that finishes the vault an
 PR #259 uses the same consent ticket for the page, sealed copy imports, existing cold tests, and replies with journal material.
 It gets the ticket before joining a case queue and checks it at the protected write, publication, or worker handoff under the
 withdrawal lock. The ticket includes the case's deletion generation. Delete advances the generation on disk under that lock before
-removing the vault case. A reply or reconcile checks the running server's Delete mark again at the encrypted case write. A reply
+removing the vault case. A reply or reconcile checks the running server's Delete mark again at the encrypted case write. The
+tracked page reconcile includes its resume status for the kept-plan prompt and stays subject to the same deletion check until
+the server starts the HTTP response. A reply
 stores its consent epoch, corpus ID and a digest of the passing receipt with the first journal-bearing snapshot. That record stays
 with its revisions. Recovery and delivery close the turn unanswered if the original consent, named corpus or exact passing receipt
 can no longer be proved. A case that has never read its journal can still reply without it.
 File previews, cold tests that use OpenAI and OpenAI worker handoffs in a case that has used its journal require standing
-consent in version 2's words. Each sealed-copy object's commit holds the lock through rename, directory sync and its own bounded
-verification read. A bulk read checks the ticket before every further protected object or chunk, and checks again before returning
-the result. The page checks a ready preview against its original ticket on focus and periodically while it is open.
-Shutdown waits for admitted replies, reconciles and Delete attempts, including queued work and work with no child process. It also
-waits through release for server operations that hold the trial folder lock. An incomplete drain or failed release gives a nonzero
-exit that the launcher reports.
+consent in version 2's words. The check and each protected object or chunk's file open share a lock hold. The read and decryption
+can finish on an already-open handle. The runner checks the same ticket before returning the result. A single sealed-copy object's
+commit holds the lock through rename, directory sync and its own bounded verification read. The parser receives the file bytes
+over IPC under the same lock as its consent check. The page checks a ready preview against the original ticket on focus and
+periodically while it is open.
+Page Restart and Stop report busy while a reply, reconcile, deletion or sealed import runs. On shutdown the runner drops ready
+previews, stops uploads and tracked subprocesses, and waits for admitted replies, reconciles and Delete attempts, including queued
+work and work with no child process. It also waits through release for server operations that hold the trial folder lock. An
+incomplete drain within the shutdown deadline or failed release gives a nonzero exit that the launcher reports.
 The routes (`POST` with JSON unless said, and the preview with `application/octet-stream` alone, which a page of another site can't
 send here without a preflight the server never answers; no label, theme or file name ever goes in a URL):
 
@@ -361,8 +366,10 @@ The preview reads `X-Runner-Case` and `X-Runner-Journal-Kind`. The page sends a 
 returns a preview-gone error. Status takes `{caseId, previewId}` in the body of its POST and returns only `{active: true}` for the
 matched ready preview if the original consent still holds. The server drops a finished preview if its response cannot be sent.
 The copy-key route returns only the public half on the client's row.
-On Cancel of a ready preview the page clears its details immediately, gives the request up to three seconds and keeps the details
-cleared if the request fails. While a sealed upload is still answering, the page waits for its own response after an upload Cancel.
+On Cancel of a ready preview the page clears its details immediately. The server drops the matching slot as soon as it accepts
+that Cancel. For an in-progress upload the page uses one deadline for its Cancel requests, including retries if the upload has yet
+to reach the server. Both waits are up to three seconds. If the upload's Cancel request times out, the page reports the connection
+failure and lets the owner try again. The original upload request stays open and can report its outcome.
 
 **4.2 Add a client.** A text field and "Add", with `validateClientLabel`'s rule (one line of 1 to 80 characters; no two labels alike
 but for capitals). The server does what `addClientLocked` does (the keys first, then the list), and the command and the page share
@@ -428,6 +435,11 @@ A sealed copy from the server (`*.sealed.json`) goes through the same button and
 export ("Key for a copy from the server"). So neither `--copy-key` nor `--import` needs a terminal. A copy from the server isn't read
 again: 1b is about an uploaded file, and a server copy is the server's published generation as it was built there, which the order
 leaves as it is; so it needs no reading, and a consent in version 1's words is enough for it, as today.
+
+The page's sealed-copy import verifies the recipient and opens the seal in the runner. It hands the decrypted bytes to a local
+permissioned child under the consent lock. That child validates the bundle and checks that its graph can be built in memory for
+the recipient, before the runner reserves the source or starts vault writes. It uses the parser's process registry, network and
+file-write restrictions, and a 30-second deadline. The runner checks the original consent again before it uses the result.
 
 During a sealed import, Restart and Stop answer busy (`409 RUNNER_BUSY`). The server checks the original consent before each
 encrypted object or chunk and under the trial lock when naming the copy. Withdrawal followed by reconfirmation still changes that
@@ -950,6 +962,30 @@ approval.
 - A preview's text stays in the server's memory until it is dropped (minutes); text in memory can't be wiped.
 - If the browser leaves just as a preview response is being sent, the server can finish sending it before the browser learns its
   ID. The preview can occupy its slot until it expires 15 minutes after creation.
+- An open page can continue to show previously received preview counts and dates until its next status check. The browser checks
+  on focus and schedules another check two seconds after each successful check. A check has a three-second request timeout. A
+  sleeping or throttled page may check later.
+  The server checks the original consent before another preview status response. Cancel clears the details of a ready preview
+  immediately in the page. If the Cancel request times out, the server may still have the slot until it receives a Cancel or drops
+  it for another reason, including expiry.
+- The three-second Cancel deadline covers the browser's request to stop an upload, including retries. The upload can still finish
+  if the stop request never reaches the runner. A sealed copy named before Cancel remains kept. If the original consent or Delete
+  check fails after naming, only a fixed acknowledgment and any known warning may be sent.
+- A protected file read already opened under the lock can finish reading or decrypting that handle after a withdrawal. A parser
+  already handed bytes can finish its current work in memory. The old consent ticket loses authority to open another protected
+  file, hand bytes to another worker, commit journal work or return a new protected result. Delete waits for tracked work to stop
+  before removing the case. A failed drain leaves the pending Delete mark in place.
+- The sealed-upload size limit bounds work on its envelope and authenticated decryption. That work, IPC serialization and parts of
+  the real graph build can briefly delay processing a withdrawal, Delete or Cancel on the server. The sandboxed preflight does the
+  full bundle validation and dry-run build without that delay. A committed withdrawal or Delete still blocks later protected opens
+  and publication, and an accepted Cancel stops the upload at its next protected action.
+- A protected response started under the lock can finish arriving in the browser after withdrawal. A local model worker already
+  handed a packet can continue processing it after withdrawal. The next protected response or worker handoff needs the
+  original ticket to pass again. A withdrawal or different publication can also prevent recording the result of a packet already
+  handed off.
+- If a reply is durably recovered before a withdrawal but the withdrawal wins before that HTTP reconcile sends, that response
+  omits the newly recovered reply. The stored delivery stays in the transcript and can appear in a later reload under the
+  existing rule for delivered replies. This does not start a new model call or deliver a stored draft.
 - Withdrawing journal consent closes the journal gate. A client case that has already used its journal stops as a whole. The named
   copy stays published and unused until consent is confirmed again or the case is deleted (i77 4a and i75 2a).
 - The existing owner-only Turn Details page can still show an unsent stored draft and checker findings after a withdrawal. Those

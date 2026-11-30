@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
@@ -215,7 +216,8 @@ async function journalTrial(t, { evidence = true, consent = true, receipt = "mat
     async serve(source = service) {
       const trial = makeTrial(source);
       trials.push(trial);
-      return { trial, base: await listen(t, createInnerSignalServer({ config, providers: createProviders(config), privateCaseAccessService: service, privateAuthContext: ownAuth, privateCaseAuthContexts: caseAuthContexts, privateTherapyController: trial.controller, runnerTrialEvents: trial.events })) };
+      const base = await listen(t, createInnerSignalServer({ config, providers: createProviders(config), privateCaseAccessService: service, privateAuthContext: ownAuth, privateCaseAuthContexts: caseAuthContexts, privateTherapyController: trial.controller, runnerTrialEvents: trial.events }));
+      return { trial, base };
     },
     record: (caseId) => service.loadPrivateRuntimeCase(caseId, caseId === prepared.caseId ? ownAuth : caseAuthContexts.get(caseId)),
     // A synthetic fixture: the case's record written into the vault as given, as another build would have stored it.
@@ -390,6 +392,44 @@ test("the gate reads the consent again last: a withdrawal that completes while i
   } });
   assert.equal(await gate.openNow({ caseId: j.clientA, authContext: j.caseAuthContexts.get(j.clientA) }), false);
   assert.equal(reads, 2, "read before the checks and again after them");
+});
+
+test("reply journal retrieval opens the case vault under the live ticket but releases the lock before reading that handle", { timeout: 10_000 }, async (t) => {
+  const j = await journalTrial(t);
+  const gate = createRunnerJournalGate({ trialDir: j.home, caseAccessService: j.service });
+  const file = path.join(j.home, "vault", `${j.clientA}.vault.json`);
+  const open = fs.open.bind(fs);
+  let opens = 0;
+  let readFromAdmittedHandle = false;
+  let withdrawn = false;
+  const seam = t.mock.method(fs, "open", async (where, ...options) => {
+    if (where !== file) return open(where, ...options);
+    opens++;
+    await assert.rejects(setJournalConsent({ home: j.home, number: 1, action: "withdraw", lockWaitMs: 0 }),
+      /Another runner-trial command is changing the trial folder/u);
+    const handle = await open(where, ...options);
+    return {
+      stat: () => handle.stat(),
+      close: () => handle.close(),
+      async readFile(...readOptions) {
+        readFromAdmittedHandle = true;
+        // A real terminal-style writer can finish while the admitted descriptor
+        // is still open. The already-open result cannot become reply evidence.
+        await setJournalConsent({ home: j.home, number: 1, action: "withdraw", lockWaitMs: 0 });
+        withdrawn = true;
+        return handle.readFile(...readOptions);
+      }
+    };
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = await gate.freezeResponseEvidenceJournal({ caseId: j.clientA, query: MESSAGE, authContext: j.caseAuthContexts.get(j.clientA) });
+    assert.deepEqual([opens, readFromAdmittedHandle, withdrawn], [1, true, true]);
+    assert.deepEqual([result.availability, result.source_items.length], ["not_authorized", 0]);
+  } finally {
+    seam.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("the worker asks the gate itself at its last moment, after its own preparation: a withdrawal meanwhile stops the packet from leaving", async (t) => {
@@ -689,6 +729,65 @@ test("reconcile closes a legacy approved turn with no epoch after journal consen
   const turns = await resumed.trial.controller.reconcile({ caseId: j.clientA, authContext: j.caseAuthContexts.get(j.clientA) });
   assert.equal(turns.find((turn) => turn.exchangeId === approved.exchange_id).closing?.reason_code, "checks_failed");
   assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).state, "UNANSWERED");
+});
+
+test("HTTP reconcile suppresses a newly recovered journal reply when consent is withdrawn during resume status", { timeout: 15_000 }, async (t) => {
+  const j = await journalTrial(t, { configured: { runnerKeptPlanEnabled: true } });
+  const delivered = "exchange-previously-delivered";
+  const recovered = "exchange-about-to-be-recovered";
+  assert.equal((await j.turns().run(delivered, MESSAGE)).deliveryKind, "candidate");
+  const beforeRecovery = await j.serve({ ...j.service,
+    async deliverPrivateRuntimeCandidate() { throw new Error("Invented interrupted delivery"); }
+  });
+  const interrupted = await fetch(beforeRecovery.base + "/v1/therapy/respond", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ caseId: j.clientA, exchangeId: recovered, userMessage: MESSAGE })
+  });
+  assert.equal(interrupted.status, 500);
+  await interrupted.arrayBuffer();
+  await beforeRecovery.trial.flushLogs();
+  assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).state, "APPROVED");
+
+  const paused = Promise.withResolvers(), resume = Promise.withResolvers();
+  let afterDelivery = false, serving = false;
+  let readsAfterDelivery = 0;
+  const source = { ...j.service,
+    async deliverPrivateRuntimeCandidate(...args) {
+      const result = await j.service.deliverPrivateRuntimeCandidate(...args);
+      afterDelivery = true;
+      return result;
+    },
+    async loadPrivateRuntimeCase(...args) {
+      // The first read reloads the reconciled transcript. The second obtains
+      // the optional resume status after that transcript is assembled.
+      if (serving && afterDelivery && ++readsAfterDelivery === 2) {
+        const record = await j.service.loadPrivateRuntimeCase(...args);
+        paused.resolve();
+        await resume.promise;
+        return record;
+      }
+      return j.service.loadPrivateRuntimeCase(...args);
+    }
+  };
+  const afterRecovery = await j.serve(source);
+  await afterRecovery.trial.flushLogs();
+  serving = true;
+  const reconciling = fetch(afterRecovery.base + "/v1/runner/reconcile", {
+    method: "POST", headers: { "content-type": "application/json", origin: afterRecovery.base }, body: JSON.stringify({ caseId: j.clientA })
+  });
+  void reconciling.catch(() => {});
+  try {
+    await Promise.race([paused.promise, reconciling.then(() => assert.fail("resume status did not pause"))]);
+    await setJournalConsent({ home: j.home, number: 1, action: "withdraw" });
+  } finally { resume.resolve(); }
+  try {
+    const response = await reconciling;
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).turns.map((turn) => turn.exchangeId), [delivered]);
+  } finally {
+    await Promise.all([beforeRecovery.trial.controller.shutdown(), afterRecovery.trial.controller.shutdown()]);
+    await Promise.all([beforeRecovery.trial.flushLogs(), afterRecovery.trial.flushLogs()]);
+  }
 });
 
 test("reconcile only delivers when the draft's own journal copy and passing receipt still stand", async (t) => {

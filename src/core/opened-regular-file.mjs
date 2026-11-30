@@ -19,15 +19,17 @@ function requireRegularFile(openedStat) {
   }
 }
 
-export async function withOpenedRegularFile(filePath, reader) {
+export async function withOpenedRegularFile(filePath, reader, { openWithin } = {}) {
   if (typeof reader !== "function") throw new TypeError("reader must be a function");
-  const handle = await open(filePath, noFollowFlags(), 0o600);
+  let handle;
   try {
+    const openFile = async () => { handle = await open(filePath, noFollowFlags(), 0o600); };
+    await (openWithin ? openWithin(openFile) : openFile());
     const openedStat = await handle.stat();
     requireRegularFile(openedStat);
     return await reader(handle, openedStat);
   } finally {
-    await handle.close();
+    await handle?.close();
   }
 }
 

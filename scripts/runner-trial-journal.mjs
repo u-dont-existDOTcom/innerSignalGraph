@@ -158,13 +158,15 @@ async function requireReady(resolved) {
 
 // A file opened once and read through that handle, so what is checked (a regular file, its mode, its size) is what is read. Null when
 // it isn't there.
-async function readOpenedFileOrNull(file, read) {
-  try { return await withOpenedRegularFile(file, read); } catch (error) {
+async function readRegularFileOrNull(file, read) {
+  try { return await read(); } catch (error) {
     if (error?.code === "ENOENT") return null;
     if (error?.code === "ELOOP" || error?.code === "ERR_NOT_REGULAR_FILE") throw new StartError(`${file} must be a file, not a link or a folder.`);
     throw error;
   }
 }
+
+const readOpenedFileOrNull = (file, read) => readRegularFileOrNull(file, () => withOpenedRegularFile(file, read));
 
 const copyKeyPath = (resolved, client) => path.join(clientJournalFolder(resolved, client.case_id), CLIENT_COPY_KEY_FILE);
 
@@ -244,10 +246,9 @@ export async function importClientJournal({ home, number, sealedPath, lockWaitMs
   if (!keyPair) throw new StartError(`Client ${number} has no key for journal copies yet: make it with --copy-key, and export their journal for it.`);
   let bundle;
   try {
-    const sealed = await readOpenedFileOrNull(source, (handle, info) => {
+    const sealed = await readRegularFileOrNull(source, () => ticket.readSealedCopy(source, (info) => {
       if (info.size > MAX_SEALED_BYTES) throw new StartError("That file is too large to be a sealed journal copy; nothing was changed.");
-      return ticket.readSealedCopy(handle);
-    });
+    }));
     if (sealed === null) throw new StartError(`${source} isn't there.`);
     if (sealed.recipient_sha256 !== journalCopyRecipientDigest(keyPair.publicKey)) {
       throw new StartError(`That copy was sealed for another key, not client ${number}'s: check the client's number, or export their journal for their key. Nothing was changed.`);
@@ -309,15 +310,15 @@ async function importOpenedCopy({ resolved, number, bundle, ticket }) {
   }
 }
 
-async function readQuestionsFile(file) {
+async function readQuestionsFile(file, ticket) {
   if (typeof file !== "string" || !path.isAbsolute(file)) throw new StartError("--cold-test needs the absolute path of the questions file.");
   let outside = false;
   try { outside = isOutside(repositoryRoot, path.dirname(file)); } catch { outside = false; }
   if (!outside) throw new StartError("The questions file must be outside the InnerSignal checkout.");
-  const text = await readOpenedFileOrNull(file, (handle, info) => {
+  const text = await readRegularFileOrNull(file, () => ticket.readRegularFile(file, (handle, info) => {
     if ((info.mode & 0o077) !== 0) throw new StartError("The questions file must be readable by you alone (mode 0600).");
     return handle.readFile("utf8");
-  });
+  }));
   if (text === null) throw new StartError("The questions file isn't there.");
   try { return validateColdQuestionsFile(JSON.parse(text)); }
   catch (error) { throw new StartError(`The questions file isn't valid (${codeOf(error) ?? "not JSON"}).`); }
@@ -417,7 +418,7 @@ export async function runClientColdTest({ home, number, questionsPath = null, gp
       const worker = questionWorker ?? new SealedCodexWorker({ command: environment.CODEX_COMMAND || "codex", model: "", effort: "medium", environment });
       writeQuestions = createGptQuestionsWriter({ trialDir: resolved, worker, inventedOnly: true, random });
     } else {
-      questions = await ticket.read(() => readQuestionsFile(questionsPath));
+      questions = await readQuestionsFile(questionsPath, ticket);
       requireAnotherAuthor(questions, settings);
     }
     const workers = workerFor ?? coldTestWorkers(settings, environment);

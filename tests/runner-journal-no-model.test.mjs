@@ -7,6 +7,7 @@ import { EventEmitter, once } from "node:events";
 import nodeFs from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
+import http2 from "node:http2";
 import https from "node:https";
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
@@ -60,6 +61,7 @@ function guardInference(t, providers) {
   for (const [name, network] of Object.entries({ http, https })) {
     for (const method of ["request", "get"]) t.mock.method(network, method, () => refuse(`node:${name}.${method}`));
   }
+  t.mock.method(http2, "connect", () => refuse("node:http2.connect"));
   for (const method of ["connect", "createConnection"]) {
     const connect = net[method];
     t.mock.method(net, method, (...args) => browserRequest.getStore() ? connect(...args) : refuse(`node:net.${method}`));
@@ -353,7 +355,7 @@ test("Production People, Add journal and all four file previews never call a mod
   pick(new File([JSON.stringify(sealed)], "invented.sealed.json"));
   await waitFor(() => assert.match($("#runner-journal-status").textContent, /Server copy imported/u));
   assert.ok((await readRunnerClients(home)).clients[0].journal.corpus_id);
-  assert.equal(guard.parserRuns(), 4, "the sealed copy used the encrypted import path");
+  assert.equal(guard.parserRuns(), 5, "the sealed copy used the sandboxed import preflight");
   await waitFor(() => assert.equal(listLoads(), beforeSealed + 1, "sealing refreshes the conversation case list"));
 
   const beforeWithdraw = listLoads();

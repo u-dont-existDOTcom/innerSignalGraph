@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs/promises";
 import net from "node:net";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +16,7 @@ import { createProviders } from "../src/providers/factory.mjs";
 import { consentRevision, journalConsentCurrent, readRunnerClients, runnerClientsPath } from "../src/runner-trial/clients.mjs";
 import { acquireTrialFolderLock, TRIAL_FOLDER_LOCK_FILE } from "../src/runner-trial/folder-lock.mjs";
 import { createRunnerJournalSteps } from "../src/runner-trial/journal-steps.mjs";
+import { createJournalAccess } from "../src/runner-trial/journal-access.mjs";
 import { RUNNER_SHUTDOWN_WAIT_MS } from "../src/runner-trial/journal-work-status.mjs";
 import { validateRunnerTrialSettings } from "../src/runner-trial/settings.mjs";
 import { createRunnerEventHub, createRunnerTrialController } from "../src/runner-trial/trial-controller.mjs";
@@ -219,6 +221,129 @@ test("a permanently paused reply causes a bounded incomplete shutdown", { timeou
     await held;
     await trial.listener.close().catch(() => {});
   }
+});
+
+async function pausedResumeRoute(t) {
+  const trialDir = await trialFolder(t);
+  const { caseId: ownCaseId } = await prepareTrialFolder({ home: trialDir, provider: "codex" });
+  await addClient({ home: trialDir, label: "Invented client with a reply" });
+  const { case_id: clientId } = (await readRunnerClients(trialDir)).clients[0];
+  const atResume = Promise.withResolvers(), resume = Promise.withResolvers();
+  let reads = 0, removed = false, reconciling = false;
+  const record = { runtime_turns: [{
+    id: "invented-turn", exchange_id: "invented-exchange", state: "DELIVERED",
+    created_at: "2026-11-30T10:00:00.000Z", runner_reading: { conversation_id: "invented-conversation" },
+    inbound: { exact_text: "Invented private question." }, delivery: { exact_text: "Invented private reply.", kind: "candidate" }
+  }] };
+  const config = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: true,
+    runnerTrialCaseId: ownCaseId, runnerTrialDir: trialDir, runnerKeptPlanEnabled: true });
+  const privateCaseSource = {
+    async loadPrivateRuntimeCase(caseId) {
+      if (caseId !== clientId || removed) return null;
+      if (reconciling && ++reads === 2) { atResume.resolve(); await resume.promise; }
+      return record;
+    },
+    async deletePrivateCase(caseId) {
+      assert.equal(caseId, clientId);
+      removed = true;
+      return { case_file_removed: true };
+    }
+  };
+  const trial = createRunnerTrialController({ config, privateCaseSource, clientCaseIds: [clientId],
+    workerFor() { return assert.fail("no worker needed to reopen a delivered reply"); } });
+  const listener = await listenInnerSignalLoopback({ config, providers: createProviders(config), port: 0, privateTherapyController: trial.controller,
+    privateCaseAuthContexts: new Map([[clientId, {}]]), runnerTrialEvents: trial.events });
+  await trial.flushLogs();
+  reconciling = true;
+  t.after(async () => { resume.resolve(); await listener.close(); await trial.flushLogs(); });
+  const post = (route, body) => fetch(listener.ipv4Url + route, {
+    method: "POST", headers: { "content-type": "application/json", origin: listener.ipv4Url }, body: JSON.stringify({ caseId: clientId, ...body })
+  });
+  const request = post("/v1/runner/reconcile", { conversation: "current" });
+  void request.catch(() => {});
+  await Promise.race([atResume.promise, request.then(() => assert.fail("resume status was never reached"))]);
+  return { trialDir, clientId, post, request, resume, listener, trial };
+}
+
+test("Delete wins over an HTTP reconcile paused while obtaining kept-plan resume status", { timeout: 10_000 }, async (t) => {
+  const { trialDir, clientId, post, request, resume } = await pausedResumeRoute(t);
+  const deletionMarked = Promise.withResolvers();
+  const rename = fs.rename.bind(fs);
+  t.mock.method(fs, "rename", async (from, to) => {
+    await rename(from, to);
+    if (to === path.join(trialDir, "case-deletion-generations.json")) deletionMarked.resolve();
+  });
+  const deleteRequest = post("/v1/case/delete", { confirmation: "DELETE" });
+  void deleteRequest.catch(() => {});
+  try { await Promise.race([deletionMarked.promise, deleteRequest.then(() => assert.fail("Delete did not mark the case"))]); }
+  finally { resume.resolve(); }
+  const reply = await request;
+  assert.equal(reply.status, 409);
+  assert.deepEqual(await reply.json(), { code: "RUNNER_JOURNAL_CASE_DELETED", error: "This case was deleted meanwhile: nothing more of it is written." });
+  const deleted = await deleteRequest;
+  assert.equal(deleted.status, 200);
+  assert.equal((await deleted.json()).caseId, clientId);
+});
+
+test("a changed durable deletion generation fences HTTP reconcile even when no local Delete was marked", { timeout: 10_000 }, async (t) => {
+  const { trialDir, clientId, request, resume } = await pausedResumeRoute(t);
+  const other = createJournalAccess({ trialDir });
+  try {
+    const generation = await other.beginDeletion(clientId);
+    await other.finishDeletion(clientId, generation, (retire) => retire());
+  } finally { resume.resolve(); }
+  const reply = await request;
+  assert.equal(reply.status, 409);
+  assert.deepEqual(await reply.json(), { code: "RUNNER_JOURNAL_CASE_DELETED", error: "This case was deleted meanwhile: nothing more of it is written." });
+});
+
+test("HTTP reconcile rechecks the local Delete mark after reading its durable fence under lock", { timeout: 10_000 }, async (t) => {
+  const { trialDir, clientId, request, resume, trial } = await pausedResumeRoute(t);
+  const opening = Promise.withResolvers(), release = Promise.withResolvers();
+  const open = fs.open.bind(fs);
+  const generationFile = path.join(trialDir, "case-deletion-generations.json");
+  let held = false;
+  const openMock = t.mock.method(fs, "open", async (file, ...args) => {
+    if (file === generationFile && !held) {
+      held = true;
+      opening.resolve();
+      await release.promise;
+    }
+    return open(file, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { release.resolve(); openMock.mock.restore(); syncBuiltinESMExports(); });
+  resume.resolve();
+  await Promise.race([opening.promise, request.then(() => assert.fail("publication did not read the durable fence"))]);
+  const deletion = trial.controller.deleteCase({ caseId: clientId });
+  void deletion.catch(() => {});
+  try {
+    assert.equal(trial.journalSteps.deleting(clientId), true, "Delete marked the case before waiting for the folder lock");
+  } finally { release.resolve(); }
+  const reply = await request;
+  const payload = await reply.json();
+  assert.equal((await deletion).case_file_removed, true);
+  assert.equal(reply.status, 409);
+  assert.deepEqual(payload, { code: "RUNNER_JOURNAL_CASE_DELETED", error: "This case was deleted meanwhile: nothing more of it is written." });
+});
+
+test("loopback shutdown waits through kept-plan resume and publication of the real HTTP reconcile response", { timeout: 10_000 }, async (t) => {
+  const { trial, listener, clientId, request, resume } = await pausedResumeRoute(t);
+  const reply = request.then(async (response) => [response.status, await response.json()]);
+  void reply.catch(() => {});
+  const shutdown = listener.close();
+  let drained = false;
+  void trial.controller.shutdown().then(() => { drained = true; }, () => { drained = true; });
+  try {
+    await setImmediate();
+    assert.equal(drained, false, "the admitted HTTP response still has its original work entry");
+  } finally { resume.resolve(); }
+  const [status, payload] = await reply;
+  assert.equal(status, 200);
+  assert.equal(payload.caseId, clientId);
+  assert.deepEqual(payload.turns.map((turn) => turn.answer), ["Invented private reply."]);
+  assert.equal(payload.resume.hasConversation, true);
+  await shutdown;
 });
 
 test("the CLI exits nonzero if shutdown times out waiting for reconcile", { timeout: 15_000 }, async (t) => {

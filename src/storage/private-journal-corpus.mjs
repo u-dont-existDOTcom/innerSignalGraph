@@ -56,13 +56,17 @@ async function durableWrite(file, value, { signal, commit, verify }) {
   }
 }
 
-async function readRegularJson(file) {
-  const handle = await fs.open(file, "r");
+async function readRegularJson(file, { openWithin } = {}) {
+  let handle;
   try {
+    const openFile = async () => { handle = await fs.open(file, "r"); };
+    // Keep the handle even if releasing the open's lock fails. Read and
+    // verify that same inode after the ticket lock has been released.
+    await (openWithin ? openWithin(openFile) : openFile());
     const info = await handle.stat();
     if (!info.isFile()) throw new ValidationError("Journal object storage entry is not a regular file.");
     return JSON.parse(await handle.readFile("utf8"));
-  } finally { await handle.close(); }
+  } finally { await handle?.close(); }
 }
 
 // Where one case's journal corpus keeps its objects: a folder named from the case id and the corpus id together, so no other case
@@ -140,10 +144,10 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     } finally { plaintext.fill(0); }
   };
 
-  const readObject = async ({ objectId, objectVersion = 1, chunkIndex = 0 }) => {
+  const readObject = async ({ objectId, objectVersion = 1, chunkIndex = 0 }, options) => {
     ensureOpen();
     const identity = expected({ objectId, objectVersion, chunkIndex });
-    return decryptJournalObject({ envelope: await readRegularJson(objectFile(identity)), corpusKey: key, expected: identity });
+    return decryptJournalObject({ envelope: await readRegularJson(objectFile(identity), options), corpusKey: key, expected: identity });
   };
 
   const writeChunkedOriginalStream = async ({ objectId, objectVersion = 1, chunks, check = () => {}, signal, commit }) => {
@@ -191,13 +195,12 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     } finally { pending.fill(0); }
   };
 
-  async function* iterateOriginal(manifest, { beforeRead } = {}) {
+  async function* iterateOriginal(manifest, options) {
     ensureOpen();
     const sourceDigest = createHash("sha256");
     let byteLength = 0;
     for (const ref of manifest.chunks) {
-      if (beforeRead) await beforeRead();
-      const chunk = await readObject({ objectId: manifest.object_id, objectVersion: manifest.object_version, chunkIndex: ref.chunk_index });
+      const chunk = await readObject({ objectId: manifest.object_id, objectVersion: manifest.object_version, chunkIndex: ref.chunk_index }, options);
       try {
         if (chunk.byteLength !== ref.byte_length || digest(chunk) !== ref.sha256) throw new ValidationError("Journal original chunk integrity failed.");
         sourceDigest.update(chunk);
@@ -223,8 +226,8 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
         return await writeObject({ objectId, objectVersion, plaintextBytes: plaintext, signal, commit });
       } finally { plaintext?.fill(0); }
     },
-    async readJsonObject({ objectId, objectVersion = 1 }) {
-      const plaintext = await readObject({ objectId, objectVersion });
+    async readJsonObject({ objectId, objectVersion = 1 }, options) {
+      const plaintext = await readObject({ objectId, objectVersion }, options);
       try { return JSON.parse(plaintext.toString("utf8")); }
       catch { throw new ValidationError("Journal JSON object is unreadable.", { code: "JOURNAL_JSON_INVALID" }); }
       finally { plaintext.fill(0); }

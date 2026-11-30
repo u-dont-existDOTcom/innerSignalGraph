@@ -1,16 +1,13 @@
 import fs from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { manageSubprocess, subprocessSignal } from "../../core/subprocess.mjs";
 import { ValidationError } from "../../core/errors.mjs";
 import { JOURNAL_GRAPH_CONTRACT } from "../contracts.mjs";
+import { runSandboxedParser } from "./sandbox.mjs";
 
 const parserDirectory = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(parserDirectory, "../../..");
-const childModule = path.join(parserDirectory, "parser-child.mjs");
-const networkGuard = path.join(parserDirectory, "network-guard.mjs");
 const defaults = JOURNAL_GRAPH_CONTRACT.source_defaults;
 const pdfjsPackage = JSON.parse(readFileSync(path.join(projectRoot, "node_modules/pdfjs-dist/package.json"), "utf8"));
 const SUPPORTED = Object.freeze({
@@ -52,7 +49,8 @@ export async function parseSourceFile({
   imageLimit = 100_000,
   representationByteLimit = defaults.file_max_bytes * 2,
   memoryLimitMb = 512,
-  signal
+  signal,
+  commitHandoff
 } = {}) {
   invariant((inputPath === null) !== (inputBytes === null), "SOURCE_INPUT_INVALID");
   if (inputBytes === null) invariant(typeof inputPath === "string" && path.isAbsolute(inputPath), "SOURCE_PATH_MUST_BE_ABSOLUTE");
@@ -67,53 +65,15 @@ export async function parseSourceFile({
     if (information.size > byteLimit) throw new ValidationError("SOURCE_BYTE_LIMIT_EXCEEDED", { code: "SOURCE_BYTE_LIMIT_EXCEEDED" });
   } else if (inputBytes.byteLength > byteLimit) throw new ValidationError("SOURCE_BYTE_LIMIT_EXCEEDED", { code: "SOURCE_BYTE_LIMIT_EXCEEDED" });
 
-  signal = subprocessSignal(signal);
-  signal?.throwIfAborted();
   const adapter = { pdf: "pdfjs-adapter.mjs", docx: "docx-adapter.mjs", text: "text-adapter.mjs" }[format];
-  const readPaths = [childModule, networkGuard, path.join(parserDirectory, adapter)];
+  const readPaths = [path.join(parserDirectory, adapter)];
   if (format === "docx") readPaths.push(path.join(projectRoot, "src/core/zip.mjs"));
   if (format === "pdf") readPaths.push(path.join(projectRoot, "node_modules"));
   if (inputPath !== null) readPaths.push(inputPath);
-  const child = fork(childModule, [], {
-    execPath: process.execPath,
-    execArgv: [
-      `--max-old-space-size=${memoryLimitMb}`,
-      "--permission",
-      ...readPaths.map((file) => `--allow-fs-read=${file}`)
-    ],
-    cwd: projectRoot,
-    detached: process.platform !== "win32",
-    env: { NODE_NO_WARNINGS: "1" },
-    stdio: ["ignore", "ignore", "ignore", "ipc"],
-    serialization: "advanced"
+  const parsed = await runSandboxedParser({
+    input: { inputPath, inputBytes, format, byteLimit, pageLimit, imageLimit, representationByteLimit },
+    readPaths, timeoutMs, memoryLimitMb, signal, commitHandoff
   });
-  let message;
-  let timer, exitTimer;
-  const { result, settle, kill } = manageSubprocess(child, { signal, onFinish: () => {
-    clearTimeout(timer);
-    clearTimeout(exitTimer);
-  } });
-  const failure = (code, details) => new ValidationError(code, { code, details });
-  const fail = (code, details, force = false) => {
-    void settle(failure(code, details), { failed: true, force });
-  };
-  timer = setTimeout(() => fail("PARSER_TIMEOUT_EXCEEDED", undefined, true), timeoutMs);
-  child.on("error", () => fail("PARSER_PROCESS_FAILED", undefined, true));
-  child.once("close", (code, exitSignal) => {
-    if (!message) fail("PARSER_PROCESS_FAILED", { code, signal: exitSignal });
-    else if (!message.ok) fail(typeof message.error?.code === "string" ? message.error.code : "PARSER_FAILED");
-    else void settle(message.result);
-  });
-  child.once("message", (reply) => {
-    message = reply;
-    // A healthy parser disconnects and exits on its own. Keep the deadline
-    // and the abort listener until it exits even if it has already replied.
-    exitTimer = setTimeout(kill, 100);
-  });
-  child.send({ inputPath, inputBytes, format, byteLimit, pageLimit, imageLimit, representationByteLimit }, (error) => {
-    if (error && !signal?.aborted) fail("PARSER_PROCESS_FAILED", undefined, true);
-  });
-  const parsed = await result;
   return Object.freeze({
     ...parsed,
     parser: {

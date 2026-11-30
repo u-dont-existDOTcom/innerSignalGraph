@@ -185,13 +185,13 @@ const NOT_A_FILE = new Set(["ELOOP", "ENXIO", "ERR_NOT_REGULAR_FILE"]);
 
 // A private file of the trial folder: a regular file only you can read (mode 0600), never a link. Its text, or null when missing. It is
 // opened once, without following a link or waiting on a pipe, and checked and read through that one handle.
-export async function readPrivateFile(file, name) {
+export async function readPrivateFile(file, name, options) {
   try {
     return await withOpenedRegularFile(file, async (handle, info) => {
       if ((info.mode & 0o077) !== 0) invalid(`${name} can be read by others (it must be mode 0600).`);
       if (typeof process.getuid === "function" && info.uid !== process.getuid()) invalid(`${name} belongs to another user.`);
       return handle.readFile("utf8");
-    });
+    }, options);
   } catch (error) {
     if (error?.code === "ENOENT") return null;
     if (NOT_A_FILE.has(error?.code)) invalid(`${name} must be a file, not a link or a folder.`);

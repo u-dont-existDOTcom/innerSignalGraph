@@ -35,9 +35,11 @@ const parserSource = journalImportSource + "parsers/";
 const benchmarkScripts = ["scripts/journal-capacity.mjs", "scripts/journal-quote-benchmark.mjs", "scripts/journal-varied-capacity.mjs"];
 const readerWriterImports = {
   [journalImportSource + "journal-copy.mjs"]: {
-    symbols: ["exportJournalCopy", "importJournalCopy", "journalCopyCorpusId", "journalCopySourceDigest", "openJournalCopy",
-      "parseSealedJournalCopy", "readJournalUploadBase", "readSealedJournalCopy", "sealJournalCopy", "writeSealedJournalCopy"],
+    symbols: ["decryptJournalCopy", "dryRunJournalCopy", "exportJournalCopy", "importJournalCopy", "journalCopyCorpusId",
+      "journalCopySourceDigest", "openJournalCopy", "parseJournalCopyPlaintext", "parseSealedJournalCopy", "preflightServerJournalCopy",
+      "readJournalUploadBase", "readSealedJournalCopy", "sealJournalCopy", "writeSealedJournalCopy"],
     allow: {
+      [parserSource + "parser-child.mjs"]: ["dryRunJournalCopy", "parseJournalCopyPlaintext"],
       "src/cli/journal-import.mjs": ["exportJournalCopy", "writeSealedJournalCopy"],
       "src/runner-trial/journal-server-copy.mjs": ["journalCopyCorpusId"]
     }
@@ -46,7 +48,15 @@ const readerWriterImports = {
     symbols: ["parseSourceFile"],
     allow: { [journalImportSource + "private-runtime.mjs"]: ["parseSourceFile"] }
   },
-  [parserSource + "parser-child.mjs"]: { symbols: ["*"], allow: { [parserSource + "index.mjs"]: ["*"] } },
+  [parserSource + "parser-child.mjs"]: { symbols: ["*"], allow: { [parserSource + "sandbox.mjs"]: ["*"] } },
+  [parserSource + "sandbox.mjs"]: {
+    symbols: ["runSandboxedParser"],
+    allow: { [parserSource + "index.mjs"]: ["runSandboxedParser"], [parserSource + "sealed-copy-preflight.mjs"]: ["runSandboxedParser"] }
+  },
+  [parserSource + "sealed-copy-preflight.mjs"]: {
+    symbols: ["runSealedCopyPreflight"],
+    allow: { [journalImportSource + "journal-copy.mjs"]: ["runSealedCopyPreflight"] }
+  },
   [parserSource + "docx-adapter.mjs"]: { symbols: ["*"], allow: { [parserSource + "parser-child.mjs"]: ["parseDocxFile"] } },
   [parserSource + "pdfjs-adapter.mjs"]: { symbols: ["*"], allow: { [parserSource + "parser-child.mjs"]: ["parsePdfFile"] } },
   [parserSource + "text-adapter.mjs"]: { symbols: ["*"], allow: { [parserSource + "parser-child.mjs"]: ["parseUtf8File"] } },
@@ -100,6 +110,7 @@ const readerWriterImports = {
     symbols: ["decryptJournalObject", "encryptJournalObject"],
     allow: { "src/storage/private-journal-corpus.mjs": ["decryptJournalObject", "encryptJournalObject"] }
   },
+  "src/storage/private-case-store.mjs": { symbols: ["withPrivateCaseReadGuard"] },
   "src/runner-trial/clients.mjs": {
     symbols: ["addQuestionsHeldBack", "forgetClientCopy", "readColdTestAttempt", "readColdTestMarker", "readColdTestReceipt",
       "readPrivateFile", "readQuestionsHeldBack", "readReadingHeldBack", "removeClientJournalFolder", "removeColdTestReceipts",

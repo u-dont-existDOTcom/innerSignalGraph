@@ -142,21 +142,28 @@ See sections 4.2, 4.3 and 4.10 of the [journal design](superpowers/specs/2026-11
   `stopForDeletion`). A failed stop or deletion keeps the case closed to new work across restart. Retry Delete to finish clearing
   the vault and journal data. Delete keeps both consent records.
 
-**Add journal** previews one PDF, UTF-8 text or Markdown, or Word file of up to 64 MB under version 2 consent. The filename stays in
-the browser. The preview shows counts and dates and stays in memory for up to 15 minutes. Cancel clears the details from the page
-immediately and asks the runner to drop the preview. Journal consent withdrawal, Delete and restart also drop it. An open panel
-checks its status on focus and periodically, so a withdrawal in a terminal also clears it. The People tab and upload routes make
-no model calls. A `.sealed.json` server copy uses the same button under either standing consent version and goes into the encrypted
-vault after the import checks. If you cancel an in-progress upload, its response tells you whether it stopped or had already kept the
-copy. **Key for a copy from the server** shows the public key for the export while that client's consent stands. A later pull
-request adds whole-journal reading, copying a file into the vault and using your own journal. See
-`src/runner-trial/journal-previews.mjs` and `tests/runner-journal-upload.test.mjs`.
+**Add journal** opens a file picker for one PDF, UTF-8 text or Markdown, or Word file of up to 64 MB under version 2 consent. The
+filename stays in the browser. The preview shows counts and dates, and the runner keeps it in memory for up to 15 minutes. Cancel
+clears the details from the page immediately and asks the runner to drop the preview. Withdrawal, Delete and shutdown also drop it.
+An open page checks the preview on focus and about every two seconds, clearing it if the check fails or times out. The People tab
+and upload routes make no model calls.
+
+A `.sealed.json` server copy uses the same picker under either standing consent version. A local sandboxed process validates it
+before the runner starts writing the copy to the encrypted vault. **Key for a copy from the server** shows the public key for the
+export while that client's consent stands. During an upload, Cancel gives the stop request and any retries together up to three
+seconds. The upload's own response can still report
+that it stopped or that the copy was already kept. If the stop request times out, the page leaves the upload open and you can retry
+Cancel. Whole-journal reading, copying a file into the vault and using your own journal come in a later pull request.
+
+**Restart** and **Stop** on the page report busy while a reply, reconcile, deletion or sealed-copy import runs. On shutdown the runner
+drops previews, stops journal workers and waits for admitted replies, reconciles, Deletes and trial-folder locks to finish. The
+launcher reports a shutdown that runs out of time or leaves a folder lock behind.
 
 A change to the list waits up to ten seconds for the trial folder's lock. The page rejects a confirmation if the consent has changed
-since the question was shown. The page accepts a withdrawal from a stale view, even during an upload. Shutdown lets accepted People writes finish and release the lock. The routes use the Run log's
+since the question was shown. The page accepts a withdrawal from a stale view, even during an upload. The routes use the Run log's
 owner-page checks and are available only with the trial on. `GET /v1/runner/people` reads the list. `POST /v1/runner/people/add` and
 `POST /v1/runner/consent` read JSON objects of up to 1 KiB. The Journal-tab wording is shown and recorded as in the original draft
-pull request #256 and awaits the owner's approval. See `tests/runner-journal-steps.test.mjs`.
+pull request #256 and awaits the owner's approval. See `tests/runner-journal-steps.test.mjs` and `tests/runner-journal-upload.test.mjs`.
 
 ## A client's journal
 
