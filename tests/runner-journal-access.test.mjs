@@ -110,7 +110,10 @@ const readerWriterImports = {
     symbols: ["decryptJournalObject", "encryptJournalObject"],
     allow: { "src/storage/private-journal-corpus.mjs": ["decryptJournalObject", "encryptJournalObject"] }
   },
-  "src/storage/private-case-store.mjs": { symbols: ["withPrivateCaseReadGuard"] },
+  "src/storage/private-case-store.mjs": {
+    symbols: ["withPrivateCaseReadGuard", "withoutPrivateCaseReadGuard"],
+    allow: { "src/runner-trial/runtime.mjs": ["withoutPrivateCaseReadGuard"] }
+  },
   "src/runner-trial/clients.mjs": {
     symbols: ["addQuestionsHeldBack", "forgetClientCopy", "readColdTestAttempt", "readColdTestMarker", "readColdTestReceipt",
       "readPrivateFile", "readQuestionsHeldBack", "readReadingHeldBack", "removeClientJournalFolder", "removeColdTestReceipts",

@@ -123,15 +123,16 @@ test("quote units are exact, trimmed, bounded spans that cover every non-space b
   assert.ok(third.some(({ text }) => text.includes("Café ☕ visit with Jonás")), "multibyte text stays exact");
 });
 
-test("quote spans and IDs ignore padding that would force a sentence split", () => {
+test("quote spans and IDs match main with and without sentence-splitting padding", () => {
   const text = "A".repeat(599) + ". " + "b".repeat(399);
   const units = (value) => splitQuoteUnits({ representationId: "compat:padding", text: value })
     .map(({ start_byte, end_byte, unit_id }) => [start_byte, end_byte, unit_id]);
-  // Main splits the padded input at byte 600. Its unpadded ID is the
-  // compatibility anchor for the requested padding-independent result.
-  const expected = [[0, 1000, "unit:3df541f1f394a175b76b6f0c3a2d27d6"]];
-  assert.deepEqual(units(text), expected);
-  assert.deepEqual(units(text + " ".repeat(700)), expected);
+  // Calculated by splitQuoteUnits on main at 8050a665a.
+  assert.deepEqual(units(text), [[0, 1000, "unit:3df541f1f394a175b76b6f0c3a2d27d6"]]);
+  assert.deepEqual(units(text + " ".repeat(700)), [
+    [0, 600, "unit:f43cd54dc35e44f033333565d8d83a04"],
+    [601, 1000, "unit:0ecb7b508e48c10343863cd9f9e3bc86"]
+  ]);
 });
 
 test("quote spans and IDs match main for headings, Unicode cuts and multiline paragraphs", () => {

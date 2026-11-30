@@ -114,7 +114,11 @@ export async function listenInnerSignalLoopback({
     ipv4Url: `http://127.0.0.1:${actualPort}`,
     ipv6Available: Boolean(ipv6),
     servers: [ipv4, ...(ipv6 ? [ipv6] : [])],
-    close() {
+    async close() {
+      if (config.runnerTrialEnabled !== true) {
+        await Promise.all([closeServer(ipv4), closeServer(ipv6)]);
+        return;
+      }
       closing ??= withinRunnerShutdownDeadline((async () => {
         // Stop accepting connections and let both listeners finish active HTTP
         // requests, including ones the runner's work barriers don't own.

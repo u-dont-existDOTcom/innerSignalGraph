@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
-import { withPrivateCaseWriteGuard } from "../storage/private-case-store.mjs";
+import { withoutPrivateCaseReadGuard, withPrivateCaseWriteGuard } from "../storage/private-case-store.mjs";
 import { diffCaseStates, mergeRuntimeSnapshotIntoCaseState } from "../case-state/longitudinal-state.mjs";
 import { buildTrajectoryDigest } from "../case-state/trajectory-digest.mjs";
 import {
@@ -230,6 +230,14 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     const admission = replyConsent.getStore();
     if (admission?.caseId === caseId) admission.checkDeletion?.();
   };
+
+  async function admitReplyConsent(caseId, checkDeletion) {
+    if (!journalGate) return null;
+    return journalGate.admit(caseId, { optional: true, changed: gateClosed, checkDeletion }).catch((error) => {
+      if (["RUNNER_JOURNAL_CASE_DELETING", "RUNNER_DELETION_GENERATIONS_INVALID"].includes(error?.code)) throw error;
+      return null;
+    });
+  }
 
   async function commitReply(caseId, operation, usesJournal = false, { binding, authContext } = {}) {
     checkReplyDeletion(caseId);
@@ -491,7 +499,10 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
   async function fallbackLine(caseId, runtimeTurnId, authContext) {
     const turn = (await readRecord(caseId, authContext))?.runtime_turns?.find((entry) => entry.id === runtimeTurnId);
     if (!turn || isFinishedRuntimeTurn(turn) || showsNumber(turn)) return;
-    const stored = await source("recordRunnerEmergencyLine", [caseId, runtimeTurnId, { reason: FALLBACK_LINE_REASON }], authContext);
+    // The fixed line's mutation keeps the Delete write check. Its internal
+    // read cannot wait for the folder lock while holding the vault queue.
+    const stored = await withoutPrivateCaseReadGuard(() =>
+      source("recordRunnerEmergencyLine", [caseId, runtimeTurnId, { reason: FALLBACK_LINE_REASON }], authContext));
     // Sent to the page only when this write put the line in (not when another path had just put it in): the store answers.
     if (stored?.inserted !== true) return;
     emit(caseId, runtimeTurnId, { type: "emergency_line", reason: FALLBACK_LINE_REASON });
@@ -1108,30 +1119,34 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     checkReplyDeletion,
     checkStoredReplyConsent,
 
-    publishReply(input) {
-      return publishGated({ ...input, delivering: true, refuse: () => { throw gateClosed(); } });
+    publishReply({ caseId, runtimeTurn, record, authContext, publish }) {
+      return publishGated({
+        caseId, authContext, publish, refuse: () => { throw gateClosed(); },
+        verify: () => checkStoredReplyConsent(caseId, runtimeTurn, { record, required: runtimeTurn.state === "DELIVERED", authContext })
+      });
     },
 
-    async reconciledTurns({ caseId, turns, recovered, record, authContext }) {
-      // A recovery can commit a draft while consent stands and then pause while
-      // the page checks whether to offer a kept plan. Recheck before first send.
-      // Already-delivered transcript remains available through reconciliation.
-      if (!recovered.length || !caseReadJournal(record)) return turns;
-      const withheld = new Set();
-      for (const turn of recovered) {
-        try { await checkStoredReplyConsent(caseId, turn, { record, required: true, authContext }); }
-        catch { withheld.add(turn.exchange_id); }
-      }
-      return turns.filter((turn) => !withheld.has(turn.exchangeId));
+    async reconciledTurns({ caseId, turns, recovered, protectedTurns, record, authContext }) {
+      // Delivery already in the transcript is available on reload. A newly
+      // finished turn or a provisional reply still needs its publication check.
+      if (!protectedTurns.length || !caseReadJournal(record)) return turns;
+      return publishGated({
+        caseId, authContext, refuse: () => { throw gateClosed(); },
+        publish: async () => {
+          for (const turn of protectedTurns) {
+            await checkStoredReplyConsent(caseId, turn, { record, required: recovered.has(turn.id), authContext });
+          }
+          return turns;
+        }
+      });
     },
 
-    async withReplyConsent(caseId, operation, checkDeletion) {
-      // Capture the admission before queueing. A closed consent is also a
-      // decision for this invocation, even if consent is confirmed while queued.
-      const ticket = journalGate ? await journalGate.admit(caseId, { optional: true, changed: gateClosed, checkDeletion }).catch((error) => {
-        if (["RUNNER_JOURNAL_CASE_DELETING", "RUNNER_DELETION_GENERATIONS_INVALID"].includes(error?.code)) throw error;
-        return null;
-      }) : null;
+    admitReplyConsent,
+
+    async withReplyConsent(caseId, operation, checkDeletion, admittedTicket) {
+      // A null ticket is also a decision. Only callers without a page admission
+      // take a ticket here, before they wait in the case queue.
+      const ticket = admittedTicket === undefined ? await admitReplyConsent(caseId, checkDeletion) : admittedTicket;
       checkDeletion?.();
       return replyConsent.run({ caseId, ticket, checkDeletion }, () =>
         checkDeletion ? withPrivateCaseWriteGuard(caseId, checkDeletion, operation) : operation());
@@ -1238,7 +1253,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
   }
 
   // The check, storage commit and publication are serialized with withdrawal.
-  async function publishGated({ caseId, runtimeTurn, record, authContext, publish, refuse, delivering = false }) {
+  async function publishGated({ caseId, authContext, publish, refuse, verify }) {
     const used = await journalUsed(caseId, null, authContext);
     checkReplyDeletion(caseId);
     if (!used) return publish();
@@ -1247,7 +1262,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     let publishing = false;
     try {
       return await ticket.commit(async () => {
-        const binding = delivering ? await checkStoredReplyConsent(caseId, runtimeTurn, { record, required: true, authContext }) : null;
+        const binding = await verify?.();
         if (!binding && !await journalGate.openNow({ caseId, authContext, ticket })) throw gateClosed();
         checkReplyDeletion(caseId);
         publishing = true;
@@ -1268,7 +1283,8 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     if (!turn || isFinishedRuntimeTurn(turn)) return;
     if (caseReadJournal(record)) journalCases.add(caseId);
     await publishGated({
-      caseId, runtimeTurn: turn, record, authContext, delivering: true,
+      caseId, authContext,
+      verify: () => checkStoredReplyConsent(caseId, turn, { record, required: true, authContext }),
       publish: async () => {
         try {
           await source("deliverPrivateRuntimeCandidate", [caseId, turn.id, { candidateId: turn.current_candidate_id, assistantTurnId, eventId }], authContext);

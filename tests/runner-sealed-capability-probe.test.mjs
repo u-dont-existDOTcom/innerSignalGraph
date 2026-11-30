@@ -7,10 +7,25 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { createSubprocessRegistry } from "../src/core/subprocess.mjs";
+import { createSubprocessRegistry, manageSubprocess } from "../src/core/subprocess.mjs";
 import { TRIAL_FOLDER_LOCK_FILE, withTrialFolderLock } from "../src/runner-trial/folder-lock.mjs";
 import { SealedClaudeWorker } from "../src/runner-trial/sealed-claude.mjs";
 import { SealedCodexWorker } from "../src/runner-trial/sealed-codex.mjs";
+
+test("an unscoped subprocess settles on ordinary close without probing or killing a surviving group", async (t) => {
+  const calls = [];
+  const realKill = process.kill;
+  const child = { pid: 2_143_921_259, exitCode: 0, signalCode: null, kill: () => assert.fail("the closed child was killed") };
+  t.mock.method(process, "kill", (pid, signal) => {
+    if (pid !== -child.pid) return realKill(pid, signal);
+    calls.push(signal);
+    if (signal === 0 && calls.includes("SIGKILL")) throw Object.assign(new Error("Invented gone group"), { code: "ESRCH" });
+  });
+  const { result, settle } = manageSubprocess(child);
+  await settle("ordinary close");
+  assert.equal(await result, "ordinary close");
+  assert.deepEqual(calls, []);
+});
 
 const WORKERS = [
   {

@@ -348,23 +348,23 @@ test("loopback shutdown waits through kept-plan resume and publication of the re
   await shutdown;
 });
 
-for (const timesOut of [false, true]) {
-  test(`loopback shutdown ${timesOut ? "fails at its deadline" : "waits"} during a supervisor draft submission`, { timeout: 10_000 }, async (t) => {
+for (const [runnerTrialEnabled, timesOut] of [[true, false], [true, true], [false, false]]) {
+  test(`loopback shutdown ${timesOut ? "fails at its deadline" : "waits"} during a supervisor draft submission with the trial ${runnerTrialEnabled ? "on" : "off"}`, { timeout: 10_000 }, async (t) => {
     const trialDir = await trialFolder(t);
     const { caseId } = await prepareTrialFolder({ home: trialDir, provider: "codex" });
     const started = Promise.withResolvers(), resume = Promise.withResolvers();
-    const config = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: true,
+    const config = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled,
       runnerTrialCaseId: caseId, runnerTrialDir: trialDir });
-    const trial = createRunnerTrialController({ config, privateCaseSource: { async loadPrivateRuntimeCase() { return null; } },
-      workerFor() { return assert.fail("no worker needed for the shutdown fixture"); } });
+    const trial = runnerTrialEnabled ? createRunnerTrialController({ config, privateCaseSource: { async loadPrivateRuntimeCase() { return null; } },
+      workerFor() { return assert.fail("no worker needed for the shutdown fixture"); } }) : null;
     const listener = await listenInnerSignalLoopback({ config, providers: createProviders(config), port: 0,
-      privateTherapyController: trial.controller, runnerTrialEvents: trial.events,
+      privateTherapyController: trial?.controller, runnerTrialEvents: trial?.events,
       privateSupervisorService: { async submitCandidateForReview() {
         started.resolve();
         await resume.promise;
         return { receipt: "Invented supervisor draft completed." };
       } } });
-    if (timesOut) {
+    if (timesOut || !runnerTrialEnabled) {
       const schedule = globalThis.setTimeout;
       t.mock.method(globalThis, "setTimeout", (operation, delay, ...args) =>
         schedule(operation, delay === RUNNER_SHUTDOWN_WAIT_MS ? 100 : delay, ...args));
@@ -382,9 +382,14 @@ for (const timesOut of [false, true]) {
     try {
       if (timesOut) await assert.rejects(closed, { code: "RUNNER_JOURNAL_SHUTDOWN_INCOMPLETE" });
       else {
-        await trial.controller.shutdown();
-        await setImmediate();
-        await setImmediate();
+        if (runnerTrialEnabled) {
+          await trial.controller.shutdown();
+          await setImmediate();
+          await setImmediate();
+        } else {
+          // Hold the submission beyond the compressed runner deadline.
+          await new Promise((resolve) => setTimeout(resolve, 175));
+        }
         assert.equal(settled, false, "runner work finishing does not close the supervisor connection");
       }
     } finally { resume.resolve(); }

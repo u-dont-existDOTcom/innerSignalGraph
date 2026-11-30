@@ -161,13 +161,20 @@ During an upload, Cancel gives the stop request and any retries together up to t
 report that it stopped or that the copy was already kept. If the stop request times out, the page leaves the upload open and you
 can retry Cancel. Whole-journal reading, copying a file into the vault and using your own journal come in a later pull request.
 
-For a case that has read its journal, the first HTTP write of an ordinary reply checks the original ticket under the trial-folder
-lock. A stale ticket yields a fixed error without reply text. Reconcile also checks Delete before opening the case for kept-plan
-status and before returning the transcript. A response that already started can finish arriving.
+The page takes the client's original consent ticket and Delete generation together. If the case has read its journal, the
+first reply write checks that ticket under the trial-folder lock for delivered and unanswered turns. Reconcile checks it before
+showing a newly finished turn or provisional text and checks Delete before opening the case for kept-plan status. A stale
+ticket gives a fixed error without reply or provisional text. Earlier delivered replies can still appear on reload. A response
+that already started can finish arriving.
 
-**Restart** and **Stop** on the page report busy while a reply, reconcile, deletion or sealed-copy import runs. On shutdown the
-runner drops previews, stops journal workers and waits for admitted runner work, trial-folder locks and active HTTP requests,
-including supervisor drafts. The launcher reports a shutdown that runs out of time or leaves a folder lock behind.
+A stopped sealed import can reopen the vault under its cleanup grant to inspect and discard its own unnamed copy. Delete waits
+for this rollback. The timed emergency line's fixed-text write keeps its local Delete check and avoids taking the read fence
+inside the vault queue. The existing supervisor and generic case route limits are listed in design section 12.
+
+**Restart** and **Stop** on the page report busy while a reply, reconcile, deletion or sealed-copy import runs. With the trial on,
+shutdown drops previews, stops journal workers and waits up to 15 seconds for admitted work, trial-folder locks and active HTTP
+requests, including supervisor drafts. The launcher reports an incomplete shutdown or a folder lock left behind. With the
+trial off, the listeners wait normally for active HTTP requests to finish.
 
 A change to the list waits up to ten seconds for the trial folder's lock. The page rejects a confirmation if the consent has changed
 since the question was shown. The page accepts a withdrawal from a stale view, even during an upload. The routes use the Run log's

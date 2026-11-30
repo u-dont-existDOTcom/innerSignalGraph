@@ -164,7 +164,7 @@ export function createPrivateTherapyTurnController({
   // shows none of them (a reload: the page keeps no transcript) gets every turn of the current conversation instead.
   async function reconcileCase({ caseId, afterExchangeId, currentConversation = false, authContext }) {
     let record = await loadExistingCase(caseId, authContext);
-    if (!record) return { turns: [], recovered: [] };
+    if (!record) return { turns: [], protectedTurns: [] };
     const unfinished = new Set(record.runtime_turns.filter((turn) => !isFinishedRuntimeTurn(turn)).map((turn) => turn.id));
     // The runner trial's kept plan: one past its 30 days is deleted when the page loads, whether or not its switch is on now.
     if (typeof modelRuntime.expireKeptPlans === "function") record = await modelRuntime.expireKeptPlans({ caseId, record, authContext });
@@ -181,7 +181,8 @@ export function createPrivateTherapyTurnController({
       const shownAt = afterExchangeId == null ? -1 : finished.findIndex((turn) => turn.exchange_id === afterExchangeId);
       turns = finished.slice(shownAt + 1).slice(-RECONCILE_TURN_LIMIT);
     }
-    const recovered = turns.filter((turn) => unfinished.has(turn.id) && turn.delivery);
+    const recovered = new Set(turns.filter((turn) => unfinished.has(turn.id) && turn.delivery).map(({ id }) => id));
+    const protectedTurns = turns.filter((turn) => unfinished.has(turn.id) || turn.provisional);
     const visible = turns.map((turn) => Object.freeze({
       exchangeId: turn.exchange_id,
       userMessage: turn.inbound.exact_text,
@@ -191,7 +192,7 @@ export function createPrivateTherapyTurnController({
       provisional: turn.provisional?.exact_text ?? null,
       emergencyLineShown: Boolean(turn.emergency_line_shown_at)
     }));
-    return { turns: visible, recovered, record };
+    return { turns: visible, recovered, protectedTurns, record };
   }
 
   const freezeJournalEvidence = async ({ caseId, runtimeTurn, userInput, authContext }) => {
@@ -714,7 +715,10 @@ export function createPrivateTherapyTurnController({
           durableCaseState: structuredClone(record.case_state),
           caseStateDiff: record.last_state_diff ? structuredClone(record.last_state_diff) : null
         });
-        return publish ? commitPublication(() => publish(result)) : result;
+        if (!publish) return result;
+        return commitPublication(() => modelRuntime.publishReply({
+          caseId, record, runtimeTurn, authContext, publish: () => publish(result)
+        }));
       }
       if (runtimeTurn.state === "DELIVERED") {
         const record = await loadCase(caseId, authContext);
@@ -756,7 +760,7 @@ export function createPrivateTherapyTurnController({
         input?.checkAdmission?.();
         return executeRun(input);
       });
-      return modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, run, input?.checkAdmission) : run();
+      return modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, run, input?.checkAdmission, input?.admittedJournalTicket) : run();
     },
     // Only the runner trial's controller offers these: the turn's authorization, for the page's stream before it listens (it needs
     // no queue: it reads nothing of the case); its page's reconcile and "Delete this case", which wait for the case's queue; and the
@@ -764,19 +768,19 @@ export function createPrivateTherapyTurnController({
     ...(closesTurns ? {
       authorizeTurn,
       inCaseQueue: (caseId, operation) => queued(caseId, operation),
-      async reconcile({ caseId, afterExchangeId = null, currentConversation = false, authContext, checkAdmission, includeResume = false, publish } = {}) {
+      async reconcile({ caseId, afterExchangeId = null, currentConversation = false, authContext, checkAdmission, admittedJournalTicket, includeResume = false, publish } = {}) {
         const reconcile = () => queued(caseId, async () => {
           checkAdmission?.();
-          const { turns, recovered, record } = await reconcileCase({ caseId, afterExchangeId, currentConversation: currentConversation === true, authContext });
+          const { turns, recovered, protectedTurns, record } = await reconcileCase({ caseId, afterExchangeId, currentConversation: currentConversation === true, authContext });
           if (!publish) return turns;
           const resume = includeResume ? await modelRuntime.resumeStatus({ caseId, record: await loadExistingCase(caseId, authContext), authContext }) : null;
           const response = async () => ({
-            turns: modelRuntime.reconciledTurns ? await modelRuntime.reconciledTurns({ caseId, turns, recovered, record, authContext }) : turns,
+            turns: modelRuntime.reconciledTurns ? await modelRuntime.reconciledTurns({ caseId, turns, recovered, protectedTurns, record, authContext }) : turns,
             resume
           });
           return publish(response);
         });
-        return modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, reconcile, checkAdmission) : reconcile();
+        return modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, reconcile, checkAdmission, admittedJournalTicket) : reconcile();
       },
       async deleteCase({ caseId, authContext } = {}) {
         return queued(caseId, () => call("deletePrivateCase", [caseId], authContext));

@@ -84,6 +84,8 @@ function guardInference(t, providers) {
     }
   }
   const { fork, spawn } = childProcess;
+  // JSDOM does not load browser resources. The parent-process probes cover
+  // the listed transports and do not intercept DNS or UDP.
   // The parser starts in a separate process, so these parent-process probes
   // cannot see its transports. The shared guard is exercised inside a child
   // by "the running Word and text children restrict reads, reject

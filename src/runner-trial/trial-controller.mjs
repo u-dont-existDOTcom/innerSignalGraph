@@ -221,8 +221,13 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
       try {
         const request = { ...input, checkAdmission };
         if (publish) {
-          const fence = journalAccess && clientCases.has(input.caseId)
-            ? await journalAccess.admitDeletionFence(input.caseId, checkAdmission) : null;
+          // A withdrawal and reconfirmation cannot interleave between the
+          // deletion generation and the page's original consent ticket.
+          const { fence, admittedJournalTicket } = journalAccess && clientCases.has(input.caseId)
+            ? await journalAccess.lock(async () => ({
+              fence: await journalAccess.admitDeletionFence(input.caseId, checkAdmission),
+              admittedJournalTicket: await runtime.admitReplyConsent(input.caseId, checkAdmission)
+            })) : {};
           const commitPublication = fence?.commit ?? ((send) => {
             const publish = () => { checkAdmission?.(); return send(); };
             return journalAccess ? journalAccess.lock(publish) : publish();
@@ -231,7 +236,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
             scheduleLog();
             return publish(payload);
           };
-          const run = () => operation({ ...request, commitPublication, publish: publishWithLog });
+          const run = () => operation({ ...request, admittedJournalTicket, commitPublication, publish: publishWithLog });
           return await (fence ? fence.readCase(run) : run());
         }
         if (!journalGate && clientCases.has(input.caseId)) await journalAccess?.requireNoPendingDeletion(input.caseId);

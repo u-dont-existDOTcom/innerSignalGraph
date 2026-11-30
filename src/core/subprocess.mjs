@@ -141,7 +141,7 @@ export function manageSubprocess(child, { signal, onFinish = () => {} } = {}) {
   const finish = (value, failed) => {
     settled = true;
     signal?.removeEventListener("abort", cancel);
-    if (gone()) scope?.groups.delete(group);
+    if (scope && gone()) scope.groups.delete(group);
     onFinish();
     (failed ? reject : resolve)(value);
   };
@@ -160,6 +160,10 @@ export function manageSubprocess(child, { signal, onFinish = () => {} } = {}) {
         settlement = { value, failed, deadline: performance.now() + graceMs };
         forceClose();
       }
+      return;
+    }
+    if (!scope && !force) {
+      finish(value, failed);
       return;
     }
     settlement = { value, failed, deadline: performance.now() + graceMs };

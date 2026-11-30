@@ -655,6 +655,10 @@ export function withPrivateCaseReadGuard(caseId, openWithin, operation) {
   return caseReadGuard.run({ caseId, openWithin }, operation);
 }
 
+export function withoutPrivateCaseReadGuard(operation) {
+  return caseReadGuard.run(undefined, operation);
+}
+
 async function durableEncryptedWrite(file, envelope, check) {
   const temporary = `${file}.tmp`;
   const body = Buffer.from(`${JSON.stringify(serializeVaultEnvelope(envelope))}\n`, "utf8");

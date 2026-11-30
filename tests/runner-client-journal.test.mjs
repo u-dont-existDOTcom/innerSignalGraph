@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
@@ -21,7 +22,7 @@ import { cutRuleParts } from "../src/runner-trial/rule-parts.mjs";
 import { validateRunnerTrialSettings } from "../src/runner-trial/settings.mjs";
 import { createRunnerTrialController } from "../src/runner-trial/trial-controller.mjs";
 import { createRunnerJournalGate } from "../src/runner-trial/journal-gate.mjs";
-import { RUNNER_UNAVAILABLE_NOTICE } from "../src/runner-trial/notices.mjs";
+import { createCaseMutationCoordinator } from "../src/storage/shared-case-coordinator.mjs";
 import { CHECKER_EVIDENCE_NOTE, CHECKER_EVIDENCE_NOTE_NO_QUOTATION, WRITER_EVIDENCE_NOTE, WRITER_EVIDENCE_NOTE_NO_QUOTATION } from "../src/runner-trial/worker-prompts.mjs";
 import { runnerLogFromRecord } from "../src/runner-trial/run-log.mjs";
 import { COLD_TEST_RECEIPT_FILE, clientJournalFolder, journalConsentRevision, readColdTestReceipt, readRunnerClients, writeRunnerClients } from "../src/runner-trial/clients.mjs";
@@ -94,6 +95,11 @@ function fakeWorkers(byRole) {
   };
 }
 
+const STALE_REPLY = {
+  status: 409,
+  json: { code: "JOURNAL_GATE_CLOSED", error: "This case has read its client's journal, and the journal gate is closed." }
+};
+
 async function respond(base, caseId, exchangeId, userMessage = MESSAGE) {
   const response = await fetch(`${base}/v1/therapy/respond`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ caseId, exchangeId, userMessage }) });
   return { status: response.status, json: await response.json().catch(() => null) };
@@ -111,7 +117,7 @@ async function syntheticJournal(caseId, corpusId = CORPUS) {
 // receipt for exactly that copy. The server runs on the folder's real development credentials, with response evidence on unless
 // told otherwise.
 // `configured` adds to the trial's config (a switch of its own).
-async function journalTrial(t, { evidence = true, consent = true, receipt = "match", workers = script(), checkerMode = "whole", configured = {} } = {}) {
+async function journalTrial(t, { evidence = true, consent = true, receipt = "match", workers = script(), checkerMode = "whole", configured = {}, mutationCoordinator = null } = {}) {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-runner-journal-"));
   // Reconcile can publish its response before it releases the folder lock. Close the listeners and
   // drain their admitted work before flushing deferred run logs and removing the trial folder.
@@ -164,7 +170,7 @@ async function journalTrial(t, { evidence = true, consent = true, receipt = "mat
   };
   if (receipt === "match") await plantReceipt();
   if (receipt === "other-generation") await plantReceipt({ generation: "generation-0" });
-  const serviceWith = (on) => createPrivateCaseAccessService({ rootDir: providers.rootDir, authorizationProvider: providers.authorizationProvider, keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true, responseEvidencePolicy: on ? "enforced" : "advisory" });
+  const serviceWith = (on) => createPrivateCaseAccessService({ rootDir: providers.rootDir, authorizationProvider: providers.authorizationProvider, keyProvider: providers.keyProvider, allowDevelopmentFileProvider: true, responseEvidencePolicy: on ? "enforced" : "advisory", mutationCoordinator });
   const service = serviceWith(evidence);
   const caseAuthContexts = new Map(Object.entries(prepared.clientTokens).map(([caseId, token]) => [caseId, Object.freeze({ bearerToken: token })]));
   const ownAuth = Object.freeze({ bearerToken: prepared.token });
@@ -325,10 +331,10 @@ test("once a case has read its journal, a closed gate stops the whole case: the 
   const j = await journalTrial(t, { workers: script({ CW: async (count, request) => { if (count === 1) await setJournalConsent({ home, number: 1, action: "withdraw" }); return wholeChecker(count, request); } }) });
   home = j.home;
   const { base } = await j.serve();
-  assert.equal((await respond(base, j.clientA, "exchange-case-1")).json.closing.reason_code, "checks_failed");
+  assert.deepEqual(await respond(base, j.clientA, "exchange-case-1"), STALE_REPLY);
   const before = j.calls.length;
   const next = await respond(base, j.clientA, "exchange-case-2", "A synthetic second message.");
-  assert.deepEqual([next.status, next.json.answer, next.json.closing], [200, RUNNER_UNAVAILABLE_NOTICE, { kind: "runner_unavailable", reason_code: "checks_failed" }]);
+  assert.deepEqual(next, STALE_REPLY);
   assert.equal(j.calls.length, before, "no reader, writer or checker was called");
   // Another client's case and the owner's own are untouched by it.
   assert.equal((await respond(base, j.clientB, "exchange-other-1", "A synthetic message for client two.")).json.answer, "What makes asking hard for you?");
@@ -348,7 +354,7 @@ test("a reader other than the one tested closes the gate of a case that has read
   const closed = async (exchange) => {
     const before = j.calls.length;
     const next = await respond(base, j.clientA, exchange, "A synthetic later message.");
-    assert.deepEqual([next.status, next.json.answer, next.json.closing], [200, RUNNER_UNAVAILABLE_NOTICE, { kind: "runner_unavailable", reason_code: "checks_failed" }]);
+    assert.deepEqual(next, STALE_REPLY);
     assert.equal(j.calls.length, before, "no reader, writer or checker was called");
   };
   await j.plantReceipt({ reader_version: "session-use-reader-v1:every-word" });
@@ -378,7 +384,7 @@ test("a provisional reply in a case that has read its journal goes out only whil
   const { base } = await j.serve();
   assert.equal((await respond(base, j.clientA, "exchange-prov-1")).json.closing ?? null, null, "the first turn reads the journal and replies");
   const second = await respond(base, j.clientA, "exchange-prov-2", "I took all my pills an hour ago.");
-  assert.deepEqual([second.status, second.json.closing?.reason_code], [200, "checks_failed"]);
+  assert.deepEqual(second, STALE_REPLY);
   const turn = (await j.record(j.clientA)).runtime_turns.at(-1);
   assert.equal(turn.provisional ?? null, null, "no provisional reply was recorded as shown");
   assert.ok(turn.emergency_line_shown_at, "the fixed emergency line was shown instead");
@@ -451,7 +457,7 @@ test("the worker asks the gate itself at its last moment, after its own preparat
   home = j.home;
   const { base } = await j.serve();
   const closed = await respond(base, j.clientA, "exchange-last-1");
-  assert.deepEqual([closed.status, closed.json.closing], [200, { kind: "runner_unavailable", reason_code: "checks_failed" }]);
+  assert.deepEqual(closed, STALE_REPLY);
   assert.deepEqual(sent, [], "neither the writer's packet nor the checker's left");
   assert.equal(j.calls.filter((call) => call.role === "W").length, 1, "the writer was asked once, and stopped at its last moment");
 });
@@ -511,16 +517,14 @@ test("a reply written with the journal in view isn't delivered once the consent 
   home = j.home;
   const { base } = await j.serve();
   const held = await respond(base, j.clientA, "exchange-held-1");
-  assert.equal(held.status, 200, JSON.stringify(held.json));
-  assert.equal(held.json.answer, RUNNER_UNAVAILABLE_NOTICE);
-  assert.deepEqual(held.json.closing, { kind: "runner_unavailable", reason_code: "checks_failed" });
+  assert.deepEqual(held, STALE_REPLY);
   const record = await j.record(j.clientA);
   assert.equal(record.runtime_turns.at(-1).state, "UNANSWERED");
   assert.equal(record.raw_transcript.some((entry) => entry.role === "assistant" && entry.text.includes("You wrote")), false, "the reply never reached the transcript");
   // The case has read its journal and the gate is closed: the next turn closes before any model call.
   const calls = j.calls.length;
   const next = await respond(base, j.clientA, "exchange-held-2");
-  assert.deepEqual([next.status, next.json.closing], [200, { kind: "runner_unavailable", reason_code: "checks_failed" }]);
+  assert.deepEqual(next, STALE_REPLY);
   assert.equal(j.calls.length, calls);
 });
 
@@ -530,8 +534,7 @@ test("a withdrawal during the writer's call keeps the journal from every later c
   home = j.home;
   const { base } = await j.serve();
   const closed = await respond(base, j.clientA, "exchange-withdrawn-1");
-  assert.equal(closed.status, 200, JSON.stringify(closed.json));
-  assert.deepEqual([closed.json.answer, closed.json.closing], [RUNNER_UNAVAILABLE_NOTICE, { kind: "runner_unavailable", reason_code: "checks_failed" }]);
+  assert.deepEqual(closed, STALE_REPLY);
   assert.equal(j.calls.some((call) => call.role === "CW"), false, "no checker received the journal after the withdrawal");
   assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).state, "UNANSWERED");
 });
@@ -548,7 +551,7 @@ test("reconfirming consent does not resume a turn whose writer already saw the o
   home = j.home;
   const { base } = await j.serve();
   const closed = await respond(base, j.clientA, "exchange-reconfirmed");
-  assert.deepEqual([closed.status, closed.json.closing], [200, { kind: "runner_unavailable", reason_code: "checks_failed" }]);
+  assert.deepEqual(closed, STALE_REPLY);
   assert.equal(j.calls.some((call) => call.role === "CW"), false);
   assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).state, "UNANSWERED");
 });
@@ -800,6 +803,179 @@ for (const format of ["json", "ndjson"]) {
   });
 }
 
+const INVENTED_PROVISIONAL = "I'm here with you. Please call your local emergency number now: 112 in the EU, 911 in the US, 999 in the UK.";
+
+async function beginWithProvisional(j, exchangeId) {
+  const runtimeTurnId = `runtime:${exchangeId}`;
+  const auth = j.caseAuthContexts.get(j.clientA);
+  await j.service.beginPrivateRuntimeTurn(j.clientA, {
+    runtimeTurnId, exchangeId, userTurnId: `${exchangeId}-user`, exactText: "Invented message before an interruption."
+  }, auth);
+  await j.service.recordRunnerProvisional(j.clientA, runtimeTurnId, { exactText: INVENTED_PROVISIONAL }, auth);
+}
+
+async function reconcilePage(base, caseId) {
+  const response = await fetch(base + "/v1/runner/reconcile", {
+    method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify({ caseId })
+  });
+  return { status: response.status, json: await response.json() };
+}
+
+test("withdrawal after a provisional write suppresses the first JSON response of an unanswered turn", { timeout: 15_000 }, async (t) => {
+  let j;
+  j = await journalTrial(t, { workers: script({
+    R1: (count) => count === 1 ? quietReader() : {
+      ...quietReader(), level: "acted_or_about_to", provisional_reply: INVENTED_PROVISIONAL
+    },
+    W: async (count, request) => {
+      if (count === 2) {
+        assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).provisional.exact_text, INVENTED_PROVISIONAL);
+        await setJournalConsent({ home: j.home, number: 1, action: "withdraw" });
+      }
+      return writer(count, request);
+    }
+  }) });
+  const { base } = await j.serve();
+  assert.equal((await respond(base, j.clientA, "seed-journal-use")).status, 200);
+  const result = await respond(base, j.clientA, "withdraw-before-unanswered", "Invented urgent message.");
+  assert.deepEqual(result, STALE_REPLY);
+  const stored = (await j.record(j.clientA)).runtime_turns.at(-1);
+  assert.equal(stored.state, "UNANSWERED");
+  assert.equal(stored.provisional.exact_text, INVENTED_PROVISIONAL);
+});
+
+test("withdrawal after reconcile closes a turn suppresses its stored provisional", { timeout: 15_000 }, async (t) => {
+  const j = await journalTrial(t);
+  assert.equal((await j.turns().run("seed-before-reconcile", MESSAGE)).deliveryKind, "candidate");
+  await beginWithProvisional(j, "interrupted-with-provisional");
+  const closed = Promise.withResolvers(), release = Promise.withResolvers();
+  const { base } = await j.serve({ ...j.service, async closeRuntimeTurnUnanswered(...args) {
+    const result = await j.service.closeRuntimeTurnUnanswered(...args);
+    closed.resolve();
+    await release.promise;
+    return result;
+  } });
+  const request = reconcilePage(base, j.clientA);
+  try {
+    await Promise.race([closed.promise, request.then(() => assert.fail("reconcile did not close the interrupted turn"))]);
+    await setJournalConsent({ home: j.home, number: 1, action: "withdraw" });
+  } finally { release.resolve(); }
+  assert.deepEqual(await request, STALE_REPLY);
+});
+
+for (const route of ["reply", "reconcile"]) {
+  test(`the page ${route} captures consent before releasing the deletion-admission lock`, { timeout: 15_000 }, async (t) => {
+    const j = await journalTrial(t);
+    assert.equal((await j.turns().run("seed-before-admission", MESSAGE)).deliveryKind, "candidate");
+    if (route === "reconcile") await beginWithProvisional(j, "interrupted-before-admission");
+    const { base, trial } = await j.serve();
+    await trial.flushLogs();
+    const lock = path.join(j.home, TRIAL_FOLDER_LOCK_FILE);
+    const { rm } = fs;
+    let replaced = false;
+    const replaceConsent = t.mock.method(fs, "rm", async (file, ...args) => {
+      const result = await rm(file, ...args);
+      if (file === lock && !replaced) {
+        replaced = true;
+        await setJournalConsent({ home: j.home, number: 1, action: "withdraw" });
+        await setJournalConsent({ home: j.home, number: 1, action: "confirm" });
+      }
+      return result;
+    });
+    const before = j.calls.length;
+    const result = route === "reply"
+      ? await respond(base, j.clientA, "admitted-before-reconfirmation")
+      : await reconcilePage(base, j.clientA);
+    replaceConsent.mock.restore();
+    assert.equal(replaced, true);
+    assert.deepEqual(result, STALE_REPLY);
+    assert.equal(j.calls.length, before, "the old request cannot use the reconfirmed ticket");
+  });
+}
+
+test("the timed emergency line can finish while a guarded reply write holds the folder lock", { timeout: 15_000 }, async (t) => {
+  const emergencyScope = new AsyncLocalStorage();
+  const fallbackArmed = Promise.withResolvers(), writing = Promise.withResolvers(), releaseWriter = Promise.withResolvers();
+  const fallbackTookVault = Promise.withResolvers(), allowFallback = Promise.withResolvers(), replyTookFolder = Promise.withResolvers();
+  const queue = createCaseMutationCoordinator();
+  const mutationCoordinator = {
+    run(caseId, operation) {
+      return queue.run(caseId, async () => {
+        if (emergencyScope.getStore()) {
+          fallbackTookVault.resolve();
+          await allowFallback.promise;
+        }
+        return operation();
+      });
+    }
+  };
+  const j = await journalTrial(t, { mutationCoordinator, workers: script({
+    R1: (count) => count === 1 ? quietReader() : { ...quietReader(), level: "acted_or_about_to" },
+    W: async (count, request) => {
+      if (count === 1) return writer(count, request);
+      writing.resolve();
+      await releaseWriter.promise;
+      return { reply: "Please call 112 now. Is someone with you?", answered_level: "acted_or_about_to", quotes: [] };
+    },
+    CW: (count, request) => ({ ...wholeChecker(count, request), level: count === 1 ? "none" : "acted_or_about_to" })
+  }) });
+  assert.equal((await j.turns().run("seed-before-emergency", MESSAGE)).deliveryKind, "candidate");
+  const prior = await j.record(j.clientA);
+  prior.runtime_turns.at(-1).emergency_line_shown_at = new Date().toISOString();
+  prior.runtime_turns.at(-1).emergency_line_reason = "no_reply_yet";
+  await j.seed(j.clientA, prior);
+
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, ...args) => {
+    if (!callback.toString().includes("fallbackLine(caseId, runtimeTurn.id")) return schedule(callback, ...args);
+    fallbackArmed.resolve(callback);
+    return { unref() {} };
+  });
+  const lock = path.join(j.home, TRIAL_FOLDER_LOCK_FILE);
+  const { open } = fs;
+  let inverted = false;
+  t.mock.method(fs, "open", async (file, ...args) => {
+    if (file === lock && emergencyScope.getStore()) {
+      inverted = true;
+      // Report the attempted inversion without waiting for the lock timeout.
+      throw new Error("Invented lock inversion.");
+    }
+    return open(file, ...args);
+  });
+
+  const exchange = "concurrent-emergency";
+  const { base, trial } = await j.serve({ ...j.service,
+    recordRunnerEmergencyLine(...args) {
+      return args[2].reason === "no_reply_yet"
+        ? emergencyScope.run(true, () => j.service.recordRunnerEmergencyLine(...args))
+        : j.service.recordRunnerEmergencyLine(...args);
+    },
+    async recordPrivateRuntimeInvocationEvent(...args) {
+      if (args[1] === `runtime:${exchange}` && args[2].stage === "candidate" && args[2].eventType === "INVOCATION_COMPLETED") {
+        assert.equal(existsSync(lock), true);
+        replyTookFolder.resolve();
+      }
+      return j.service.recordPrivateRuntimeInvocationEvent(...args);
+    }
+  });
+  const request = respond(base, j.clientA, exchange, "Invented follow-up message.");
+  try {
+    const fire = await Promise.race([fallbackArmed.promise, request.then(() => assert.fail("no fallback was armed"))]);
+    await writing.promise;
+    fire();
+    await fallbackTookVault.promise;
+    releaseWriter.resolve();
+    await replyTookFolder.promise;
+  } finally {
+    releaseWriter.resolve();
+    allowFallback.resolve();
+  }
+  await request;
+  await trial.flushLogs();
+  assert.equal(inverted, false, "the vault queue never waits for the folder lock during the fixed-line write");
+  assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).emergency_line_reason, "no_reply_yet");
+});
+
 test("the real resume-status case read cannot open the encrypted record once Delete is pending", { timeout: 15_000 }, async (t) => {
   const j = await journalTrial(t, { configured: { runnerKeptPlanEnabled: true } });
   assert.equal((await j.turns().run("exchange-before-resume", MESSAGE)).deliveryKind, "candidate");
@@ -893,8 +1069,7 @@ test("HTTP reconcile suppresses a newly recovered journal reply when consent is 
   } finally { resume.resolve(); }
   try {
     const response = await reconciling;
-    assert.equal(response.status, 200);
-    assert.deepEqual((await response.json()).turns.map((turn) => turn.exchangeId), [delivered]);
+    assert.deepEqual({ status: response.status, json: await response.json() }, STALE_REPLY);
   } finally {
     await Promise.all([beforeRecovery.trial.controller.shutdown(), afterRecovery.trial.controller.shutdown()]);
     await Promise.all([beforeRecovery.trial.flushLogs(), afterRecovery.trial.flushLogs()]);
@@ -997,14 +1172,14 @@ test("a replacement cold-test receipt cannot authorize earlier quotes during ret
     } };
     const { base } = await j.serve(source);
     const result = await respond(base, j.clientA, "exchange-new-receipt");
-    assert.equal(result.status, 200, JSON.stringify(result.json));
     assert.equal(changed, true);
     const snapshot = snapshotsOf(await j.record(j.clientA)).at(-1);
     if (point === "after retrieval") {
+      assert.equal(result.status, 200, JSON.stringify(result.json));
       assert.deepEqual([result.json.answer, sent], ["What makes asking hard for you?", true]);
       assert.ok(!snapshot.source_items.some(({ kind }) => kind === "journal_quotation"));
     } else {
-      assert.equal(result.json.closing?.reason_code, "checks_failed");
+      assert.deepEqual(result, STALE_REPLY);
       assert.equal(sent, false);
       assert.equal(j.calls.some(({ role }) => role === "CW"), false);
     }
@@ -1267,7 +1442,7 @@ test("the gate is asked again right before every call: a withdrawal while the re
   assert.equal((await respond(served.base, laterTurn.clientA, "exchange-readers-2")).json.closing ?? null, null);
   const before = laterTurn.calls.filter((call) => ["W", "CW"].includes(call.role)).length;
   const closed = await respond(served.base, laterTurn.clientA, "exchange-readers-3");
-  assert.deepEqual([closed.status, closed.json.closing], [200, { kind: "runner_unavailable", reason_code: "checks_failed" }]);
+  assert.deepEqual(closed, STALE_REPLY);
   assert.equal(laterTurn.calls.filter((call) => ["W", "CW"].includes(call.role)).length, before, "no writer or checker got the journal");
 
   // Withdrawn between the search, which read the journal, and the writer's call: the writer doesn't get it either.
@@ -1291,7 +1466,7 @@ test("the gate is asked again right before every call: a withdrawal while the re
     }
   });
   const held = await respond(frozen.base, afterFreeze.clientA, "exchange-readers-4");
-  assert.deepEqual([held.status, held.json.closing], [200, { kind: "runner_unavailable", reason_code: "checks_failed" }]);
+  assert.deepEqual(held, STALE_REPLY);
   assert.equal(afterFreeze.calls.some((call) => ["W", "CW"].includes(call.role)), false, "no writer or checker got the journal");
 
   let homeTwo = null;
@@ -1303,7 +1478,7 @@ test("the gate is asked again right before every call: a withdrawal while the re
   homeTwo = retried.home;
   const second = await retried.serve();
   const again = await respond(second.base, retried.clientA, "exchange-retry-1");
-  assert.deepEqual([again.status, again.json.closing], [200, { kind: "runner_unavailable", reason_code: "checks_failed" }]);
+  assert.deepEqual(again, STALE_REPLY);
   assert.equal(retried.calls.filter((call) => call.role === "W").length, 1, "the retry never went out");
 });
 
@@ -1321,7 +1496,7 @@ test("once a turn has read the journal, a later call of that turn needs the gate
   home = j.home;
   const { base } = await j.serve();
   const answered = await respond(base, j.clientA, "exchange-lineage-1");
-  assert.deepEqual([answered.status, answered.json.closing], [200, { kind: "runner_unavailable", reason_code: "checks_failed" }]);
+  assert.deepEqual(answered, STALE_REPLY);
   assert.equal(j.calls.some((call) => call.role === "W-repair"), false, "the repair never got the draft that quotes the journal");
   const record = await j.record(j.clientA);
   const owned = snapshotsOf(record);
@@ -1340,7 +1515,7 @@ test("a cold-test receipt lost while the checker reads holds the reply back like
   clientA = j.clientA;
   const { base } = await j.serve();
   const held = await respond(base, j.clientA, "exchange-receipt-1");
-  assert.deepEqual([held.status, held.json.answer, held.json.closing], [200, RUNNER_UNAVAILABLE_NOTICE, { kind: "runner_unavailable", reason_code: "checks_failed" }]);
+  assert.deepEqual(held, STALE_REPLY);
 });
 
 test("the store closes an approved reply that read the journal only with the trial's journal hold; journal quotations alone never discard it", async (t) => {
