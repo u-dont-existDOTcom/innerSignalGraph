@@ -14,7 +14,8 @@ import { COLD_QUESTIONS_TOOL, INVENTED_JOURNAL_SENTINEL, QUESTION_SUBJECTS, QUES
   passageDigest, seededRandom, writeColdQuestions } from "../src/runner-trial/cold-questions.mjs";
 import { createGptQuestionsWriter, runColdTestJob } from "../src/runner-trial/cold-test-job.mjs";
 import { resolveColdKey, validateColdQuestionsFile } from "../src/runner-trial/journal-cold-test.mjs";
-import { openSessionUseReader } from "../src/runner-trial/journal-gate.mjs";
+import { createJournalAccess, openSessionUseReader } from "../src/runner-trial/journal-access.mjs";
+import { questionsHoldFingerprint, withJournalFingerprintKey } from "../src/runner-trial/journal-fingerprints.mjs";
 import { PLANTED, questionWriter, riddleWord } from "./helpers/cold-workers.mjs";
 import { LENT_THINGS, dyingEntry, inventedPages, lentEntry, persistInventedJournal } from "./helpers/invented-journal.mjs";
 
@@ -751,6 +752,8 @@ test("the file, cut to its aims, still meets the rule, or there is no test: GPT 
 
 const CASE = "case-13131313-1313-4131-8131-131313131313", CORPUS = "corpus:invented-questions", AUTH = Object.freeze({ bearerToken: "synthetic" });
 const ACCESS = Object.freeze({ requiredScope: "case:read", requiredPurpose: "session_use" });
+const consentingClient = () => ({ case_id: CASE, journal: { corpus_id: CORPUS,
+  consent: { confirmed_at: "2026-11-24T08:00:00.000Z", withdrawn_at: null, words: 2 } } });
 
 // A published copy of an invented journal in a vault of its own, a trial folder with the client's journal folder, and the GPT questions
 // writer of the shared cold-test job on them, under no lock (`call` changes what the job gives it). `unitOptions: {}` cuts the journal
@@ -776,8 +779,12 @@ async function copyWith(t, paragraphs, { dates = new Map(), unitOptions = undefi
   const trialDir = await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-questions-trial-"));
   t.after(() => fs.rm(trialDir, { recursive: true, force: true }));
   await fs.mkdir(clientJournalFolder(trialDir, CASE), { recursive: true, mode: 0o700 });
-  const run = (worker, { writer = {}, call = {} } = {}) => createGptQuestionsWriter({ trialDir, worker, random: seededRandom(3), ...writer })({ service, auth: AUTH, caseId: CASE,
-    corpusId: CORPUS, tested: reference, beforeSend: null, underLock: (operation) => operation(), ...call });
+  const access = createJournalAccess({ trialDir, readList: async () => ({ clients: [consentingClient()] }) });
+  const run = async (worker, { writer = {}, call = {} } = {}) => {
+    const ticket = await access.admit(CASE, { minimumWords: 2 });
+    return createGptQuestionsWriter({ trialDir, worker, random: seededRandom(3), ...writer })({ service, auth: AUTH, caseId: CASE,
+      corpusId: CORPUS, tested: reference, ticket, ...call });
+  };
   const passages = invented.graph.nodes.filter((node) => node.kind === "passage");
   return { reference, trialDir, run, service, stored: passages.map((node) => node.data.quote), ids: passages.map((node) => node.id) };
 }
@@ -825,10 +832,14 @@ test("from the copy itself: the passages a reply may quote at the publication te
   const file = path.join(clientJournalFolder(trialDir, CASE), QUESTIONS_HELD_BACK_FILE);
   assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
   const held = await readQuestionsHeldBack(trialDir, CASE);
-  assert.deepEqual([...held].sort(), [...new Set(failing.packets("answerable")[0].passages.map(({ words }) => passageDigest(words)))].sort());
+  const droppedDigests = [...new Set(failing.packets("answerable")[0].passages.map(({ words }) => passageDigest(words)))];
+  const fingerprints = await withJournalFingerprintKey(trialDir, CASE, (key) => droppedDigests.map((digest) => questionsHoldFingerprint(key, digest)));
+  assert.deepEqual([...held].sort(), fingerprints.sort());
+  const contents = await fs.readFile(file, "utf8");
+  for (const digest of droppedDigests) assert.equal(contents.includes(digest), false);
   const after = questionWriter();
   assert.equal((await outcomeOf(run(after))).report.passages.held_back, 15);
-  for (const words of passagesSent(after)) assert.equal(held.has(passageDigest(words)), false, words);
+  for (const words of passagesSent(after)) assert.equal(droppedDigests.includes(passageDigest(words)), false, words);
 
   // Another publication than the one tested, and a reader that reads another or none: stopped, before any call or at the first question.
   const stale = questionWriter();
@@ -901,8 +912,14 @@ test("right before each packet of the questions tool leaves, the job's consent c
     try { return await operation(); } finally { holding = null; }
   };
   const seen = [];
-  const client = { case_id: CASE, journal: { corpus_id: CORPUS, consent: { withdrawn_at: null } } };
+  const client = consentingClient();
   const writer = questionWriter({ prepare: async () => { seen.push({ what: "packet", hold: holding }); } });
+  const sending = { call: (request) => writer.call({
+    ...request,
+    beforeSend: () => request.withSend(() => {
+      seen.push({ what: "launch", hold: holding });
+    })
+  }) };
   const stopping = { async call() { throw Object.assign(new Error("A synthetic stop after the questions."), { code: "SYNTHETIC_STOP" }); } };
   await assert.rejects(runColdTestJob({ trialDir, underLock, findClient: async () => client,
     readClients: async () => { seen.push({ what: "check", hold: holding }); return { clients: [client] }; },
@@ -910,15 +927,19 @@ test("right before each packet of the questions tool leaves, the job's consent c
     ensureFolder: (folder) => fs.mkdir(folder, { recursive: true, mode: 0o700 }),
     writeFile: (file, text) => fs.writeFile(file, text, { mode: 0o600 }),
     consumer: stopping, judge: stopping,
-    writeQuestions: createGptQuestionsWriter({ trialDir, worker: writer, random: seededRandom(3),
+    writeQuestions: createGptQuestionsWriter({ trialDir, worker: sending, random: seededRandom(3),
       readHeld: async (dir, caseId) => { seen.push({ what: "read", hold: holding }); return readQuestionsHeldBack(dir, caseId); } }) }), { code: "SYNTHETIC_STOP" });
-  // Each packet the tool sent: prepared, then the check and the list, both in one hold.
-  const packets = seen.flatMap((entry, index) => (entry.what === "packet" ? [seen.slice(index + 1, index + 3)] : []));
+  // Each packet the tool sent: prepared, then check, list and process launch in one hold.
+  const packets = seen.flatMap((entry, index) => {
+    if (entry.what !== "packet") return [];
+    const readAt = seen.findIndex((next, at) => at > index && next.what === "read");
+    return [seen.slice(readAt - 1, readAt + 2)];
+  });
   assert.ok(writer.sent.length >= 10, `${writer.sent.length}`);
   assert.equal(packets.length, writer.sent.length);
-  for (const [check, read] of packets) {
-    assert.deepEqual([check?.what, read?.what], ["check", "read"]);
-    assert.ok(check.hold !== null && check.hold === read.hold, JSON.stringify([check, read]));
+  for (const [check, read, launch] of packets) {
+    assert.deepEqual([check?.what, read?.what, launch?.what], ["check", "read", "launch"]);
+    assert.ok(check.hold !== null && check.hold === read.hold && check.hold === launch.hold, JSON.stringify([check, read, launch]));
   }
 });
 
@@ -944,6 +965,26 @@ test("the job reads the client's held-back passages again right before each pack
   } });
   await assert.rejects(run(racing), { code: "COLD_QUESTIONS_HELD_BACK_MEANWHILE" });
   assert.equal(racing.sent.length, 1);
+});
+
+test("a legacy held-back passage stays excluded and new writes migrate its digest to a keyed fingerprint", async (t) => {
+  const { trialDir, run } = await copyWith(t, [INVENTED_JOURNAL_SENTINEL, ...LONG]);
+  const digest = passageDigest(LONG[0]);
+  const file = path.join(clientJournalFolder(trialDir, CASE), QUESTIONS_HELD_BACK_FILE);
+  await fs.writeFile(file, JSON.stringify({ schema_version: 1, kind: "runner_questions_held_back", digests: [digest] }), { mode: 0o600 });
+  const worker = questionWriter();
+  const result = await run(worker);
+  assert.equal(result.report.passages.held_back, 1);
+  assert.ok(![...passagesSent(worker)].some((words) => passageDigest(words) === digest));
+  await addQuestionsHeldBack(trialDir, CASE, [passageDigest(LONG[1])]);
+  const expected = await withJournalFingerprintKey(trialDir, CASE,
+    (key) => [digest, passageDigest(LONG[1])].map((value) => questionsHoldFingerprint(key, value)).sort());
+  assert.deepEqual([...await readQuestionsHeldBack(trialDir, CASE)].sort(), expected);
+
+  await fs.rm(path.join(clientJournalFolder(trialDir, CASE), "reading-key.json"));
+  const idle = questionWriter();
+  await assert.rejects(run(idle), { code: "RUNNER_JOURNAL_KEY_INVALID" });
+  assert.equal(idle.sent.length, 0, "a missing key cannot silently re-admit withheld passages");
 });
 
 test("a copy without the invented-journal sentinel: refused before any call while GPT's questions run on invented journals only", async (t) => {

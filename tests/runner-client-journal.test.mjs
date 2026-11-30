@@ -29,6 +29,7 @@ import { serializeVaultEnvelope } from "../src/storage/private-case-store.mjs";
 import { createVaultEnvelope } from "../src/storage/vault-crypto.mjs";
 import { addClient, prepareTrialFolder, setJournalConsent } from "../scripts/runner-trial-start.mjs";
 import { asIfNoJournalWasRead } from "./helpers/evidence-case.mjs";
+import { responseEvidenceSnapshotSha256 } from "../src/supervisor/response-evidence-contract.mjs";
 import { TRIAL_FOLDER_LOCK_FILE } from "../src/runner-trial/folder-lock.mjs";
 
 // A client's journal in the runner trial (docs/superpowers/specs/2026-11-23-runner-client-cases-design.md, points 4 to 7): the
@@ -172,7 +173,7 @@ async function journalTrial(t, { evidence = true, consent = true, receipt = "mat
     // snapshot as it is frozen (`freeze`) and each worker's call as it starts (its role). `onSearch`, when given, is awaited as a search
     // starts; `stopAt` names a store call at which the process stops for good (`stopped` resolves then); `withClients: false` is a
     // trial without clients, which has no journal reader; `evidenceOff` one started again with response evidence off.
-    turns({ onSearch = null, stopAt = null, withClients = true, evidenceOff = false } = {}) {
+    turns({ onSearch = null, stopAt = null, stopWhen = () => true, withClients = true, evidenceOff = false } = {}) {
       const happened = [];
       let reached;
       const stopped = new Promise((resolve) => { reached = resolve; });
@@ -186,7 +187,14 @@ async function journalTrial(t, { evidence = true, consent = true, receipt = "mat
         },
         async freezeResponseEvidence(...args) { happened.push("freeze"); return cases.freezeResponseEvidence(...args); }
       };
-      if (stopAt) source[stopAt] = () => { reached(); return new Promise(() => {}); };
+      if (stopAt) {
+        const call = source[stopAt];
+        source[stopAt] = (...args) => {
+          if (!stopWhen(...args)) return call(...args);
+          reached();
+          return new Promise(() => {});
+        };
+      }
       const turnConfig = { ...config, responseEvidenceEnforced: !evidenceOff && config.responseEvidenceEnforced, runnerTrialCaseId: withClients ? config.runnerTrialCaseId : null };
       const trial = createRunnerTrialController({ privateCaseSource: source, config: turnConfig, clientCaseIds: withClients ? [...caseAuthContexts.keys()] : [], settings: validateRunnerTrialSettings({ writerMode: "whole", checkerMode }), parts,
         workerFor: (role) => ({ call: (request) => { happened.push(role); return fake.workerFor(role).call(request); } }) });
@@ -498,13 +506,16 @@ test("reconfirming consent does not resume a turn whose writer already saw the o
   assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).state, "UNANSWERED");
 });
 
-test("a retried turn cannot reuse a journal snapshot saved before any consent epoch was recorded", async (t) => {
+test("the first journal snapshot stores the consent epoch before any model completion", async (t) => {
   const j = await journalTrial(t);
   const first = j.turns({ stopAt: "recordPrivateRuntimeInvocationEvent" });
   first.run("exchange-unstamped-snapshot", MESSAGE);
   await first.stopped;
+  await fs.unlink(path.join(j.home, TRIAL_FOLDER_LOCK_FILE));
   const before = await j.record(j.clientA);
-  assert.ok(snapshotsOf(before).some((snapshot) => snapshot.source_items.some(({ kind }) => kind === "journal_quotation")));
+  const snapshot = snapshotsOf(before).find((entry) => entry.source_items.some(({ kind }) => kind === "journal_quotation"));
+  assert.ok(snapshot);
+  assert.ok(snapshot.journal_consent_revision);
   assert.equal(before.runtime_turns.at(-1).events.some((event) => event.details?.journal_consent_revision), false);
   await setJournalConsent({ home: j.home, number: 1, action: "withdraw" });
   await setJournalConsent({ home: j.home, number: 1, action: "confirm" });
@@ -512,6 +523,118 @@ test("a retried turn cannot reuse a journal snapshot saved before any consent ep
   const reply = await resumed.run("exchange-unstamped-snapshot", MESSAGE);
   assert.deepEqual(reply.closing, { kind: "runner_unavailable", reason_code: "checks_failed" });
   assert.equal(resumed.happened.includes("W"), false);
+});
+
+test("a reply holds its admission ticket while waiting behind another turn of the same case", async (t) => {
+  const writing = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const j = await journalTrial(t, { workers: script({ W: async (count, request) => {
+    if (count === 1) {
+      writing.resolve();
+      await finish.promise;
+    }
+    return writer(count, request);
+  } }) });
+  const runner = j.turns();
+  const first = runner.run("exchange-queue-first", MESSAGE);
+  await writing.promise;
+  const admitted = Promise.withResolvers();
+  const remove = fs.rm.bind(fs);
+  const lockPath = path.join(j.home, TRIAL_FOLDER_LOCK_FILE);
+  const mock = t.mock.method(fs, "rm", async (file, options) => {
+    await remove(file, options);
+    if (file === lockPath) admitted.resolve();
+  });
+  const second = runner.run("exchange-queued", MESSAGE);
+  // A guard taken after queueing cannot acquire the admission lock while the first writer is held.
+  let alarm;
+  try {
+    await Promise.race([admitted.promise, new Promise((_, reject) => { alarm = setTimeout(() => reject(new Error("The queued reply did not acquire its admission ticket")), 1_500); })]);
+    mock.mock.restore();
+    await setJournalConsent({ home: j.home, number: 1, action: "withdraw" });
+    await setJournalConsent({ home: j.home, number: 1, action: "confirm" });
+  } finally {
+    clearTimeout(alarm);
+    finish.resolve();
+  }
+  const [closed, queued] = await Promise.all([first, second]);
+  assert.equal(closed.closing?.reason_code, "checks_failed");
+  assert.equal(queued.closing?.reason_code, "checks_failed");
+  assert.equal(j.calls.filter((call) => call.role === "W").length, 1);
+  assert.equal((await runner.run("exchange-fresh", MESSAGE)).deliveryKind, "candidate");
+});
+
+test("Delete invalidates a reply paused in consent admission before it owns the case queue", async (t) => {
+  const j = await journalTrial(t);
+  const runner = j.turns();
+  const paused = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const open = fs.open.bind(fs);
+  const lockPath = path.join(j.home, TRIAL_FOLDER_LOCK_FILE);
+  const mocked = t.mock.method(fs, "open", async (file, ...args) => {
+    if (file === lockPath && args[0] === "wx") {
+      mocked.mock.restore();
+      paused.resolve();
+      await resume.promise;
+    }
+    return open(file, ...args);
+  });
+  const reply = runner.run("exchange-delete-during-admission", MESSAGE);
+  const stopped = assert.rejects(reply, { code: "RUNNER_JOURNAL_CASE_DELETED" });
+  await paused.promise;
+  try {
+    await runner.trial.controller.deleteCase({ caseId: j.clientA, authContext: j.caseAuthContexts.get(j.clientA) });
+  } finally { resume.resolve(); }
+  await stopped;
+  assert.equal(j.calls.length, 0);
+  await assert.rejects(j.record(j.clientA), { code: "PRIVATE_CASE_NOT_FOUND" });
+});
+
+test("reconstructing refuses a legacy expansion saved without an epoch", async (t) => {
+  const asksForHistory = (count, request) => {
+    const value = wholeChecker(count, request);
+    return { ...value, evidence_review: { ...value.evidence_review, missing_material_history: [{
+      id: "missing-1", question: "And the missed appointment?", why_material: "Synthetic.", candidate_quote: "What was different that day?", quote_occurrence: 1
+    }] } };
+  };
+  const j = await journalTrial(t, { workers: script({ CW: asksForHistory, "W-repair": writer }) });
+  const first = j.turns({ stopAt: "recordPrivateRuntimeInvocationEvent", stopWhen: (_case, _turn, event) => event.stage === "repair" });
+  first.run("exchange-unbound-expansion", MESSAGE);
+  await first.stopped;
+  await fs.unlink(path.join(j.home, TRIAL_FOLDER_LOCK_FILE));
+  const record = await j.record(j.clientA);
+  assert.equal(record.runtime_turns.at(-1).state, "RECONSTRUCTING");
+  const expanded = snapshotsOf(record).find((snapshot) => snapshot.revision_reason === "evidence_expansion");
+  assert.ok(expanded?.journal_consent_revision);
+  assert.ok(expanded.source_items.some(({ kind }) => kind === "journal_quotation"));
+  delete expanded.journal_consent_revision;
+  expanded.snapshot_sha256 = responseEvidenceSnapshotSha256(expanded);
+  await j.seed(j.clientA, record);
+  const resumed = j.turns();
+  const result = await resumed.run("exchange-unbound-expansion", MESSAGE);
+  assert.equal(result.closing?.reason_code, "checks_failed");
+  assert.equal(resumed.happened.includes("W-repair"), false);
+});
+
+test("reconcile closes a legacy approved turn with no epoch after journal consent is renewed", async (t) => {
+  const j = await journalTrial(t);
+  assert.equal((await j.turns().run("exchange-delivered-earlier", MESSAGE)).deliveryKind, "candidate");
+  const first = j.turns({ evidenceOff: true, stopAt: "deliverPrivateRuntimeCandidate" });
+  first.run("exchange-old-approved", MESSAGE);
+  await first.stopped;
+  const record = await j.record(j.clientA);
+  const approved = record.runtime_turns.at(-1);
+  assert.equal(approved.state, "APPROVED");
+  for (const event of approved.events) if (event.details) delete event.details.journal_consent_revision;
+  await j.seed(j.clientA, record);
+  // The simulated dead server stopped while it held the publication lock.
+  await fs.unlink(path.join(j.home, TRIAL_FOLDER_LOCK_FILE));
+  await setJournalConsent({ home: j.home, number: 1, action: "withdraw" });
+  await setJournalConsent({ home: j.home, number: 1, action: "confirm" });
+  const resumed = j.turns({ evidenceOff: true });
+  const turns = await resumed.trial.controller.reconcile({ caseId: j.clientA, authContext: j.caseAuthContexts.get(j.clientA) });
+  assert.equal(turns.find((turn) => turn.exchangeId === approved.exchange_id).closing?.reason_code, "checks_failed");
+  assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).state, "UNANSWERED");
 });
 
 test("the gate is asked again right before every call: a withdrawal while the readers read keeps the journal from the writer, and a retry is checked again", async (t) => {
@@ -1097,8 +1220,8 @@ test("no call of a later turn gets the journal's words from anything an earlier 
 // A turn's first evidence as a build that left nothing out froze it, in the record as that build would have stored it.
 function frozenWithAllOfIt(record, runtimeTurnId) {
   const at = record.response_evidence_snapshots.findIndex((snapshot) => snapshot.owner.runtime_turn_id === runtimeTurnId);
-  const { id, owner, revision, parent_snapshot_id, revision_reason, candidate_origin, inbound, journal, created_at } = record.response_evidence_snapshots[at];
-  record.response_evidence_snapshots[at] = buildResponseEvidenceSnapshot(asIfNoJournalWasRead(record), { snapshotId: id, owner, revision, parentSnapshotId: parent_snapshot_id, revisionReason: revision_reason, candidateOrigin: candidate_origin, inbound, journal }, { createdAt: created_at });
+  const { id, owner, revision, parent_snapshot_id, revision_reason, candidate_origin, inbound, journal, created_at, journal_consent_revision } = record.response_evidence_snapshots[at];
+  record.response_evidence_snapshots[at] = buildResponseEvidenceSnapshot(asIfNoJournalWasRead(record), { snapshotId: id, owner, revision, parentSnapshotId: parent_snapshot_id, revisionReason: revision_reason, candidateOrigin: candidate_origin, inbound, journal, journalConsentRevision: journal_consent_revision }, { createdAt: created_at });
   return record.response_evidence_snapshots[at];
 }
 // The first turn's draft quotes the journal and is stopped; its repair, which quotes nothing, is sent. `later` answers for the turns after it.
@@ -1120,6 +1243,7 @@ const SAD = "I can't do this any more.";
 async function stoppedBeforeItsWriter(j, exchange) {
   const { run, stopped } = j.turns({ stopAt: "recordPrivateRuntimeInvocationEvent" });
   await Promise.race([stopped, run(exchange, SAD).then(({ answer }) => assert.fail(`The turn went on to its end: ${answer}`))]);
+  await fs.unlink(path.join(j.home, TRIAL_FOLDER_LOCK_FILE));
 }
 
 test("what an earlier build froze besides the conversation reaches no call of a turn that gets no journal: drafts, reports with their references, a supervisor's inputs, what was listed of them", async (t) => {
@@ -1339,10 +1463,10 @@ test("a turn of a case that has read its journal, while its gate is closed, is r
   assert.deepEqual(result.closing, { kind: "runner_unavailable", reason_code: "checks_failed" });
   assert.deepEqual(happened.filter((step) => ["reading", "R1", "R3", "W", "search"].includes(step)), []);
   const record = await j.record(j.clientA);
-  assert.deepEqual(partSummary(journalPartOf(record)), WITHHELD, "an unread message's journal isn't searched for");
+  assert.equal(snapshotsOf(record).length, 1, "closing under withdrawn consent does not save a new journal-derived snapshot");
   const turn = record.runtime_turns.at(-1);
   assert.deepEqual([turn.runner_reading ?? null, turn.emergency_line_reason], [null, "turn_closed_without_reply"]);
-  assert.deepEqual(turn.events.filter((event) => event.stage === "candidate").map((event) => [event.event_type, event.details?.error_code ?? null]), [["INVOCATION_STARTED", null], ["INVOCATION_FAILED", "JOURNAL_GATE_CLOSED"]]);
+  assert.deepEqual(turn.events.filter((event) => event.stage === "candidate"), []);
 });
 
 test("a trial without clients has no journal reader: its turns' evidence is frozen before anyone reads, exactly as before", async (t) => {

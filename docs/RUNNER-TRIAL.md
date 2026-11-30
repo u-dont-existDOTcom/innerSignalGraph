@@ -139,17 +139,17 @@ See sections 4.2, 4.3 and 4.10 of the [journal design](superpowers/specs/2026-11
   withdrawn from the same place). A consent recorded in version 1's words still holds for what it named, and the page shows it as given
   in the earlier words, with "Ask again in the new words"; `--journal-consent confirm` now shows version 2's words and does the same.
 - **Delete this case** first stops the case's journal work and admits none until it is over (`createRunnerJournalSteps`,
-  `stopForDeletion`). Delete keeps both consent records.
+  `stopForDeletion`). If a worker cannot be confirmed stopped, the case stays closed to new work until Delete can finish on retry. Delete keeps both consent records.
 
 **Add journal** previews one PDF, UTF-8 text or Markdown, or Word file of up to 64 MB under version 2 consent. The filename stays in
 the browser. The preview shows counts and dates and stays in memory for up to 15 minutes. Cancel, journal consent withdrawal,
-Delete and restart drop it. The People tab and upload routes make no model calls. A `.sealed.json` server copy uses the same button
+Delete and restart drop it. An open panel checks again on focus and periodically so that a withdrawal in a terminal also clears it. The People tab and upload routes make no model calls. A `.sealed.json` server copy uses the same button
 under either standing consent version and goes straight into the encrypted vault after the import checks. **Key for a copy from
 the server** shows the public key for the export. A later pull request adds whole-journal reading, copying a file into the vault
 and using your own journal. See `src/runner-trial/journal-previews.mjs` and `tests/runner-journal-upload.test.mjs`.
 
 A change to the list waits up to ten seconds for the trial folder's lock. The page rejects a confirmation if the consent has changed
-since the question was shown. The page accepts a withdrawal from a stale view, even during an upload. The routes use the Run log's
+since the question was shown. The page accepts a withdrawal from a stale view, even during an upload. Shutdown lets accepted People writes finish and release the lock. The routes use the Run log's
 owner-page checks and are available only with the trial on. `GET /v1/runner/people` reads the list. `POST /v1/runner/people/add` and
 `POST /v1/runner/consent` read JSON objects of up to 1 KiB. The Journal-tab wording is shown and recorded as in the original draft
 pull request #256 and awaits the owner's approval. See `tests/runner-journal-steps.test.mjs`.
@@ -196,7 +196,7 @@ A client's journal can inform their replies only through the session-use journal
 
      Both ask the client's number (the one `--journal-consent` shows). `--copy-key` makes that client's key once and prints its
      public half; the private half stays in their journal folder, which their Delete removes, and with it the means to open any
-     copy sealed for them. `--import` takes a file outside the trial folder and opens it with that client's key: a copy sealed for
+     copy sealed for them. `--import` requires standing journal consent before reading the sealed file outside the trial folder or opening it with that client's key: a copy sealed for
      another key is refused, and so is a copy of a journal already copied for another client. A client's copies come from one
      server case until their Delete: before the vault is touched, the list names that server case (as a digest; a server case is
      one person's, whatever its corpora) and keeps it also when the import then fails, so a copy from another one is refused for
@@ -225,6 +225,7 @@ A client's journal can inform their replies only through the session-use journal
    node scripts/runner-trial-journal.mjs --cold-test /absolute/path/questions.json --provider mixed
    ```
 
+   The test requires standing journal consent. The mixed and Codex providers and GPT's question writer require version 2 because they send passages to OpenAI.
    The questions file (mode 0600, outside the checkout) is `{"schema_version": 1, "kind": "journal_cold_questions", "author": ...,
    "questions": [...]}`. `author` is who wrote it: `anthropic`, `openai` or `person`; not the company whose model judges (with `mixed`,
    Anthropic), or the command refuses it. Up to 100 questions, each `{"id", "question", "answerable", "evidence_quotes", "planted"}`: the id

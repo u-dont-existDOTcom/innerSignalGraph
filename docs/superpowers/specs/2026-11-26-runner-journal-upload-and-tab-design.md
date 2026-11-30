@@ -316,7 +316,13 @@ a reading, a copy and its checks, as the command's import has; write with `delet
 they were minted at start. With the trial off, none of these routes or tabs exists.
 In stages 1 and 2, Delete drops the preview and drains admitted journal work, with the parser child tracked by the same process
 registry shutdown drains. Work keeps the person's consent revision from admission. A shared guard checks it when a preview is
-kept in memory and when an import commits. Withdrawal and Delete remain available during journal work.
+kept in memory and when an import commits. Withdrawal and Delete remain available during journal work. A failed drain keeps Delete pending on that runner until it can be retried.
+PR #259 uses the same consent ticket for the page, sealed copy imports, existing cold tests, and replies with journal material.
+It gets the ticket before joining a case queue and checks it at the protected write, publication, or worker handoff under the
+withdrawal lock. A reply stores its epoch with the first journal-bearing snapshot. Recovery and delivery refuse an epoch that
+is stale or missing when stored material could carry the journal. A case that has never read its journal can still reply without it.
+Files and model calls sending passages to OpenAI require consent in version 2's words. The page validation of a ready preview
+also uses its original ticket. It checks again on focus and periodically while the preview is open.
 The routes (`POST` with JSON unless said, and the preview with `application/octet-stream` alone, which a page of another site can't
 send here without a preflight the server never answers; no label, theme or file name ever goes in a URL):
 
@@ -414,7 +420,7 @@ no write at all). In the server's memory its text is then cut by the quote index
 lines are read by the index's date reader (`entryDateLine`, `dateLineValue`, `timeOrderRun`), once each way for all-numeric dates,
 and its reading pages are cut (4.6): the order allows segmentation and an inventory before the reading, and nothing more is made. No
 generation, graph, word list or other index is built before the reading's receipts verify (4.7), and the counts below come from the
-segments and date lines alone. Nothing is written to disk and nothing goes to a model. The preview is held in memory under a random id bound to its
+segments and date lines alone. Journal data is held only in memory and nothing goes to a model. The admission and the publication use the trial folder's transient lock file, which contains only lock metadata. The preview is held in memory under a random id bound to its
 person's case (a copy of it for another case is refused), for at most 15 minutes, one per person (a new one replaces it) and at most
 three at once. The preview belongs to the consent revision it was made under. Cancel, journal consent withdrawal, Delete and
 restart drop it.

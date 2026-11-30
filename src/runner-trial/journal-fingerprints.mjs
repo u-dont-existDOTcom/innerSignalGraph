@@ -17,13 +17,14 @@ async function readKey(file) {
 }
 
 // The caller holds the folder lock and has already verified the recipient key's directory.
-export async function ensureJournalFingerprintKey(trialDir, caseId, check) {
+export async function ensureJournalFingerprintKey(trialDir, caseId, check, { create = true } = {}) {
   const file = keyFile(trialDir, caseId);
   const existing = await readKey(file);
   if (existing) {
     existing.fill(0);
     return;
   }
+  if (!create) throw invalidKey();
   const key = randomBytes(32);
   try { await writePrivateTrialFile(file, JSON.stringify({ schema_version: 1, key: key.toString("hex") }) + "\n", { check }); }
   finally { key.fill(0); }
@@ -49,5 +50,7 @@ export async function assertUniqueUpload(trialDir, list, caseId, digest) {
     if (duplicate) throw new RuntimeError("This file was already copied for another person.", { code: "RUNNER_JOURNAL_FILE_OTHER_CASE" });
   }
 }
+
+export const questionsHoldFingerprint = (key, digest) => `hmac:${journalContentFingerprint(key, "questions-held-back", digest)}`;
 
 export const readingHoldCandidates = (key, digest) => key ? [journalContentFingerprint(key, "held-back", digest), digest] : [digest];

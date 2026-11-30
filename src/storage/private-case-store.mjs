@@ -1150,8 +1150,8 @@ export function createEncryptedPrivateCaseStore({
           if ((input.journal?.source_items?.length ?? 0) !== journal.source_items.length) {
             throw new ValidationError("Response evidence replay unverifiable.", { code: "RESPONSE_EVIDENCE_INVALID", details: { reasons: ["omitted_input_replay_unverifiable"] } });
           }
-          const identity = (entry) => [entry.owner, entry.revision, entry.parent_snapshot_id, entry.revision_reason, entry.candidate_origin, entry.inbound, entry.history_requirements, entry.journal, entry.source_items.filter((item) => item.kind === "journal_quotation")];
-          const requested = { owner, revision: input.revision ?? 1, parent_snapshot_id: input.parentSnapshotId ?? null, revision_reason: input.revisionReason ?? "initial", candidate_origin: input.candidateOrigin ?? "backend_produced", inbound: input.inbound, history_requirements: input.historyRequirements ?? [], journal: journal.journal, source_items: journal.source_items };
+          const identity = (entry) => [entry.owner, entry.revision, entry.parent_snapshot_id, entry.revision_reason, entry.candidate_origin, entry.inbound, entry.history_requirements, entry.journal, entry.journal_consent_revision ?? null, entry.source_items.filter((item) => item.kind === "journal_quotation")];
+          const requested = { owner, revision: input.revision ?? 1, parent_snapshot_id: input.parentSnapshotId ?? null, revision_reason: input.revisionReason ?? "initial", candidate_origin: input.candidateOrigin ?? "backend_produced", inbound: input.inbound, history_requirements: input.historyRequirements ?? [], journal: journal.journal, journal_consent_revision: input.journalConsentRevision, source_items: journal.source_items };
           if (sha256Json(identity(existing)) !== sha256Json(identity(requested))) throw new ValidationError("Response evidence replay conflict.", { code: "RESPONSE_EVIDENCE_INVALID", details: { reasons: ["snapshot_replay_conflict"] } });
           frozen = existing;
           return null;

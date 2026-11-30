@@ -49,7 +49,8 @@ import { RESPONSE_EVIDENCE_SETTING } from "../src/core/on-off-setting.mjs";
 import { isOutside } from "../src/core/private-path.mjs";
 import { RUNNER_ROLES, validateRunnerTrialSettings } from "../src/runner-trial/settings.mjs";
 import { JOURNAL_CONSENT_WORDS, JOURNAL_CONSENT_WORDS_VERSION, consentRevision, journalConsentCurrent, journalConsentState, journalConsentWords, readRunnerClients } from "../src/runner-trial/clients.mjs";
-import { RUNNER_TRIAL_PRINCIPAL, addRunnerClientLocked, newCaseKeys, readTrialCredentials, recordRunnerConsentLocked, validCaseKeys, writePrivateTrialFile } from "../src/runner-trial/people.mjs";
+import { createJournalAccess } from "../src/runner-trial/journal-access.mjs";
+import { RUNNER_TRIAL_PRINCIPAL, newCaseKeys, readTrialCredentials, validCaseKeys, writePrivateTrialFile } from "../src/runner-trial/people.mjs";
 import { TrialFolderLockError, acquireTrialFolderLock as acquireFolderLock, folderLockLeftNotice, releaseAfterFailure, withTrialFolderLock as withFolderLock } from "../src/runner-trial/folder-lock.mjs";
 import {
   RUNNER_RULES_ROOT,
@@ -277,7 +278,13 @@ export async function withTrialFolderLock(home, operation, { pid = process.pid, 
 
 // The trial's credentials, read as src/runner-trial/people.mjs reads them for the page's "Add a client" too; what it refuses is told as
 // this command's error, in the same words.
-const asCommandError = (error) => ((typeof error?.code === "string" && /^RUNNER_/u.test(error.code)) || error?.code === "VALIDATION_ERROR" ? new StartError(error.message) : error);
+function asCommandError(error) {
+  if (!((typeof error?.code === "string" && /^RUNNER_/u.test(error.code)) || error?.code === "VALIDATION_ERROR")) return error;
+  const converted = new StartError(error.message);
+  const lockLeft = Object.getOwnPropertyDescriptor(error, "folderLockLeft");
+  if (lockLeft) Object.defineProperty(converted, "folderLockLeft", lockLeft);
+  return converted;
+}
 async function readCredentialsFile(file, vault) {
   try { return await readTrialCredentials(file, vault); } catch (error) { throw asCommandError(error); }
 }
@@ -357,9 +364,9 @@ export async function prepareTrialFolder({ home, provider, locked = false, lockW
 export async function addClient({ home, label, now = () => new Date(), lockWaitMs = COMMAND_LOCK_WAIT_MS }) {
   const resolved = checkTrialHome(home);
   try { await fsp.access(path.join(resolved, "credentials.json")); } catch { throw new StartError(`The trial folder ${resolved} isn't ready: start the trial once (or use --prepare-only) before adding a client.`); }
-  return withTrialFolderLock(resolved, async () => {
-    try { return { number: (await addRunnerClientLocked({ trialDir: resolved, label, now })).number }; } catch (error) { throw asCommandError(error); }
-  }, { waitMs: lockWaitMs });
+  const journal = createJournalAccess({ trialDir: resolved, underLock: (operation) => withTrialFolderLock(resolved, operation, { waitMs: lockWaitMs }) });
+  try { return { number: (await journal.addClient({ label, now })).number }; }
+  catch (error) { throw asCommandError(error); }
 }
 
 // --journal-consent (design, point 5a; since 28 Nov 2026 in version 2's words, design of 26 Nov 2026, 4.3): the owner confirms that a
@@ -371,16 +378,17 @@ export async function addClient({ home, label, now = () => new Date(), lockWaitM
 export async function setJournalConsent({ home, number, action, revision = null, now = () => new Date(), lockWaitMs = COMMAND_LOCK_WAIT_MS }) {
   const resolved = checkTrialHome(home);
   if (!["confirm", "withdraw"].includes(action)) throw new StartError("--journal-consent must be confirm or withdraw.");
-  return withTrialFolderLock(resolved, async () => {
+  const journal = createJournalAccess({ trialDir: resolved, underLock: (operation) => withTrialFolderLock(resolved, operation, { waitMs: lockWaitMs }) });
+  return journal.lock(async () => {
     const list = await readClientList(resolved);
     const client = Number.isSafeInteger(number) && number >= 1 ? list.clients[number - 1] : null;
     if (!client) throw new StartError("There's no client with that number.");
     let result;
     try {
-      result = await recordRunnerConsentLocked({ trialDir: resolved, caseId: client.case_id, action, parts: ["journal"], words: action === "confirm" ? JOURNAL_CONSENT_WORDS_VERSION : null, revision, now });
+      result = await journal.recordConsent({ caseId: client.case_id, action, parts: ["journal"], words: action === "confirm" ? JOURNAL_CONSENT_WORDS_VERSION : null, revision, now });
     } catch (error) { throw asCommandError(error); }
     return { changed: result.changed, state: journalConsentState(result.entry) };
-  }, { waitMs: lockWaitMs });
+  });
 }
 
 const CONSENT_WORDS = Object.freeze({ none: "no journal consent", confirmed: "journal consent confirmed", withdrawn: "journal consent withdrawn" });

@@ -193,11 +193,10 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   };
   const logWriter = logWriterFor(config.runnerTrialCaseId ?? null);
   const runReply = (input, operation) => workGate.run("reply", () => {
-    if (journalSteps?.deleting(input.caseId)) {
-      throw new RuntimeError("This case is being deleted.", { code: "RUNNER_JOURNAL_CASE_DELETING" });
-    }
+    const admission = journalSteps?.admit(input.caseId);
+    const checkAdmission = admission ? () => journalSteps.check(admission) : undefined;
     return subprocesses.run({ caseId: input.caseId, kind: "reply" }, async () => {
-      try { return await operation(input); }
+      try { return await operation({ ...input, checkAdmission }); }
       finally { logWriterFor(input.caseId).schedule(input.caseId, input.authContext); }
     });
   });

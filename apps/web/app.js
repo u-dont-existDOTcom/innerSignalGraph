@@ -769,7 +769,9 @@ function closeRunnerConsentForm() {
 }
 
 const RUNNER_JOURNAL_FORMATS = Object.freeze({ pdf: "PDF", text: "Text or Markdown", docx: "Word document" });
-const runnerJournal = { person: null, preview: null, request: 0, upload: null };
+const RUNNER_JOURNAL_STATUS_INTERVAL_MS = 2_000;
+const RUNNER_JOURNAL_STATUS_TIMEOUT_MS = 3_000;
+const runnerJournal = { person: null, preview: null, request: 0, upload: null, statusTimer: null, statusCheck: null };
 const runnerJournalFormats = (person) => person.words === 2 ? ".pdf,.txt,.md,.markdown,.docx,.sealed.json" : ".sealed.json";
 const canAddRunnerJournal = (person) => person.kind === "client" && person.ready && person.consent === "confirmed";
 
@@ -820,8 +822,48 @@ function cancelRunnerJournalPreview(person, preview) {
   return sendRunnerPeopleChange("/v1/runner/journal/cancel", { caseId: person.caseId, previewId: preview.previewId });
 }
 
+function stopRunnerJournalPreviewCheck() {
+  document.defaultView.clearTimeout(runnerJournal.statusTimer);
+  runnerJournal.statusTimer = null;
+  runnerJournal.statusCheck?.abort();
+  runnerJournal.statusCheck = null;
+}
+
+function scheduleRunnerJournalPreviewCheck() {
+  document.defaultView.clearTimeout(runnerJournal.statusTimer);
+  runnerJournal.statusTimer = document.defaultView.setTimeout(checkRunnerJournalPreview, RUNNER_JOURNAL_STATUS_INTERVAL_MS);
+}
+
+async function checkRunnerJournalPreview() {
+  const { person, preview } = runnerJournal;
+  if (!person || !preview || runnerJournal.statusCheck) return;
+  const controller = new AbortController();
+  runnerJournal.statusCheck = controller;
+  const timeout = document.defaultView.setTimeout(() => controller.abort(), RUNNER_JOURNAL_STATUS_TIMEOUT_MS);
+  let active = false;
+  try {
+    const answer = await fetch("/v1/runner/journal/preview/status", {
+      method: "POST", cache: "no-store", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ caseId: person.caseId, previewId: preview.previewId }), signal: controller.signal
+    });
+    active = answer.ok && (await answer.json()).active === true;
+  } catch { /* An unverifiable preview is cleared. */ }
+  finally { document.defaultView.clearTimeout(timeout); }
+  if (runnerJournal.statusCheck !== controller) return;
+  runnerJournal.statusCheck = null;
+  if (runnerJournal.preview !== preview) return;
+  if (active) {
+    scheduleRunnerJournalPreviewCheck();
+  } else {
+    runnerJournal.preview = null;
+    void clearRunnerJournal();
+    setRunnerPeopleStatus("The journal preview is no longer available.");
+  }
+}
+
 function clearRunnerJournal() {
   const { person, preview } = runnerJournal;
+  stopRunnerJournalPreviewCheck();
   runnerJournal.request += 1;
   runnerJournal.upload?.controller.abort();
   runnerJournal.upload = null;
@@ -834,6 +876,7 @@ function clearRunnerJournal() {
 }
 
 async function cancelReadyRunnerJournal(person, preview, request) {
+  stopRunnerJournalPreviewCheck();
   showRunnerJournalStatus("Cancelling the preview…");
   const answer = await cancelRunnerJournalPreview(person, preview);
   if (request !== runnerJournal.request) return;
@@ -844,7 +887,7 @@ async function cancelReadyRunnerJournal(person, preview, request) {
     if (answer.code === "RUNNER_JOURNAL_PREVIEW_GONE") {
       runnerJournal.preview = null;
       renderRunnerJournalPreview();
-    }
+    } else if (runnerJournal.preview === preview) scheduleRunnerJournalPreviewCheck();
     showRunnerJournalStatus(answer.words);
   }
 }
@@ -904,6 +947,7 @@ async function uploadRunnerJournal(file) {
   runnerJournal.upload = upload;
   const request = ++runnerJournal.request;
   const previous = runnerJournal.preview;
+  stopRunnerJournalPreviewCheck();
   runnerJournal.preview = null;
   renderRunnerJournalPreview();
   showRunnerJournalStatus(kind === "sealed" ? "Importing the server copy. Cancel stops it before the copy is named." : "Preparing the preview…");
@@ -928,7 +972,7 @@ async function uploadRunnerJournal(file) {
     return;
   }
   if (result.kind === "sealed") {
-    const kept = upload.cancelling || result.warning;
+    const kept = upload.cancelling || result.kept || result.warning;
     const status = kept
       ? "The server copy was already kept. It needs to pass its cold test before replies can use it."
       : "Server copy imported. It needs to pass its cold test before replies can use it.";
@@ -950,6 +994,7 @@ async function uploadRunnerJournal(file) {
     await cancelReadyRunnerJournal(person, result, request);
     return;
   }
+  scheduleRunnerJournalPreviewCheck();
   showRunnerJournalStatus("");
 }
 
@@ -1131,6 +1176,7 @@ async function addRunnerClient() {
 // `afterChange`: what else the page reads again after a change (the conversation's list of cases).
 function initRunnerPeople({ afterChange = () => {} } = {}) {
   runnerPeople.afterChange = afterChange;
+  document.defaultView.addEventListener("focus", checkRunnerJournalPreview);
   $("#runner-journal-file").addEventListener("change", (event) => {
     const [file] = event.target.files;
     event.target.value = "";

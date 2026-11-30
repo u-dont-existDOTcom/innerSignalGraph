@@ -45,7 +45,8 @@ import { runnerLogFromRecord } from "../runner-trial/run-log.mjs";
 import { runnerTurnDetailsFromRecord } from "../runner-trial/turn-details.mjs";
 import { runnerArrangement } from "../runner-trial/settings.mjs";
 import { RUNNER_TRIAL_CASE_ID_PATTERN, RUNNER_TRIAL_CASE_ID_SETTING } from "../runner-trial/switch.mjs";
-import { readColdTestReceipt, readRunnerClients, runnerCasesView } from "../runner-trial/clients.mjs";
+import { createJournalAccess } from "../runner-trial/journal-access.mjs";
+import { runnerCasesView } from "../runner-trial/clients.mjs";
 import { COLD_TEST_RULE } from "../runner-trial/cold-test-rule.mjs";
 import { runnerTrialDirectory } from "../runner-trial/released-rules.mjs";
 import { isRunnerLauncherLink } from "../runner-trial/launcher-link.mjs";
@@ -238,8 +239,9 @@ const RUNNER_PAGE_GETS = Object.freeze(["/v1/runner/clients", "/v1/runner/people
 const RUNNER_CONTROL_ROUTES = Object.freeze({ "/v1/runner/restart": "restart", "/v1/runner/stop": "stop" });
 const RUNNER_CONTROL_BODY_LIMIT = 1024;
 const JOURNAL_PREVIEW_ROUTE = "/v1/runner/journal/preview";
+const JOURNAL_PREVIEW_STATUS_ROUTE = "/v1/runner/journal/preview/status";
 const RUNNER_JOURNAL_STEP_ROUTES = Object.freeze(["/v1/runner/people/add", "/v1/runner/consent", JOURNAL_PREVIEW_ROUTE,
-  "/v1/runner/journal/cancel", "/v1/runner/journal/copy-key"]);
+  JOURNAL_PREVIEW_STATUS_ROUTE, "/v1/runner/journal/cancel", "/v1/runner/journal/copy-key"]);
 // What the page is told while it can't restart or stop, in fixed words.
 const RUNNER_BUSY_WORDS = "Restart and Stop wait while a reply is being written or a case is being deleted: try again when it has finished.";
 const RUNNER_STARTED_FROM_TERMINAL_WORDS = "This runner was started from a terminal: restart or stop it there.";
@@ -782,16 +784,19 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           res.once("close", disconnect);
           res.once("error", disconnect);
           if (res.destroyed) disconnect();
-          try {
-            result = await steps.preview({ caseId, kind, uploadId: req.headers["x-runner-journal-upload"], signal: request.signal,
-              readBytes: (signal) => readRunnerBytes(req, res, JOURNAL_UPLOAD_LIMIT, signal) });
+          const publish = (data) => {
+            result = data;
             if (res.destroyed || res.writableEnded || request.signal.aborted) return disconnect();
-            try { send(res, 200, result); }
+            try { send(res, 200, data); }
             catch { disconnect(); res.destroy(); }
             if (res.writableFinished) cleanup();
+          };
+          try {
+            await steps.preview({ caseId, kind, uploadId: req.headers["x-runner-journal-upload"], signal: request.signal, publish,
+              readBytes: (signal) => readRunnerBytes(req, res, JOURNAL_UPLOAD_LIMIT, signal) });
           } catch (error) {
             cleanup();
-            if (!request.signal.aborted) throw error;
+            if (!request.signal.aborted && !res.headersSent) throw error;
           }
           return;
         }
@@ -801,6 +806,11 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           return send(res, 200, { added: true, number: added.number, ready: false });
         }
         const caseId = readCaseId(input.caseId);
+        if (url.pathname === JOURNAL_PREVIEW_STATUS_ROUTE) {
+          await steps.previewStatus({ caseId, previewId: input.previewId },
+            (status) => send(res, 200, status));
+          return;
+        }
         if (url.pathname === "/v1/runner/journal/cancel") {
           return send(res, 200, await steps.cancel({ caseId, previewId: input.previewId, uploadId: input.uploadId }));
         }
@@ -824,16 +834,22 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           // read from the client list now, for this page on this computer only. A client added since the start has no grant yet.
           res.setHeader("Cache-Control", "no-store");
           const trialDir = runnerTrialDirectory(config);
-          const { clients } = trialDir ? await readRunnerClients(trialDir) : { clients: [] };
+          const journal = trialDir ? createJournalAccess({ trialDir }) : null;
           const granted = [...privateCaseAuthContexts.keys()];
-          const passed = new Set();
-          for (const client of clients) {
-            if (!granted.includes(client.case_id) || client.journal.corpus_id === null) continue;
-            const receipt = await readColdTestReceipt(trialDir, client.case_id);
-            // One of another rule, or an earlier test's that names none, opens nothing (clients.mjs).
-            if (receipt?.rule === COLD_TEST_RULE.version && receipt.corpus_id === client.journal.corpus_id) passed.add(client.case_id);
-          }
-          return send(res, 200, runnerCasesView({ ownCaseId: runnerCaseId, clients, grantedCaseIds: granted, receiptsFor: (caseId) => passed.has(caseId) }));
+          const view = (clients, passed) => runnerCasesView({ ownCaseId: runnerCaseId, clients, grantedCaseIds: granted, receiptsFor: (caseId) => passed.has(caseId) });
+          if (!journal) return send(res, 200, view([], new Set()));
+          return journal.lock(async () => {
+            const { clients } = await journal.clientList();
+            const passed = new Set();
+            for (const client of clients) {
+              if (!granted.includes(client.case_id) || client.journal.corpus_id === null) continue;
+              const ticket = await journal.admit(client.case_id, { optional: true }).catch(() => null);
+              const receipt = await ticket?.readColdTestReceipt().catch(() => null);
+              // A receipt naming another rule or copy does not open the journal.
+              if (receipt?.rule === COLD_TEST_RULE.version && receipt.corpus_id === client.journal.corpus_id) passed.add(client.case_id);
+            }
+            return send(res, 200, view(clients, passed));
+          });
         }
         if (url.pathname === "/v1/runner/people") {
           // The People tab (design of 26 Nov 2026, section 2): "You" and each client on the list, with their labels and consents, for

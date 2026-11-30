@@ -37,7 +37,7 @@ import { clientJournalFolder, COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE } f
 import { JOURNAL_STEP_WORDS, createRunnerJournalSteps, journalStepGrant } from "../src/runner-trial/journal-steps.mjs";
 import { recordRunnerConsentLocked } from "../src/runner-trial/people.mjs";
 import { addClient, prepareTrialFolder, runListCommand, setJournalConsent } from "../scripts/runner-trial-start.mjs";
-import { captureJournalConsent } from "../src/runner-trial/journal-consent-epoch.mjs";
+import { createJournalAccess } from "../src/runner-trial/journal-access.mjs";
 import { journalContentFingerprint } from "../src/runner-trial/journal-fingerprints.mjs";
 import { runClientColdTest } from "../scripts/runner-trial-journal.mjs";
 
@@ -59,7 +59,13 @@ const trialsOf = new WeakMap();
 async function tempDir(t, label) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), `inner-signal-${label}-`));
   trialsOf.set(t, trialsOf.get(t) ?? []);
-  t.after(async () => { await Promise.all(trialsOf.get(t).map((trial) => trial.flushLogs())); await fs.rm(dir, { recursive: true, force: true }); });
+  t.after(async () => {
+    await Promise.all(trialsOf.get(t).map(async (trial) => {
+      await trial.controller.shutdown();
+      await trial.flushLogs();
+    }));
+    await fs.rm(dir, { recursive: true, force: true });
+  });
   return dir;
 }
 const unwanted = () => { throw new Error("No worker may be called here."); };
@@ -127,6 +133,7 @@ function request(address, { method = "GET", headers = {}, body = null, onBodyRea
   Object.assign(req, { method, url: url.pathname + url.search, headers: { host: url.host, ...headers } });
   return new Promise((resolve, reject) => {
     let status;
+    let response;
     const fields = new Headers();
     const res = Object.assign(new EventEmitter(), {
       headersSent: false, writableEnded: false,
@@ -140,7 +147,7 @@ function request(address, { method = "GET", headers = {}, body = null, onBodyRea
         if (beforeResponseEnd?.(req, res, text) === false) return;
         this.writableEnded = true;
         this.writableFinished = true;
-        resolve(new Response(text, { status, headers: fields }));
+        response = new Response(text, { status, headers: fields });
       },
       destroy() { reject(new Error("Synthetic response loss")); }
     });
@@ -148,6 +155,7 @@ function request(address, { method = "GET", headers = {}, body = null, onBodyRea
     signal?.addEventListener("abort", disconnect, { once: true });
     Promise.resolve(listeners.get(url.origin)(req, res)).then(() => {
       if (signal?.aborted) reject(signal.reason);
+      else if (response) resolve(response);
     }, reject).finally(() => signal?.removeEventListener("abort", disconnect));
   });
 }
@@ -263,14 +271,13 @@ test("a journal epoch changes on withdrawal and reconfirmation at the same times
   const change = (action, part) => recordRunnerConsentLocked({ trialDir: home, caseId: CASE_A, action, parts: [part], words: 2, now });
   await writeRunnerClients(home, listWith([client(CASE_A, "Synthetic A")]));
   await change("confirm", "journal");
-  const [entry] = (await readRunnerClients(home)).clients;
-  const epoch = captureJournalConsent({ trialDir: home, entry });
+  const epoch = await createJournalAccess({ trialDir: home }).admit(CASE_A);
   await change("confirm", "tab");
-  assert.equal(await epoch.currentThen(() => "current"), "current");
+  assert.equal(await epoch.commit(() => "current"), "current");
   await change("withdraw", "journal");
   await change("confirm", "journal");
   let committed = false;
-  await assert.rejects(epoch.currentThen(() => { committed = true; }), { code: "RUNNER_JOURNAL_CONSENT" });
+  await assert.rejects(epoch.commit(() => { committed = true; }), { code: "RUNNER_JOURNAL_CONSENT" });
   assert.equal(committed, false);
 });
 
@@ -668,6 +675,7 @@ test("Add a client sends the label in a JSON body alone and clears the field; th
 });
 
 const previewRoute = "/v1/runner/journal/preview";
+const previewStatusRoute = "/v1/runner/journal/preview/status";
 const cancelRoute = "/v1/runner/journal/cancel";
 const keyRoute = "/v1/runner/journal/copy-key";
 const stampConsent = (words) => ({ confirmed_at: T0, withdrawn_at: null, words });
@@ -980,18 +988,30 @@ for (const [mode, loseResponse] of [
   });
 }
 
-test("a text preview writes nothing, shows only counts, dates and opaque id, picks the ordered dates, and keeps BOM and text only in memory", async (t) => {
+test("a text preview writes no journal material, shows only counts, dates and opaque id, picks the ordered dates, and keeps BOM and text only in memory", async (t) => {
   const s = await trialServer(t);
   const [a] = s.clientCases;
   await setWords(s.home, stampConsent(2));
   const overridden = [];
   const fsDefault = fsSync.default;
   const attempts = [];
+  const lockPath = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
   const forbid = (object, name) => {
     if (!Object.hasOwn(object, name)) return;
     const previous = object[name];
     overridden.push(() => { object[name] = previous; });
     object[name] = (...args) => {
+      if (object === fsPromises && args[0] === lockPath) {
+        if (name === "rm") return previous(...args);
+        if (name === "open" && args[1] === "wx") return previous(...args).then((handle) => {
+          const write = handle.writeFile.bind(handle);
+          handle.writeFile = (data, ...options) => {
+            assert.match(data, /^\d+ [\da-f-]{36}\n$/u, "the temporary lock contains only coordination metadata");
+            return write(data, ...options);
+          };
+          return handle;
+        });
+      }
       if (/^open/u.test(name) && (args[1] === undefined || args[1] === "r" ||
         (typeof args[1] === "number" && !(args[1] & (fsSync.constants.O_WRONLY | fsSync.constants.O_RDWR | fsSync.constants.O_CREAT | fsSync.constants.O_TRUNC))))) {
         return previous(...args);
@@ -1022,6 +1042,7 @@ test("a text preview writes nothing, shows only counts, dates and opaque id, pic
     t.mock.restoreAll();
   }
   assert.deepEqual(attempts, []);
+  await assert.rejects(fs.stat(lockPath), { code: "ENOENT" });
   assert.equal(response.status, 200, JSON.stringify(result));
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.deepEqual(Object.keys(result).sort(), ["bytes", "dateOrders", "kind", "pdf", "preferred", "previewId"]);
@@ -1038,6 +1059,100 @@ test("a text preview writes nothing, shows only counts, dates and opaque id, pic
   assert.equal((await readRunnerClients(s.home)).clients[0].journal.corpus_id, null);
   await s.trial.flushLogs();
   assert.doesNotMatch(JSON.stringify([result, consoleLines, await fs.readdir(s.home, { recursive: true })]), new RegExp(PLANTED, "u"));
+});
+
+test("preview slot and HTTP response publication hold the withdrawal lock", async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const steps = s.trial.journalSteps;
+  const ticket = steps.admit(caseId);
+  const lockPath = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
+  const response = await upload(s.base, caseId, "text", inventedText, {}, {
+    beforeResponseEnd(_req, _res, text) {
+      const { previewId } = JSON.parse(text);
+      assert.ok(previewId);
+      assert.equal(steps.getPreview(ticket, previewId).previewId, previewId);
+      assert.match(fsSync.readFileSync(lockPath, "utf8"), /^\d+ [\da-f-]{36}\n$/u);
+    }
+  });
+  assert.equal(response.status, 200);
+});
+
+test("preview status uses the original consent after a terminal withdrawal and reconfirmation even when the file watcher misses both", async (t) => {
+  const s = await trialServer(t);
+  const [caseId, other] = s.clientCases;
+  await setWords(s.home, stampConsent(2), stampConsent(2));
+  const silentWatch = t.mock.method(fsSync.default, "watch", () => ({ close() {}, on() {} }));
+  syncBuiltinESMExports();
+  try {
+    const response = await upload(s.base, caseId, "text", inventedText);
+    assert.equal(response.status, 200);
+    const { previewId } = await response.json();
+    const stepTicket = s.trial.journalSteps.admit(caseId);
+    assert.deepEqual((await post(s.base, previewStatusRoute, { caseId, previewId })).json, { active: true });
+    assert.equal((await post(s.base, previewStatusRoute, { caseId: other, previewId })).status, 404);
+    assert.equal((await post(s.base, previewStatusRoute, { caseId, previewId }, { authorization: "Bearer test" })).status, 403);
+    assert.equal((await post(s.base, previewStatusRoute, { caseId, previewId }, { origin: "https://example.invalid" })).status, 403);
+    await commandConsent(s.home, "withdraw");
+    await commandConsent(s.home, "confirm");
+    assert.ok(s.trial.journalSteps.getPreview(stepTicket, previewId), "the watcher did not clear the preview");
+    const stale = await post(s.base, previewStatusRoute, { caseId, previewId });
+    assert.equal(stale.status, 404);
+    assert.equal(stale.json.code, "RUNNER_JOURNAL_PREVIEW_GONE");
+    assert.throws(() => s.trial.journalSteps.getPreview(stepTicket, previewId), { code: "RUNNER_JOURNAL_PREVIEW_GONE" });
+  } finally {
+    silentWatch.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("shutdown lets a ready preview's withdrawal recheck release its folder lock", async (t) => {
+  const s = await trialServer(t);
+  const [caseId] = s.clientCases;
+  await setWords(s.home, stampConsent(2));
+  const steps = s.trial.journalSteps;
+  const lockPath = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
+  const listPath = path.join(s.home, "clients.json");
+  let changed;
+  const watch = t.mock.method(fsSync.default, "watch", (_directory, _options, change) => {
+    changed = change;
+    return { close() {}, on() {} };
+  });
+  syncBuiltinESMExports();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let openMock;
+  try {
+    assert.equal((await upload(s.base, caseId, "text", inventedText)).status, 200);
+    const open = fsPromises.open.bind(fsPromises);
+    openMock = t.mock.method(fsPromises, "open", async (file, ...args) => {
+      if (file === listPath) {
+        entered.resolve();
+        await release.promise;
+      }
+      return open(file, ...args);
+    });
+    syncBuiltinESMExports();
+    changed("rename", "clients.json");
+    await entered.promise;
+    let settled = false;
+    const closing = steps.shutdown().then(() => { settled = true; });
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(settled, false, "shutdown must wait for the watcher to release the lock");
+      await fs.stat(lockPath);
+    } finally {
+      release.resolve();
+      await closing;
+    }
+    await assert.rejects(fs.stat(lockPath), { code: "ENOENT" });
+  } finally {
+    release.resolve();
+    openMock?.mock.restore();
+    watch.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("previews are case-bound, replaceable, limited to three, expire at fifteen minutes, and disappear on Cancel, Delete and restart", async (t) => {
@@ -1287,6 +1402,48 @@ test("People uploads bytes without a filename, shows both date orders and the ne
   assert.equal(p.document.querySelector("#runner-people output:not([hidden])").textContent, "SyntheticPublicKey");
 });
 
+for (const trigger of ["focus", "poll"]) {
+  test(`the People panel erases a revoked ready preview on ${trigger}`, async (t) => {
+    const day = "2020-04-03";
+    const stats = { entries: 1, passages: 1, undatedEntries: 0, firstDate: day, lastDate: day, writingDays: 1,
+      ambiguousDates: 0, outOfOrder: 0, addMore: null, questionFloorMet: false,
+      reading: { pages: 1, unreadablePages: 0, heldBackPages: 0, calls: 2, minimumSeconds: 30, maximumSeconds: 90 } };
+    const previewId = "7".repeat(64);
+    const p = await peoplePage(t, {
+      view: viewOf([clientEntry({ consent: "confirmed", words: 2 })]),
+      answers: {
+        [previewRoute]: [{ status: 200, body: { previewId, kind: "text", bytes: inventedText.length, pdf: null,
+          preferred: "day_first", dateOrders: { day_first: stats, month_first: stats } } }],
+        [previewStatusRoute]: [{ status: 404, body: { code: "RUNNER_JOURNAL_PREVIEW_GONE" } }]
+      }
+    });
+    const window = p.document.defaultView;
+    const setTimer = window.setTimeout.bind(window);
+    let poll;
+    t.mock.method(window, "setTimeout", (callback, delay, ...args) => {
+      if (delay === 2_000) poll = callback;
+      return setTimer(callback, delay, ...args);
+    });
+    p.button(0, "Add journal").click();
+    await vm.runInContext('uploadRunnerJournal({name:"invented.txt",size:20})', p.context);
+    const panel = p.document.querySelector("#runner-journal-preview");
+    const counts = p.document.querySelector("#runner-journal-counts");
+    assert.equal(panel.hidden, false);
+    assert.match(counts.textContent, /2020-04-03/u);
+    if (trigger === "focus") window.dispatchEvent(new window.Event("focus"));
+    else {
+      assert.equal(typeof poll, "function");
+      await poll();
+    }
+    await p.settle();
+    const checks = p.fetched.filter(({ url }) => url === previewStatusRoute);
+    assert.equal(checks.length, 1);
+    assert.deepEqual(JSON.parse(checks[0].body), { caseId: CASE_A, previewId });
+    assert.equal(panel.hidden, true);
+    assert.equal(counts.textContent, "");
+  });
+}
+
 for (const kept of [false, true]) {
   test(`People Cancel keeps a sealed upload open and shows it was ${kept ? "already kept" : "stopped"}`, async (t) => {
     const sending = Promise.withResolvers();
@@ -1521,6 +1678,27 @@ test("the sealed upload reports success if Cancel arrives after the copy was nam
     assert.equal(cancelled, true);
     assert.equal((await readRunnerClients(s.home)).clients[0].journal.corpus_id, corpusId);
   } finally { intercepted.mock.restore(); }
+});
+
+test("a named sealed copy returns only a fixed acknowledgment after withdrawal and reconfirmation", { timeout: 15_000 }, async (t) => {
+  const { s, caseId, bytes, corpusId } = await pendingSealedCopy(t);
+  const lock = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
+  const remove = fs.rm.bind(fs);
+  let changed = false;
+  t.mock.method(fs, "rm", async (file, ...options) => {
+    const inject = file === lock && !changed
+      && (await readRunnerClients(s.home)).clients[0].journal.corpus_id === corpusId;
+    await remove(file, ...options);
+    if (!inject) return;
+    changed = true;
+    await commandConsent(s.home, "withdraw");
+    await commandConsent(s.home, "confirm");
+  });
+  const response = await upload(s.base, caseId, "sealed", bytes);
+  assert.equal(changed, true);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { kind: "sealed", kept: true });
+  assert.equal((await readRunnerClients(s.home)).clients[0].journal.corpus_id, corpusId);
 });
 
 for (const warning of ["list_not_synced", "lock_left"]) {

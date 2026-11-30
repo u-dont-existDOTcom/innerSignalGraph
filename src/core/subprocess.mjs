@@ -37,11 +37,11 @@ export function createSubprocessRegistry() {
   let closed = false;
   const matches = (filter, scope) => (!Object.hasOwn(filter, "caseId") || scope.caseId === filter.caseId)
     && (!filter.kinds || filter.kinds.includes(scope.kind));
-  return {
+  const registry = {
     async run({ caseId, kind }, operation) {
       if (closed) throw new ProviderError("The runner is stopping.", { code: "RUNNER_CLOSING" });
       const controller = new AbortController();
-      const scope = { caseId, kind, controller, groups };
+      const scope = { caseId, kind, controller, groups, registry };
       scopes.add(scope);
       try { return await subprocessScope.run(scope, operation); }
       finally { scopes.delete(scope); }
@@ -69,11 +69,49 @@ export function createSubprocessRegistry() {
       }
     }
   };
+  return registry;
 }
 
 export function subprocessSignal(signal) {
   const scoped = subprocessScope.getStore()?.controller.signal;
   return scoped && signal ? AbortSignal.any([signal, scoped]) : scoped ?? signal;
+}
+
+// A CLI help probe has no case data and can be shared by cases in one runner.
+// A case aborts its own wait, and runner shutdown still reaps the probe.
+export function createSharedSubprocessProbe(detect) {
+  const scopedCaches = new WeakMap();
+  const unscopedCache = new Map();
+  return async (command) => {
+    const scope = subprocessScope.getStore();
+    const signal = scope?.controller.signal;
+    signal?.throwIfAborted();
+    const registry = scope?.registry;
+    if (registry && !scopedCaches.has(registry)) scopedCaches.set(registry, new Map());
+    const cache = registry ? scopedCaches.get(registry) : unscopedCache;
+    if (!cache.has(command)) {
+      const operation = () => detect(command);
+      const result = registry ? registry.run({ kind: "capability" }, operation) : operation();
+      cache.set(command, result.catch((error) => {
+        cache.delete(command);
+        throw error;
+      }));
+    }
+
+    const result = cache.get(command);
+    if (!signal) return result;
+    const { promise: interrupted, reject } = Promise.withResolvers();
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    try {
+      const capabilities = await Promise.race([result, interrupted]);
+      signal.throwIfAborted();
+      return capabilities;
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
+  };
 }
 
 // Common settlement for subprocesses with stdio or IPC. Resolving an answer and
@@ -140,6 +178,35 @@ export function manageSubprocess(child, { signal, onFinish = () => {} } = {}) {
   signal?.addEventListener("abort", cancel, { once: true });
   if (signal?.aborted) cancel();
   return { result, settle, kill: () => { if (!settled) kill(); } };
+}
+
+// The send guard owns the spawn and stdin handoff, then releases its lock
+// while the child works. A failed guard after launch also stops that child.
+export async function startGuardedSubprocess(options, { beforeSend, withSend } = {}) {
+  if (!withSend) {
+    if (beforeSend) await beforeSend();
+    return { result: runSubprocess(options) };
+  }
+  const controller = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+  let started;
+  try {
+    await withSend(() => {
+      if (started) throw new ProviderError("The subprocess was already started.");
+      const result = runSubprocess({ ...options, signal });
+      result.catch(() => {});
+      started = { result };
+      return started;
+    });
+    if (!started) throw new ProviderError("The send guard did not start the subprocess.");
+    return started;
+  } catch (error) {
+    if (started) {
+      controller.abort(error);
+      await started.result.catch(() => {});
+    }
+    throw error;
+  }
 }
 
 export async function runSubprocess({

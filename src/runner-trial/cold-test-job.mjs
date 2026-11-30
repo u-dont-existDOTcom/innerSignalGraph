@@ -1,13 +1,11 @@
-import { captureJournalConsent } from "./journal-consent-epoch.mjs";
+import { createJournalAccess } from "./journal-access.mjs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
-import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, addQuestionsHeldBack, clientJournalFolder, journalConsentState, readColdTestAttempt, readColdTestMarker,
-  readQuestionsHeldBack, syncFolder } from "./clients.mjs";
-import { inventedJournalOpening, readQuestionPassages, writeColdQuestions } from "./cold-questions.mjs";
+import { COLD_TEST_ATTEMPT_FILE, COLD_TEST_RECEIPT_FILE, clientJournalFolder, syncFolder } from "./clients.mjs";
+import { inventedJournalOpening, writeColdQuestions } from "./cold-questions.mjs";
 import { createSealedColdTestPort, runJournalColdTest } from "./journal-cold-test.mjs";
-import { openSessionUseReader } from "./journal-gate.mjs";
 
 // The journal's cold-test job, one implementation for the command (scripts/runner-trial-journal.mjs, --cold-test) and, from pull request 4,
 // the runner's page (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, section 4.9). It was the command's own
@@ -36,6 +34,8 @@ const refuse = (reason, message) => { throw new ColdTestJobError(reason, message
 
 export const COLD_TEST_JOB_WORDS = Object.freeze({
   COLD_TEST_NO_CONSENT: "The client has no confirmed journal consent.",
+  COLD_QUESTIONS_CONSENT_WORDS: "Ask again in the new words before GPT writes this journal's cold-test questions. Nothing was changed.",
+  COLD_TEST_CONSENT_WORDS: "Ask again in the new words before sending journal excerpts to OpenAI for the cold test. Nothing was changed.",
   COLD_TEST_NO_COPY: "The client has no journal copy here yet.",
   COLD_TEST_CHANGED: "The client's consent or copy changed during the cold test: it stopped, and gave no receipt.",
   COLD_TEST_MARKER_GONE: "The marker of this cold test's start is gone or can't be read: it gave no receipt. Run it again.",
@@ -53,43 +53,62 @@ async function removeJournalFile(trialDir, caseId, name) {
   await syncFolder(folder);
 }
 
+export async function admitColdTest({ access, findClient, minimumWords = 1, gptQuestions = false }) {
+  return access.lock(async () => {
+    const { case_id: caseId } = await findClient();
+    return access.admit(caseId, {
+      minimumWords: gptQuestions ? 2 : minimumWords,
+      changed: (reason) => {
+        const code = reason === "missing" || reason === "unknown" ? "COLD_TEST_NO_CONSENT"
+          : reason === "words" ? (gptQuestions ? "COLD_QUESTIONS_CONSENT_WORDS" : "COLD_TEST_CONSENT_WORDS") : "COLD_TEST_CHANGED";
+        return new ColdTestJobError(code, COLD_TEST_JOB_WORDS[code]);
+      }
+    });
+  });
+}
+
 /**
  * One cold test of a client's copy. Returns `{ passed, newerStarted, report, questionsReport }`: the test's report, and, when GPT wrote
  * the questions, the questions tool's (numbers only). `questions` is a checked questions file, or `writeQuestions` writes them for this
  * run (createGptQuestionsWriter); one of the two.
  */
 export async function runColdTestJob({ trialDir, findClient, readClients, underLock, openVault, ensureFolder, writeFile, consumer, judge,
-  questions = null, writeQuestions = null, now = () => new Date() }) {
+  questions = null, writeQuestions = null, minimumWords = 1, ticket = null, now = () => new Date() }) {
   if ((questions === null) === (writeQuestions === null)) throw new RuntimeError("The cold test needs its questions, or a writer of them.", { code: "COLD_TEST_JOB_INVALID" });
+  ticket ??= await admitColdTest({ access: createJournalAccess({ trialDir, underLock, readList: readClients }), findClient, minimumWords, gptQuestions: writeQuestions !== null });
+  const caseId = ticket.caseId;
   const attempt = randomUUID();
-  const { caseId, corpusId, run, epoch } = await underLock(async () => {
-    const client = await findClient();
-    if (journalConsentState(client) !== "confirmed") refuse("COLD_TEST_NO_CONSENT", COLD_TEST_JOB_WORDS.COLD_TEST_NO_CONSENT);
-    if (!client.journal.corpus_id) refuse("COLD_TEST_NO_COPY", COLD_TEST_JOB_WORDS.COLD_TEST_NO_COPY);
-    const epoch = captureJournalConsent({ trialDir, entry: client, readList: readClients, underLock,
-      changed: () => new ColdTestJobError("COLD_TEST_CHANGED", COLD_TEST_JOB_WORDS.COLD_TEST_CHANGED) });
-    const folder = clientJournalFolder(trialDir, client.case_id);
+  const { corpusId, run } = await ticket.commit(async ({ entry }) => {
+    const corpusId = entry.journal.corpus_id;
+    if (!corpusId) refuse("COLD_TEST_NO_COPY", COLD_TEST_JOB_WORDS.COLD_TEST_NO_COPY);
+    const folder = clientJournalFolder(trialDir, caseId);
     await ensureFolder(folder, "The client's journal folder");
-    // Which of the tests started on this copy it is: an import begins a new count (it removes the marker).
-    const marked = await readColdTestMarker(trialDir, client.case_id);
-    const started = marked?.corpus_id === client.journal.corpus_id ? marked.run + 1 : 1;
-    // The receipt goes first: whatever stops the start between the two, a receipt that's there is the one the marked test gave.
-    await removeJournalFile(trialDir, client.case_id, COLD_TEST_RECEIPT_FILE);
-    await writeFile(path.join(folder, COLD_TEST_ATTEMPT_FILE), `${JSON.stringify({ schema_version: 1, attempt, started_at: now().toISOString(), corpus_id: client.journal.corpus_id, run: started }, null, 2)}\n`);
-    return { caseId: client.case_id, corpusId: client.journal.corpus_id, run: started, epoch };
-  });
-  // A test that doesn't pass leaves no receipt, unless a newer one has started: that one decides. Returns whether one has.
-  const leaveNone = () => underLock(async () => {
-    const marked = await readColdTestAttempt(trialDir, caseId);
+    const marked = await ticket.readColdTestMarker();
+    const run = marked?.corpus_id === corpusId ? marked.run + 1 : 1;
+    // The receipt goes first, so a receipt that is there is the one the marked test gave.
+    await removeJournalFile(trialDir, caseId, COLD_TEST_RECEIPT_FILE);
+    await writeFile(path.join(folder, COLD_TEST_ATTEMPT_FILE), `${JSON.stringify({ schema_version: 1, attempt, started_at: now().toISOString(), corpus_id: corpusId, run }, null, 2)}\n`, { check: ticket.check });
+    return { corpusId, run };
+  }, { minimumWords: writeQuestions ? 2 : minimumWords });
+  // A test that doesn't pass leaves no receipt, unless a newer one has started: that one decides.
+  const leaveNone = () => ticket.commit(async () => {
+    const marked = await ticket.readColdTestAttempt();
     if (marked === attempt) await removeJournalFile(trialDir, caseId, COLD_TEST_RECEIPT_FILE);
     return marked !== null && marked !== attempt;
   });
+  const checkAttempt = async () => {
+    const marked = await ticket.readColdTestAttempt();
+    if (marked === null) refuse("COLD_TEST_MARKER_GONE", COLD_TEST_JOB_WORDS.COLD_TEST_MARKER_GONE);
+    if (marked !== attempt) refuse("COLD_TEST_NEWER_STARTED", COLD_TEST_JOB_WORDS.COLD_TEST_NEWER_STARTED);
+  };
+
   let result, questionsReport = null;
   try {
     const vault = await openVault(caseId);
     try {
-      const { service, auth } = vault;
-      // What the vault publishes of the copy, or null when the case, or the copy in it, is gone.
+      const { auth } = vault;
+      const service = ticket.protectService(vault.service);
+      // What the vault publishes of the copy, or null when the case or copy is gone.
       const published = async () => {
         try {
           return (await service.inspectJournalCorpus(caseId, corpusId, { requiredScope: "case:read", requiredPurpose: "session_use" }, auth)).reference;
@@ -99,32 +118,31 @@ export async function runColdTestJob({ trialDir, findClient, readClients, underL
         }
       };
       const tested = await published();
-      const stillSo = async () => {
-        const listed = await epoch.check();
-        const there = listed.journal.corpus_id === corpusId ? await published() : null;
+      const stillSo = async ({ entry }) => {
+        const there = entry.journal.corpus_id === corpusId ? await published() : null;
         if (!there || ["active_generation", "manifest_object_id", "visibility_epoch"].some((name) => there[name] !== tested?.[name])) {
           refuse("COLD_TEST_CHANGED", COLD_TEST_JOB_WORDS.COLD_TEST_CHANGED);
         }
       };
-      const beforeSend = () => underLock(stillSo);
+      const beforeSend = () => ticket.commit(stillSo);
+      const withSend = (launch) => ticket.commit(async (context) => {
+        await stillSo(context);
+        return launch();
+      });
       let file = questions;
       if (writeQuestions) {
-        // The writer gets the check unlocked (`check`) too, to run it in the one hold of the lock in which it reads the held-back list.
-        const written = await writeQuestions({ service, auth, caseId, corpusId, tested, beforeSend, check: stillSo, underLock });
+        const written = await writeQuestions({ service, auth, caseId, corpusId, tested, check: stillSo, checkAttempt, ticket });
         file = written.questions;
         questionsReport = written.report;
       }
-      const port = createSealedColdTestPort({ consumer, judge, beforeSend });
-      result = await runJournalColdTest({ service, auth, caseId, corpusId, questions: file, port, run, now });
+      const port = createSealedColdTestPort({ consumer, judge, beforeSend, withSend });
+      result = await runJournalColdTest({ service, auth, caseId, corpusId, questions: file, port, run, now,
+        readerFor: (options) => ticket.openSessionUseReader(options) });
       if (result.passed) {
-        await underLock(async () => {
-          await stillSo();
-          const marked = await readColdTestAttempt(trialDir, caseId);
-          if (marked !== attempt) {
-            if (marked === null) refuse("COLD_TEST_MARKER_GONE", COLD_TEST_JOB_WORDS.COLD_TEST_MARKER_GONE);
-            refuse("COLD_TEST_NEWER_STARTED", COLD_TEST_JOB_WORDS.COLD_TEST_NEWER_STARTED);
-          }
-          await writeFile(path.join(clientJournalFolder(trialDir, caseId), COLD_TEST_RECEIPT_FILE), `${JSON.stringify(result.receipt, null, 2)}\n`);
+        await ticket.commit(async (context) => {
+          await stillSo(context);
+          await checkAttempt();
+          await writeFile(path.join(clientJournalFolder(trialDir, caseId), COLD_TEST_RECEIPT_FILE), `${JSON.stringify(result.receipt, null, 2)}\n`, { check: ticket.check });
         });
       }
     } finally {
@@ -140,42 +158,41 @@ export async function runColdTestJob({ trialDir, findClient, readClients, underL
 }
 
 /**
- * GPT's questions for one run (section 3), as `runColdTestJob`'s `writeQuestions`: the copy's passages read from exactly the snapshot
- * under test; with `inventedOnly` (pull request 1, until a consent in its new words names the questions), a refusal before any call
- * unless the copy's first passage is the invented-journal sentinel (inventedJournalOpening), and that passage left out of the sample;
- * the client's held-back passages read (`readHeld`) and added to under the folder's lock; right before each packet leaves, one hold of
- * that lock in which the job's consent check (`check`) runs and the held-back list is read again (a caller with no `check` gives
- * `beforeSend`, which takes the lock on its own); the replies' reader asked with each unanswerable question, on that same snapshot; and
- * `worker`, the sealed Codex worker, for every call.
+ * Writes questions from the tested copy for one cold test. The invented-journal sentinel is required by the CLI and excluded from
+ * sampling. Consent, the publication and the held-back set are checked in one lock hold before each packet is dispatched.
  */
-export function createGptQuestionsWriter({ trialDir, worker, inventedOnly = true, readerFor = openSessionUseReader, readHeld = readQuestionsHeldBack, random = undefined,
+export function createGptQuestionsWriter({ trialDir, worker, inventedOnly = true, readerFor = null, readHeld = null, random = undefined,
   timeoutMs = undefined }) {
-  return async ({ service, auth, caseId, corpusId, tested, beforeSend = null, check = null, underLock }) => {
+  return async ({ service, auth, caseId, corpusId, tested, beforeSend = null, check = null, checkAttempt = null, ticket }) => {
     if (!tested?.active_generation) throw new RuntimeError("The copy isn't published.", { code: "COLD_TEST_NOT_PUBLISHED" });
-    const { passages, keyPassages, wordList, openingId } = await readQuestionPassages({ service, auth, caseId, corpusId, before: tested });
+    if (ticket?.caseId !== caseId || ticket.words < 2) refuse("COLD_QUESTIONS_CONSENT_WORDS", COLD_TEST_JOB_WORDS.COLD_QUESTIONS_CONSENT_WORDS);
+    const { passages, keyPassages, wordList, openingId } = await ticket.readQuestionPassages({ service, auth, caseId, corpusId, before: tested });
     const opening = inventedJournalOpening({ passages, openingId });
     if (inventedOnly && !opening) refuse("COLD_QUESTIONS_NOT_INVENTED", COLD_TEST_JOB_WORDS.COLD_QUESTIONS_NOT_INVENTED);
-    const heldBack = await underLock(() => readHeld(trialDir, caseId));
-    const reader = await readerFor({ caseAccessService: service, corpusId });
+
+    const reader = readerFor ? await readerFor({ caseAccessService: ticket.protectService(service), corpusId })
+      : await ticket.openSessionUseReader({ caseAccessService: service, corpusId });
     const askReader = async (question) => {
-      const part = await reader.read({ caseId, query: question, authContext: auth });
+      const part = await ticket.read(() => reader.read({ caseId, query: question, authContext: auth }));
       if (part?.availability !== "available") throw new RuntimeError("The replies' reader isn't available.", { code: "COLD_TEST_READER_UNAVAILABLE" });
       const read = part.receipts?.[0];
       if (read?.corpus_id !== corpusId || read.generation !== tested.active_generation || read.manifest_object_id !== tested.manifest_object_id
         || read.visibility_epoch !== tested.visibility_epoch) throw new RuntimeError("The copy changed during the questions.", { code: "COLD_TEST_SNAPSHOT_CHANGED" });
       return part.source_items.length;
     };
-    // One hold of the lock a packet: the consent and copy checked and the held-back list read in it, so that no other action under the
-    // lock comes between the two. The packet leaves after the lock is released (section 12).
-    const readHeldBack = () => underLock(async () => {
-      if (check) await check();
-      return readHeld(trialDir, caseId);
+    const readHeldBack = () => ticket.commit(async (context) => {
+      await check?.(context);
+      return readHeld ? readHeld(trialDir, caseId) : ticket.readQuestionsHeldBack();
     });
-    return writeColdQuestions({ passages, keyPassages, wordList, worker, askReader, beforeSend: check ? null : beforeSend, heldBack,
-      holdBack: (digests) => underLock(async () => {
-        await check?.();
-        return addQuestionsHeldBack(trialDir, caseId, digests);
-      }), readHeldBack,
-      exclude: new Set(opening ? [opening.id] : []), ...(random ? { random } : {}), ...(timeoutMs ? { timeoutMs } : {}) });
+    const heldBack = await readHeldBack();
+    return ticket.withQuestionsFingerprint((fingerprint) => writeColdQuestions({
+      passages, keyPassages, wordList, worker, askReader, beforeSend, withSend: ticket.commit, heldBack, fingerprint, readHeldBack,
+      holdBack: (digests) => ticket.commit(async (context) => {
+        await check?.(context);
+        await checkAttempt?.();
+        return ticket.addQuestionsHeldBack(digests);
+      }),
+      exclude: new Set(opening ? [opening.id] : []), ...(random ? { random } : {}), ...(timeoutMs ? { timeoutMs } : {})
+    }));
   };
 }

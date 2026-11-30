@@ -2,11 +2,10 @@ import { randomBytes } from "node:crypto";
 import { createSubprocessRegistry, subprocessSignal } from "../core/subprocess.mjs";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
 import { PRIVATE_CASE_SCOPES, PRIVATE_JOURNAL_PURPOSES } from "../storage/private-case-access.mjs";
-import { readRunnerClients, runnerPeopleView } from "./clients.mjs";
 import { withTrialFolderLock } from "./folder-lock.mjs";
+import { createJournalAccess } from "./journal-access.mjs";
 import { JOURNAL_SHUTDOWN_INCOMPLETE_WORDS, JOURNAL_WORKER_STILL_RUNNING_WORDS } from "./journal-work-status.mjs";
 import { createJournalPreviews } from "./journal-previews.mjs";
-import { addRunnerClientLocked, recordRunnerConsentLocked } from "./people.mjs";
 
 // The journal steps' service in the trial's server (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, 4.1),
 // built by the trial controller. Decisions it holds, for every step that comes to it:
@@ -63,15 +62,20 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
   if (typeof trialDir !== "string" || !trialDir) throw new ValidationError("The journal steps need the trial folder.");
   if (typeof inCaseQueue !== "function") throw new ValidationError("The journal steps need the case's queue.");
   const granted = Object.freeze([...grantedCaseIds]);
-  // Each case's deletion mark (how many deletions of it are under way), its deletion count, and the journal work it runs now.
+  // Count overlapping attempts separately. A failed drain leaves the case pending even when no attempt is in progress.
   const cases = new Map();
+  const peopleWrites = new Set();
   let shutdown;
-  function requireOpen() {
-    if (shutdown || isClosing()) throw new RuntimeError("The runner is restarting or stopping.", { code: "RUNNER_CLOSING" });
+  function requireOpen({ withdrawal = false } = {}) {
+    if (shutdown || (!withdrawal && isClosing())) throw new RuntimeError("The runner is restarting or stopping.", { code: "RUNNER_CLOSING" });
   }
   const of = (caseId) => {
-    if (!cases.has(caseId)) cases.set(caseId, { deleting: 0, count: 0, work: new Set() });
+    if (!cases.has(caseId)) cases.set(caseId, { deleting: 0, pendingDeletion: false, count: 0, work: new Set() });
     return cases.get(caseId);
+  };
+  const deleting = (caseId) => {
+    const entry = cases.get(caseId);
+    return Boolean(entry?.deleting || entry?.pendingDeletion);
   };
 
   // The trial folder's lock for one change, waited for up to ten seconds; one still held then is told as the runner being busy. A lock
@@ -80,14 +84,15 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     try { return await withTrialFolderLock(trialDir, operation, { waitMs: lockWaitMs, signal }); }
     catch (error) { throw error?.code === "RUNNER_FOLDER_LOCKED" ? stepError("RUNNER_FOLDER_BUSY") : error; }
   }
+  const journalAccess = createJournalAccess({ trialDir, underLock });
 
   // A piece of journal work is admitted only while its case isn't being deleted, and carries the case's deletion count from then on.
   function admit(caseId) {
     requireOpen();
-    if (of(caseId).deleting > 0) throw stepError("RUNNER_JOURNAL_CASE_DELETING");
+    if (deleting(caseId)) throw stepError("RUNNER_JOURNAL_CASE_DELETING");
     return Object.freeze({ caseId, count: of(caseId).count });
   }
-  const current = (ticket) => of(ticket.caseId).deleting === 0 && of(ticket.caseId).count === ticket.count;
+  const current = (ticket) => !deleting(ticket.caseId) && of(ticket.caseId).count === ticket.count;
   function check(ticket) {
     if (!current(ticket)) throw stepError("RUNNER_JOURNAL_CASE_DELETED");
   }
@@ -106,13 +111,21 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     }
   }
 
+  // Register before a folder write can begin waiting for the lock. Shutdown waits for the lock to release without aborting the write.
+  function trackPeopleWrite(operation, options) {
+    requireOpen(options);
+    const pending = Promise.resolve().then(operation);
+    peopleWrites.add(pending);
+    return pending.finally(() => peopleWrites.delete(pending));
+  }
+
   // A step inside the case's queue and, with `lock`, then under the folder's lock; the deletion count is checked in each.
   function inQueue(ticket, operation, { lock = false, signal } = {}) {
     return inCaseQueue(ticket.caseId, async () => {
       check(ticket);
       if (!lock) return operation();
       try {
-        return await underLock(() => {
+        return await journalAccess.lock(() => {
           check(ticket);
           return operation();
         }, { signal: subprocessSignal(signal) });
@@ -148,6 +161,7 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
   async function stopForDeletion(caseId) {
     const entry = of(caseId);
     entry.deleting += 1;
+    entry.pendingDeletion = true;
     entry.count += 1;
     previews.dropPreview(caseId);
     try {
@@ -161,21 +175,23 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
       if (released) return;
       released = true;
       entry.deleting -= 1;
+      entry.pendingDeletion = false;
     };
   }
 
   // Rollback still runs when Delete has raised its guard. Delete waits for the tracked import
   // before taking this queue, so cleanup cannot run against a case that Delete has removed.
-  const inRollback = (caseId, operation) => inCaseQueue(caseId, () => underLock(operation));
+  const inRollback = (caseId, operation) => inCaseQueue(caseId, () => journalAccess.lock(operation));
   const previews = createJournalPreviews({ trialDir, granted, admit, track, inQueue, inRollback, check, grantFor: journalStepGrant,
-    createStepAccess, parseFile, underLock, runCopy, now: () => now().getTime() });
+    createStepAccess, parseFile, journalAccess, runCopy, now: () => now().getTime() });
 
   return Object.freeze({
     ...previews,
     shutdown() {
       shutdown ??= (async () => {
         previews.dropAllPreviews();
-        await stopAndDrain([...cases.values()].flatMap((entry) => [...entry.work]));
+        try { await stopAndDrain([...cases.values()].flatMap((entry) => [...entry.work])); }
+        finally { await Promise.allSettled(peopleWrites); }
       })();
       return shutdown;
     },
@@ -184,32 +200,31 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     current,
     track,
     inQueue,
-    underLock,
+    underLock: journalAccess.lock,
     stopForDeletion,
-    deleting: (caseId) => of(caseId).deleting > 0,
+    deleting,
     // What the People tab shows, read from the list now (design, section 2).
-    async people() {
-      return runnerPeopleView({ ownCaseId, list: await readRunnerClients(trialDir), grantedCaseIds: granted });
-    },
+    people: () => journalAccess.people({ ownCaseId, grantedCaseIds: granted }),
     // 4.2: under the folder's lock alone, as the command does (a new client has no case yet, so no queue).
     addClient({ label } = {}) {
-      requireOpen();
-      return underLock(() => addRunnerClientLocked({ trialDir, label, now }));
+      return trackPeopleWrite(() => journalAccess.addClient({ label, now }));
     },
     // 4.3: the list changes under the folder's lock alone: the gate reads the consents at every retrieval and before every output. The
     // page's confirmation names the consent revision it showed.
     async recordConsent({ caseId, action, parts, words = null, revision = null } = {}) {
-      if (action !== "withdraw") requireOpen();
+      const withdrawal = action === "withdraw";
+      const admission = withdrawal ? null : admit(caseId);
       if (action === "confirm" && (typeof revision !== "string" || !/^[0-9a-f]{16}$/u.test(revision))) throw new ValidationError("A confirmation names the consent it was asked on.");
-      return underLock(async () => {
-        const result = await recordRunnerConsentLocked({ trialDir, caseId, action, parts, words, revision: action === "confirm" ? revision : null, now });
-        if (action === "withdraw" && parts.includes("journal")) {
-          previews.dropPreview(caseId, new RuntimeError("This person's journal consent was withdrawn.", { code: "RUNNER_JOURNAL_CONSENT" }));
-          // The withdrawal is committed. Cleanup can take the lock again after this request releases it.
-          void subprocesses.drain({ caseId, kinds: ["preview"] }).catch(() => {});
-        }
-        return result;
-      });
+      return trackPeopleWrite(() => journalAccess.lock(() => {
+        if (admission) check(admission);
+        return journalAccess.recordConsent({ caseId, action, parts, words, revision: action === "confirm" ? revision : null, now }, () => {
+          if (withdrawal && parts.includes("journal")) {
+            previews.dropPreview(caseId, new RuntimeError("This person's journal consent was withdrawn.", { code: "RUNNER_JOURNAL_CONSENT" }));
+            // Cleanup can take the lock again after this committed withdrawal releases it.
+            void subprocesses.drain({ caseId, kinds: ["preview"] }).catch(() => {});
+          }
+        });
+      }), { withdrawal });
     }
   });
 }

@@ -380,6 +380,7 @@ export async function readColdTestAttempt(trialDir, caseId) {
 }
 
 const DIGEST = /^[0-9a-f]{64}$/u;
+const KEYED_DIGEST = /^hmac:[0-9a-f]{64}$/u;
 const MAX_HELD_BACK = 100_000;
 const heldBackPath = (trialDir, caseId) => path.join(clientJournalFolder(trialDir, caseId), QUESTIONS_HELD_BACK_FILE);
 
@@ -409,16 +410,20 @@ export async function readQuestionsHeldBack(trialDir, caseId) {
   try { value = JSON.parse(text); } catch { invalid(`${QUESTIONS_HELD_BACK_FILE} isn't valid JSON.`); }
   exactKeys(value, ["schema_version", "kind", "digests"], QUESTIONS_HELD_BACK_FILE);
   if (value.schema_version !== 1 || value.kind !== "runner_questions_held_back" || !Array.isArray(value.digests) || value.digests.length > MAX_HELD_BACK
-    || !value.digests.every((digest) => typeof digest === "string" && DIGEST.test(digest))) invalid(`${QUESTIONS_HELD_BACK_FILE} isn't the questions tool's.`);
+    || !value.digests.every((digest) => typeof digest === "string" && (DIGEST.test(digest) || KEYED_DIGEST.test(digest)))) invalid(`${QUESTIONS_HELD_BACK_FILE} isn't the questions tool's.`);
   return new Set(value.digests);
 }
 
 // Adds digests to a client's held-back passages, written whole or not at all (mode 0600) and made durable. The caller holds the folder's
 // lock, and the client's journal folder exists.
-export async function addQuestionsHeldBack(trialDir, caseId, digests) {
+export async function addQuestionsHeldBack(trialDir, caseId, digests, { check } = {}) {
   if (!Array.isArray(digests) || !digests.every((digest) => typeof digest === "string" && DIGEST.test(digest))) invalid("Held-back passages are digests.");
-  const all = new Set(await readQuestionsHeldBack(trialDir, caseId));
-  for (const digest of digests) all.add(digest);
+  const previous = await readQuestionsHeldBack(trialDir, caseId);
+  const { ensureJournalFingerprintKey, questionsHoldFingerprint, withJournalFingerprintKey } = await import("./journal-fingerprints.mjs");
+  await ensureJournalFingerprintKey(trialDir, caseId, check, { create: ![...previous].some((digest) => KEYED_DIGEST.test(digest)) });
+  const all = await withJournalFingerprintKey(trialDir, caseId, (key) => new Set(
+    [...previous, ...digests].map((digest) => KEYED_DIGEST.test(digest) ? digest : questionsHoldFingerprint(key, digest))
+  ));
   if (all.size > MAX_HELD_BACK) invalid(`${QUESTIONS_HELD_BACK_FILE} would hold too many passages.`);
   const file = heldBackPath(trialDir, caseId);
   const temporary = `${file}.${randomUUID()}.tmp`;
@@ -432,7 +437,10 @@ export async function addQuestionsHeldBack(trialDir, caseId, digests) {
     throw error;
   }
   await handle.close();
-  try { await fs.rename(temporary, file); } catch (error) {
+  try {
+    await check?.();
+    await fs.rename(temporary, file);
+  } catch (error) {
     await fs.rm(temporary, { force: true });
     throw error;
   }

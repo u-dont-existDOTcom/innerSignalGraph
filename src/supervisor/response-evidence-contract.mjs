@@ -100,8 +100,8 @@ export const responseEvidenceSnapshotSchema = shape({
     omitted: shape({ confirmed_or_reported_client_outbound: integer(), supervisor_only_artifacts: integer(), unresolved_delivery: integer(), source_items: array(omissionSchema) })
   }),
   history_requirements: array(shape({ id, topic: text(1000), why_material: text(1000), source_ids: array(text(340)), disposition: enumeration(["answered_by_sources", "retrieval_requested", "unavailable", "open"]) }), 20),
-  journal: responseEvidenceJournalSchema, snapshot_sha256: sha
-});
+  journal: responseEvidenceJournalSchema, snapshot_sha256: sha, journal_consent_revision: text(220)
+}, ["journal_consent_revision"]);
 const reviewItemProperties = {
   id: text(140), dimension: enumeration(RESPONSE_EVIDENCE_DIMENSIONS), kind: enumeration(["claim", "recommendation", "question_presupposition"]),
   candidate_quote: text(100000), quote_occurrence: integer(1, 100000), source_ids: array(text(340)), assessment: enumeration(RESPONSE_EVIDENCE_ASSESSMENTS), reason: text()
@@ -461,6 +461,7 @@ export function buildResponseEvidenceSnapshot(record, input, { createdAt, priorJ
     owner: structuredClone(owner), revision, parent_snapshot_id: parentSnapshotId, revision_reason: revisionReason,
     candidate_origin: candidateOrigin, original_writer_source_inclusion: candidateOrigin === "backend_produced" ? "verified" : "not_attested", inbound: structuredClone(inbound),
     dependency_binding: computeEvidenceDependencyBinding(record, { inboundTurnId: inbound?.turn_id, inboundSha256: inbound?.exact_text_sha256, lineageRootId: input.lineageRootId }),
+    ...(input.journalConsentRevision === undefined ? {} : { journal_consent_revision: input.journalConsentRevision }),
     ...sources, history_requirements: structuredClone(historyRequirements.slice(-20).filter((entry) => entry.topic?.length <= 1000 && entry.why_material?.length <= 1000)), journal: normalized.journal
   };
   const omissions = snapshot.communication_projection.omitted.source_items;

@@ -20,11 +20,14 @@ function listen(server, port, host) {
   });
 }
 
-function closeServer(server, disconnect = false) {
+function closeServer(server, drained) {
   if (!server?.listening) return Promise.resolve();
   return new Promise((resolve) => {
     server.close(() => resolve());
-    if (disconnect) server.closeAllConnections();
+    if (drained) {
+      const disconnect = () => setImmediate(() => server.closeAllConnections());
+      void drained.then(disconnect, disconnect);
+    }
   });
 }
 
@@ -113,8 +116,10 @@ export async function listenInnerSignalLoopback({
     ipv6Available: Boolean(ipv6),
     servers: [ipv4, ...(ipv6 ? [ipv6] : [])],
     async close() {
-      const shutdown = sharedPrivateTherapyController?.shutdown;
-      await Promise.all([shutdown?.(), closeServer(ipv4, Boolean(shutdown)), closeServer(ipv6, Boolean(shutdown))]);
+      const drained = sharedPrivateTherapyController?.shutdown?.();
+      const closed = Promise.all([closeServer(ipv4, drained), closeServer(ipv6, drained)]);
+      try { await drained; }
+      finally { await closed; }
     }
   };
 }

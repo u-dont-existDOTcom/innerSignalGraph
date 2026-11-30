@@ -103,14 +103,19 @@ export function createPrivateTherapyTurnController({
   const call = (method, args, authContext) => {
     requiredFunction(privateCaseSource[method], `privateCaseSource.${method}`);
     const commitReply = modelRuntime.commitReply;
-    if (commitReply && method === "recordPrivateRuntimeInvocationEvent" && args[2].eventType === "INVOCATION_COMPLETED") {
+    if (commitReply && method === "recordPrivateRuntimeInvocationEvent") {
       const [caseId, turnId, event] = args;
       return commitReply(caseId, (revision) => privateCaseSource[method](caseId, turnId, revision
         ? { ...event, details: { ...event.details, journal_consent_revision: revision } } : event, authContext));
     }
-    if (commitReply && ["freezeResponseEvidence", "commitPrivateRuntimeCandidate", "commitPrivateRuntimeAudit"].includes(method)) {
-      const usesJournal = method === "freezeResponseEvidence" && args[1].journal?.source_items?.some(({ kind }) => kind === "journal_quotation");
-      return commitReply(args[0], () => privateCaseSource[method](...args, authContext), usesJournal);
+    if (commitReply && method === "freezeResponseEvidence") {
+      const [caseId, input] = args;
+      const usesJournal = input.journal?.source_items?.some(({ kind }) => kind === "journal_quotation");
+      return commitReply(caseId, (revision) => privateCaseSource[method](caseId,
+        revision ? { ...input, journalConsentRevision: revision } : input, authContext), usesJournal);
+    }
+    if (commitReply && ["commitPrivateRuntimeCandidate", "commitPrivateRuntimeAudit", "commitPrivateRuntimeEvidenceStale", "transitionPrivateRuntimeTurn"].includes(method)) {
+      return commitReply(args[0], () => privateCaseSource[method](...args, authContext));
     }
     return privateCaseSource[method](...args, authContext);
   };
@@ -221,7 +226,8 @@ export function createPrivateTherapyTurnController({
     let timer;
     try {
       return await Promise.race([
-        Promise.resolve().then(() => journalEvidenceProvider.freezeResponseEvidenceJournal({ caseId, query, ...(expansion ?? {}), maximumTokens: 8000, maximumBytes: 64000, authContext })),
+        Promise.resolve().then(() => journalEvidenceProvider.freezeResponseEvidenceJournal({ caseId, query, ...(expansion ?? {}), maximumTokens: 8000, maximumBytes: 64000, authContext,
+          ...(modelRuntime.journalTicket ? { ticket: modelRuntime.journalTicket(caseId) } : {}) })),
         new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Journal retrieval timed out.")), journalTimeoutMs); })
       ]);
     } catch (error) {
@@ -396,11 +402,7 @@ export function createPrivateTherapyTurnController({
         // candidate, and leave the audit with a different packet from the one the producer saw.
         const record = await loadCase(caseId, authContext);
         const owned = snapshotsFor(record, runtimeTurn);
-        // A resumed turn can have saved quotations before it recorded an invocation result.
-        // Without a recorded consent epoch, it cannot prove those quotations are still authorized.
-        if (owned.some((snapshot) => snapshot.source_items?.some(({ kind }) => kind === "journal_quotation"))) {
-          await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { required: true });
-        }
+        await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { record });
         const governed = evidenceEnforced || owned.length > 0;
         const candidateCompleted = [...runtimeTurn.events].reverse().find(event => {
           if (event.event_type !== "INVOCATION_COMPLETED" || event.stage !== "candidate") return false;
@@ -467,6 +469,7 @@ export function createPrivateTherapyTurnController({
 
       if (runtimeTurn.state === "AUDITING") {
         const record = await loadCase(caseId, authContext);
+        await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { record });
         const candidate = exactCandidate(record, runtimeTurn.current_candidate_id);
         let responseEvidenceInput = null;
         if (candidate.metadata.response_evidence) {
@@ -529,6 +532,7 @@ export function createPrivateTherapyTurnController({
 
       if (runtimeTurn.state === "RECONSTRUCTING") {
         const record = await loadCase(caseId, authContext);
+        await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { record });
         const parent = exactCandidate(record, runtimeTurn.current_candidate_id);
         const sourceAudit = parent.audit_history.at(-1);
         const owned = snapshotsFor(record, runtimeTurn);
@@ -725,8 +729,11 @@ export function createPrivateTherapyTurnController({
   return Object.freeze({
     async run(input) {
       const caseId = input?.caseId;
-      const run = () => executeRun(input);
-      return queued(caseId, () => modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, run) : run());
+      const run = () => queued(caseId, () => {
+        input?.checkAdmission?.();
+        return executeRun(input);
+      });
+      return modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, run) : run();
     },
     // Only the runner trial's controller offers these: the turn's authorization, for the page's stream before it listens (it needs
     // no queue: it reads nothing of the case); its page's reconcile and "Delete this case", which wait for the case's queue; and the
@@ -734,8 +741,12 @@ export function createPrivateTherapyTurnController({
     ...(closesTurns ? {
       authorizeTurn,
       inCaseQueue: (caseId, operation) => queued(caseId, operation),
-      async reconcile({ caseId, afterExchangeId = null, currentConversation = false, authContext } = {}) {
-        return queued(caseId, () => reconcileCase({ caseId, afterExchangeId, currentConversation: currentConversation === true, authContext }));
+      async reconcile({ caseId, afterExchangeId = null, currentConversation = false, authContext, checkAdmission } = {}) {
+        const reconcile = () => queued(caseId, () => {
+          checkAdmission?.();
+          return reconcileCase({ caseId, afterExchangeId, currentConversation: currentConversation === true, authContext });
+        });
+        return modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, reconcile) : reconcile();
       },
       async deleteCase({ caseId, authContext } = {}) {
         return queued(caseId, () => call("deletePrivateCase", [caseId], authContext));

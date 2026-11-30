@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import Ajv2020 from "ajv/dist/2020.js";
 import { ValidationError } from "../core/errors.mjs";
 import { QUOTE_STOPWORDS, lexicalTerms } from "../journal-import/lexical.mjs";
-import { evidenceWordsHeldBy, evidenceWordsShared, openPrivateJournalGraph } from "../journal-import/retrieval.mjs";
+import { evidenceWordsHeldBy, evidenceWordsShared } from "../journal-import/retrieval.mjs";
 import { FRENCH_STOPWORDS } from "../journal-import/word-forms.mjs";
 import { PLANTED_KINDS } from "./cold-test-rule.mjs";
 import { MAX_COLD_QUESTIONS, MAX_KEY_QUOTE_PASSAGES, MAX_QUESTIONS_OF_A_PASSAGE, resolveColdKey, validateColdQuestionsFile } from "./journal-cold-test.mjs";
@@ -226,7 +226,7 @@ const byOrder = (left, right) => {
  * against (`keyPassages`, as `runJournalColdTest` reads them); whether the generation has a word list; and the id of the copy's first
  * passage in source order, of all its passages whatever their lifecycle (`openingId`, openingPassageId).
  */
-export async function readQuestionPassages({ service, auth, caseId, corpusId, before }) {
+export async function readQuestionPassages({ service, auth, caseId, corpusId, before, openGraph }) {
   return service.withJournalCorpus(caseId, corpusId, ACCESS, async ({ corpusStore, cursorSecret, reference }) => {
     if (reference?.active_generation !== before.active_generation || reference.manifest_object_id !== before.manifest_object_id
       || reference.visibility_epoch !== before.visibility_epoch) invalid("COLD_QUESTIONS_SNAPSHOT_CHANGED");
@@ -239,7 +239,7 @@ export async function readQuestionPassages({ service, auth, caseId, corpusId, be
       .map((record) => Object.freeze({ id: record.id, quote: record.data.quote }));
     const lookup = await indexEntries(corpusStore, manifest, "record_lookup");
     const meta = Array.isArray(manifest.indexes?.quote_meta) ? await indexEntries(corpusStore, manifest, "quote_meta") : new Map();
-    const reader = await openPrivateJournalGraph({ corpusStore, cursorSecret, caseId, corpusId, generation: reference.active_generation,
+    const reader = await openGraph({ corpusStore, cursorSecret, caseId, corpusId, generation: reference.active_generation,
       manifestObjectId: reference.manifest_object_id, visibilityEpoch: reference.visibility_epoch, purpose: "session_use" });
     try {
       const passages = [];
@@ -427,8 +427,8 @@ const chunks = (list, size) => Array.from({ length: Math.ceil(list.length / size
  * lock: createGptQuestionsWriter); `exclude`: ids never sampled. `budget` and `fileAims` are the tool's own, given otherwise only by
  * tests. Returns `{ questions, report }`, or stops with a code and a report of numbers only.
  */
-export async function writeColdQuestions({ passages, keyPassages, wordList, worker, askReader, beforeSend = null, heldBack = new Set(),
-  holdBack = async () => {}, readHeldBack = null, exclude = new Set(), random = seededRandom(randomSeed()), timeoutMs = COLD_QUESTIONS_TOOL.timeoutMs, budget = COLD_QUESTIONS_TOOL.budget,
+export async function writeColdQuestions({ passages, keyPassages, wordList, worker, askReader, beforeSend = null, withSend = null, heldBack = new Set(),
+  holdBack = async () => {}, readHeldBack = null, fingerprint = (digest) => digest, exclude = new Set(), random = seededRandom(randomSeed()), timeoutMs = COLD_QUESTIONS_TOOL.timeoutMs, budget = COLD_QUESTIONS_TOOL.budget,
   fileAims = COLD_QUESTIONS_TOOL.aims }) {
   const tool = COLD_QUESTIONS_TOOL;
   if (!Array.isArray(passages) || !Array.isArray(keyPassages) || typeof wordList !== "boolean") invalid("COLD_QUESTIONS_INPUT_INVALID");
@@ -437,6 +437,7 @@ export async function writeColdQuestions({ passages, keyPassages, wordList, work
   if (![budget?.passages, budget?.calls].every((limit) => Number.isSafeInteger(limit) && limit > 0)) invalid("COLD_QUESTIONS_INPUT_INVALID");
   if (![fileAims?.same, fileAims?.other, fileAims?.unanswerable].every((aim) => Number.isSafeInteger(aim) && aim >= 0)) invalid("COLD_QUESTIONS_INPUT_INVALID");
   const held = new Set(heldBack);
+  const hasDigest = (digest) => held.has(fingerprint(digest)) || held.has(digest);
   const report = {
     version: tool.version, language: null,
     // held_back_in_run: places of a writing batch left empty because their passage was held back after the batch was drawn
@@ -462,7 +463,7 @@ export async function writeColdQuestions({ passages, keyPassages, wordList, work
 
   const population = passages.filter((passage) => {
     if (exclude.has(passage.id)) { report.passages.excluded += 1; return false; }
-    if (held.has(passageDigest(passage.quote))) { report.passages.held_back += 1; return false; }
+    if (hasDigest(passageDigest(passage.quote))) { report.passages.held_back += 1; return false; }
     return true;
   });
   report.passages.population = population.length;
@@ -484,12 +485,12 @@ export async function writeColdQuestions({ passages, keyPassages, wordList, work
   // 3.1: each passage the evidence of one question while there are enough for the sixty slots, of two (the rule's limit) when not.
   const usesOfAPassage = population.length >= tool.answerableBatches * tool.batch ? 1 : MAX_QUESTIONS_OF_A_PASSAGE;
   const passageById = new Map(passages.map((passage) => [passage.id, passage]));
-  const isHeld = (passage) => held.has(passageDigest(passage.quote));
+  const isHeld = (passage) => hasDigest(passageDigest(passage.quote));
   // Whether the passage of an id is held back: its words as the reader checked them, or, for a passage that holds a question's evidence
   // quote but that a reply may not quote, the key's (3.4).
   const isHeldId = (id) => {
     const text = passageById.get(id)?.quote ?? keyText.get(id);
-    return typeof text === "string" && held.has(passageDigest(text));
+    return typeof text === "string" && hasDigest(passageDigest(text));
   };
   // Each passage of the copy (those a reply may quote and those a key resolves against), by its digest, as its plain words.
   const passageWords = new Map();
@@ -501,7 +502,7 @@ export async function writeColdQuestions({ passages, keyPassages, wordList, work
   // (3.4): its key check would send them.
   const holdsHeldWords = (text) => {
     const words = ` ${plainWords(text).join(" ")} `;
-    for (const [digest, passage] of passageWords) if (held.has(digest) && words.includes(passage)) return true;
+    for (const [digest, passage] of passageWords) if (hasDigest(digest) && words.includes(passage)) return true;
     return false;
   };
 
@@ -536,7 +537,8 @@ export async function writeColdQuestions({ passages, keyPassages, wordList, work
     for (;;) {
       try {
         const { value } = await worker.call({ system: spec.system, user: JSON.stringify(packet), schema: structuredClone(spec.schema), timeoutMs,
-          stage: `cold_questions_${task}`, beforeSend: guard });
+          stage: `cold_questions_${task}`, beforeSend: guard,
+          ...(withSend ? { withSend: (launch) => withSend(async () => { await guard(); return launch(); }) } : {}) });
         if (!answers(task, value, names, spec.field)) throw coded(FORM);
         return { value };
       } catch (error) {
@@ -556,7 +558,7 @@ export async function writeColdQuestions({ passages, keyPassages, wordList, work
   async function holdBackPassages(list, outcome) {
     report.batches[outcome === "refused" ? "refused" : "dropped_for_form"] += 1;
     const digests = [...new Set(list.map(({ quote }) => passageDigest(quote)))];
-    for (const digest of digests) held.add(digest);
+    for (const digest of digests) held.add(fingerprint(digest));
     report.passages.in_dropped_batches += list.length;
     await holdBack(digests);
   }
@@ -733,7 +735,7 @@ export async function writeColdQuestions({ passages, keyPassages, wordList, work
     const replacements = [];
     for (const slot of skipped.slice(0, tool.batch)) {
       const pool = shuffled((quarters[quarterOf.get(slot.passage.id)] ?? []).filter((passage) => !sent.has(passage.id) && !taken.has(passage.id)
-        && !held.has(passageDigest(passage.quote))), random);
+        && !hasDigest(passageDigest(passage.quote))), random);
       if (!pool.length) continue;
       taken.add(pool[0].id);
       replacements.push({ ...slot, passage: pool[0] });
@@ -745,7 +747,7 @@ export async function writeColdQuestions({ passages, keyPassages, wordList, work
   const context = drawSpread(quarters.map((quarter) => quarter.filter((passage) => !isHeld(passage))), tool.unanswerableBatches * tool.batch, new Set(), random);
   const subjectQueue = [...subjects];
   for (const batch of chunks(context, tool.batch).slice(0, tool.unanswerableBatches)) {
-    await unanswerableBatch(subjectQueue.splice(0, tool.batch), batch.filter((passage) => !held.has(passageDigest(passage.quote))));
+    await unanswerableBatch(subjectQueue.splice(0, tool.batch), batch.filter((passage) => !hasDigest(passageDigest(passage.quote))));
   }
   await checkKeys();
 
@@ -755,7 +757,7 @@ export async function writeColdQuestions({ passages, keyPassages, wordList, work
     const answerableShort = counts.same < tool.needs.same || counts.other < tool.needs.other || counts.planted < tool.needs.planted
       || PLANTED_KINDS.some((kind) => counts.byKind[kind] < tool.needs.plantedOfEachKind);
     if (answerableShort) {
-      const extra = drawSpread(quarters.map((quarter) => quarter.filter((passage) => !sent.has(passage.id) && !held.has(passageDigest(passage.quote)))),
+      const extra = drawSpread(quarters.map((quarter) => quarter.filter((passage) => !sent.has(passage.id) && !hasDigest(passageDigest(passage.quote)))),
         tool.batch, taken, random);
       if (extra.length) {
         const shortKinds = PLANTED_KINDS.flatMap((kind) => Array(Math.max(0, tool.needs.plantedOfEachKind - counts.byKind[kind])).fill(kind));
@@ -768,7 +770,7 @@ export async function writeColdQuestions({ passages, keyPassages, wordList, work
     if (tally().unanswerable < tool.needs.unanswerable && subjectQueue.length) {
       // Its context drawn afresh, spread as the first was, from the passages not held back.
       await unanswerableBatch(subjectQueue.splice(0, tool.batch),
-        drawSpread(quarters.map((quarter) => quarter.filter((passage) => !held.has(passageDigest(passage.quote)))), tool.batch, new Set(), random));
+        drawSpread(quarters.map((quarter) => quarter.filter((passage) => !hasDigest(passageDigest(passage.quote)))), tool.batch, new Set(), random));
     }
     counts = tally();
   }
