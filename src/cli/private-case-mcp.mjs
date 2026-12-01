@@ -92,7 +92,7 @@ const callLog = (event) => { process.stderr.write(`${JSON.stringify(event)}\n`);
 
 // Optional reply-draft tools (off unless INNER_SIGNAL_MCP_SUPERVISOR_DRAFTS is true; see src/server/supervisor-reply-setup.mjs).
 const supervisorReply = await createSupervisorReplyConnector({ access: service, log: callLog }).catch(async (error) => {
-  if (error?.code !== "BAD_SUPERVISOR_SPEND_CAP") throw error;
+  if (!["BAD_SUPERVISOR_SPEND_CAP", "BAD_SUPERVISOR_TRANSPORT"].includes(error?.code)) throw error;
   await new Promise((resolve) => process.stderr.write(`${error.message}\n`, resolve));
   process.exit(1);
 });
@@ -139,7 +139,8 @@ const ready = {
     supervisorReview: supervisorReply.reviewAvailable ? "available" : "unavailable",
     supervisorBackendDrafts: supervisorReply.backendDraftsAvailable ? "available" : "unavailable",
     supervisorDailyCapUsd: supervisorReply.dailyCapUsd,
-    supervisorMonthlyCapUsd: supervisorReply.monthlyCapUsd
+    supervisorMonthlyCapUsd: supervisorReply.monthlyCapUsd,
+    ...(supervisorReply.transport ? { supervisorTransport: supervisorReply.transport } : {})
   } : {}),
   // Present only when the feedback place is on, for the same reason.
   ...(feedback ? { feedback: feedback.health } : {})

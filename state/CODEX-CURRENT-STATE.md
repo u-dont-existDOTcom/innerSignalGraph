@@ -1,5 +1,11 @@
 # Inner Signal Codex current state
 
+## Venice transport for connector draft review — 29 November 2026
+
+- Owner Inbox i89 (12:09 UTC) requested his Venice API key for the connector's Claude calls. On `claude/draft-review-venice-20261129` from `8050a665a` (#257), `INNER_SIGNAL_SUPERVISOR_TRANSPORT=venice` routes Claude audit, repair, and rendering through Venice in API mode, along with extraction and the deeper drafting tiers' Claude calls for backend drafts. Anthropic remains the default. Both local spending caps still apply. Targeted tests use synthetic model responses. Local handoff is for Claude review. Deployment and hosted inbox readback are pending. [Configuration, retention, and spending limits](../docs/PRIVATE-CASE-CONTINUITY.md#connector-tools-for-reply-drafts-off-by-default).
+- Fix round 2 uses Venice's complete reported charge for HTTP 200 settlements and retains the hold when that charge is missing or incomplete. Private review, repair and backend drafting report malformed JSON with a fixed error and the completion length. Status polling returns a remembered provider refusal, including a Venice 402. A failed write for a $0 Venice settlement preserves the refusal and blocks later calls in the process.
+- Fix round 4 (`09750194c`) redacts exact API-key echoes from Anthropic and Venice results and receipts before downstream use. The Venice ledger rounds each reported currency component in whole $0.0000001 units before summing and comparing with the hold. Synthetic tests verify that decrypted review records and invocation events contain no echoed key and that each deep and forensic parse site suppresses malformed completion text. Node 24.18.0 passed 210 targeted tests with 32 independently verified rule removals. Two existing loopback redirect tests were excluded for the offline run. The branch is ready for local read-only review. Hosted intake and deployment remain pending.
+
 ## Anthropic spending caps for connector draft review — 28 November 2026
 
 - **Owner decision and baseline.** Answer `i87 1b` approved using the owner's Anthropic API key for connector draft review with a daily cap. The branch `claude/draft-review-daily-cap-20261128` starts at `main` `4ef61443c` (draft PR #257). Fix round 2 added the owner's monthly spending limit. Fix round 8 addressed the sixth review of `197cfe359` in `eae00e3b6`.

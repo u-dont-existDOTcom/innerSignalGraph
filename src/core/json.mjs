@@ -1,7 +1,6 @@
 import { ValidationError } from "./errors.mjs";
 
-function stripFence(text) {
-  const trimmed = text.trim();
+function stripFence(trimmed) {
   const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
   return fenced ? fenced[1].trim() : trimmed;
 }
@@ -35,22 +34,29 @@ function firstBalancedObject(text) {
   return null;
 }
 
-export function parseModelJson(text, label = "model response") {
-  if (typeof text !== "string" || !text.trim()) {
+export function parseModelJson(text, label = "model response", { privateOutput = false } = {}) {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (!trimmed && !privateOutput) {
     throw new ValidationError(`${label} was empty.`);
   }
 
-  const stripped = stripFence(text);
+  const stripped = stripFence(trimmed);
   const candidates = [stripped, firstBalancedObject(stripped)].filter(Boolean);
   let lastError;
   for (const candidate of candidates) {
     try {
       return JSON.parse(candidate);
     } catch (error) {
-      lastError = error;
+      if (!privateOutput) lastError = error;
     }
   }
 
+  if (privateOutput) {
+    throw new ValidationError("Private model completion was not valid JSON.", {
+      code: "PRIVATE_MODEL_INVALID_JSON",
+      details: { length: typeof text === "string" ? text.length : 0 }
+    });
+  }
   throw new ValidationError(`${label} was not valid JSON.`, {
     cause: lastError,
     details: { preview: stripped.slice(0, 500) }

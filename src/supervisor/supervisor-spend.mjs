@@ -3,6 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { RuntimeError } from "../core/errors.mjs";
 import { anthropicCallCostUsd, anthropicMaximumCallCostUsd, hasAnthropicPrice } from "../providers/anthropic-prices.mjs";
+import { hasVenicePrice, veniceMaximumCallCostUnits, veniceReportedCostUnits } from "../providers/venice-prices.mjs";
 
 export const SUPERVISOR_SPEND_FILENAME = "supervisor-spend.json";
 // The quoted rates resolve to whole tenths of a microdollar per token. Sum integers so
@@ -44,10 +45,13 @@ const ledgerUnreadable = () => new RuntimeError("The supervisor review's spendin
 const reviewClosing = () => new RuntimeError("The supervisor review is shutting down.", {
   code: "SUPERVISOR_REVIEW_UNAVAILABLE"
 });
-const spendAboveHold = () => new RuntimeError("An Anthropic usage receipt exceeded its spending hold.", {
+const spendAboveHold = (transport) => new RuntimeError(transport === "venice"
+  ? "A Venice receipt exceeded its spending hold."
+  : "An Anthropic usage receipt exceeded its spending hold.", {
   code: "SUPERVISOR_SPEND_ABOVE_HOLD"
 });
 const validUnits = (units) => Number.isSafeInteger(units) && units >= 0;
+const usdToUnits = (usd) => usd === null ? null : Math.round(usd * UNITS_PER_USD);
 
 export async function assertRegularSpendFile(file) {
   try {
@@ -112,9 +116,14 @@ function spendForDay(day, disk, remembered) {
   };
 }
 
-export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, now = Date.now }) {
+export function createSupervisorSpendLedger({
+  file, dailyCapUsd, monthlyCapUsd, now = Date.now, transport = "anthropic"
+}) {
+  const venice = transport === "venice";
+  const hasPrice = venice ? hasVenicePrice : hasAnthropicPrice;
   let tail = Promise.resolve();
   let closing = false;
+  let failedUnbilledSettlement = false;
   const blockedDays = new Set();
   const aboveHoldMonths = new Set();
   const holds = new Set();
@@ -150,8 +159,8 @@ export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, 
 
   function assertAdmission(day) {
     if (closing) throw reviewClosing();
-    if (aboveHoldMonths.has(utcMonth(day))) throw spendAboveHold();
-    if (blockedDays.has(day)) throw ledgerUnreadable();
+    if (aboveHoldMonths.has(utcMonth(day))) throw spendAboveHold(transport);
+    if (failedUnbilledSettlement || blockedDays.has(day)) throw ledgerUnreadable();
   }
 
   async function reserve(holdUnits) {
@@ -193,10 +202,11 @@ export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, 
   }
 
   async function runRequest(model, body, maxOutputTokens, request) {
-    if (!hasAnthropicPrice(model)) throw new RuntimeError("This model has no supervisor review price.", { code: "NO_PRICE_FOR_MODEL" });
-    const maximumCost = anthropicMaximumCallCostUsd(model, body, maxOutputTokens);
-    if (maximumCost === null) throw capReached();
-    const holdUnits = Math.round(maximumCost * UNITS_PER_USD);
+    if (!hasPrice(model)) throw new RuntimeError("This model has no supervisor review price.", { code: "NO_PRICE_FOR_MODEL" });
+    const holdUnits = venice
+      ? veniceMaximumCallCostUnits(model, body, maxOutputTokens, UNITS_PER_USD)
+      : usdToUnits(anthropicMaximumCallCostUsd(model, body, maxOutputTokens));
+    if (holdUnits === null) throw capReached();
     let hold;
     for (;;) {
       hold = await enqueue(() => reserve(holdUnits));
@@ -210,19 +220,33 @@ export function createSupervisorSpendLedger({ file, dailyCapUsd, monthlyCapUsd, 
       await enqueue(() => settle(hold, 0));
     }
     let receipt;
+    let requestFailed = false;
     try {
       return await request((value) => { receipt = value; });
+    } catch (error) {
+      requestFailed = true;
+      throw error;
     } finally {
-      const cost = receipt?.unbilled === true ? 0 : anthropicCallCostUsd(model, receipt?.usage);
-      if (cost !== null) {
-        const units = Math.round(cost * UNITS_PER_USD);
+      const unbilled = receipt?.unbilled === true;
+      const units = unbilled ? 0 : venice
+        ? veniceReportedCostUnits(receipt?.cost, UNITS_PER_USD)
+        : usdToUnits(anthropicCallCostUsd(model, receipt?.usage));
+      if (units !== null) {
         const aboveHold = units > hold.units;
         // Block admission as soon as the overage is known, including while settlement waits or fails.
         if (aboveHold) aboveHoldMonths.add(utcMonth(hold.day));
         try {
-          await enqueue(() => settle(hold, units));
+          await enqueue(async () => {
+            try {
+              await settle(hold, units);
+            } catch (error) {
+              if (!venice || !unbilled || !requestFailed) throw error;
+              // Preserve the provider refusal for this caller. Later callers must stop at admission.
+              failedUnbilledSettlement = true;
+            }
+          });
         } finally {
-          if (aboveHold) throw spendAboveHold();
+          if (aboveHold) throw spendAboveHold(transport);
         }
       }
     }
