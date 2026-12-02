@@ -398,7 +398,7 @@ has used its journal, every OpenAI worker handoff requires standing version 2 co
 quotes. The consent check, worker launch and stdin handoff use a single hold of the trial folder's lock. A withdrawal committed
 before handoff stops that packet. A withdrawal after handoff takes effect at the next check. The lock also orders a withdrawal
 against publication of a provisional or delivered reply. A command waits up to ten seconds for that lock. The runner records
-a final answer's first HTTP publication and includes previously published final answers when the page reloads. A final answer
+the first HTTP publication of a client's final answer and includes previously published final answers when the page reloads. A final answer
 whose first publication was refused stays withheld on reload unless its producing consent revision and Delete generation match
 the live ticket and its stored evidence passes the publication check. A reload also withholds stale provisional text. Earlier
 crisis, checker and protective flags continue to govern safety after a consent change, including journal search and kept-plan

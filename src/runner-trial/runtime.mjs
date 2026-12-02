@@ -210,7 +210,7 @@ export function normalizeFindings(checkerId, findings) {
 // `journalGate` (src/runner-trial/journal-gate.mjs), only with response evidence on: before an approved reply written with a client's
 // journal in view is delivered, it asks whether that client's consent still stands (the design for clients, point 5a).
 // `trialDir` is the trial folder, whose lock each journal output to the person is made under (publishGated).
-export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = {}, workerFor, workerSettings = {}, ownerFallbackEnabled = false, keptPlanEnabled = false, numberNowEnabled = false, fixedMessageOnFailureEnabled = false, fixedMessageOnAnyFailureEnabled = false, journalGate = null, trialDir = null, onEvent = () => {}, now = () => Date.now() } = {}) {
+export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = {}, workerFor, workerSettings = {}, ownerFallbackEnabled = false, keptPlanEnabled = false, numberNowEnabled = false, fixedMessageOnFailureEnabled = false, fixedMessageOnAnyFailureEnabled = false, journalGate = null, tracksPagePublication = () => Boolean(journalGate), trialDir = null, onEvent = () => {}, now = () => Date.now() } = {}) {
   if (!privateCaseSource || !parts || typeof workerFor !== "function") throw new ValidationError("The runner trial needs its case source, rule parts and workers.");
   const config = { ...DEFAULT_RUNNER_SETTINGS, ...settings, limits: { ...DEFAULT_RUNNER_SETTINGS.limits, ...(settings.limits ?? {}) } };
   if (!["focused", "whole"].includes(config.writerMode) || !["split", "whole"].includes(config.checkerMode)) throw new ValidationError("Runner trial modes are invalid.", { code: "RUNNER_SETTINGS_INVALID" });
@@ -1357,7 +1357,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
   // publication after the final text has gone to the HTTP response.
   async function publishToPage(caseId, turns, authContext, publish) {
     const result = await publish();
-    if (result !== false) {
+    if (result !== false && tracksPagePublication(caseId)) {
       const unpublished = turns.filter((turn) => turn.delivery && !turn.runner_published_at).map((turn) => turn.id);
       if (unpublished.length) await source("recordRunnerPublication", [caseId, unpublished], authContext);
     }

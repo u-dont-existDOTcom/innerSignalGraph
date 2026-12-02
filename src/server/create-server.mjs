@@ -683,7 +683,9 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
             return await streamRunnerTurn(res, { events: runnerEvents, caseId, runtimeTurnId, authorize, run, keptPlan: runnerKeptPlan });
           }
           const answer = (result) => therapyAnswer(result, { runnerTrial: Boolean(runnerEvents), keptPlan: runnerKeptPlan });
-          if (runnerEvents) return await runnerJsonResponse(res, (publish) => run((result) => publish(answer(result))));
+          if (runnerEvents && automaticPrivateTherapy.tracksPagePublication?.(caseId)) {
+            return await runnerJsonResponse(res, (publish) => run((result) => publish(answer(result))));
+          }
           return await run((result) => send(res, 200, answer(result)));
         }
         if (config.mode !== "mock") {
@@ -918,9 +920,11 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
             caseId, turns, ...(resume ? { resume: { hasConversation: resume.hasConversation === true, nextStartsNewConversation: resume.nextStartsNewConversation === true } } : {})
           });
           if (automaticPrivateTherapy.reconcileForPage) {
-            return await runnerJsonResponse(res, (publish) => automaticPrivateTherapy.reconcileForPage(
+            const reconcile = (publish) => automaticPrivateTherapy.reconcileForPage(
               { ...options, includeResume: runnerKeptPlan }, (result) => publish(payload(result))
-            ));
+            );
+            if (automaticPrivateTherapy.tracksPagePublication?.(caseId)) return await runnerJsonResponse(res, reconcile);
+            return await reconcile((result) => send(res, 200, result));
           }
           const turns = await automaticPrivateTherapy.reconcile(options);
           const resume = runnerKeptPlan ? await automaticPrivateTherapy.resumeStatus({ caseId, authContext }) : null;

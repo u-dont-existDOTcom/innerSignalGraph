@@ -123,6 +123,7 @@ test("every method of the access service refuses a holder of only the reply-draf
     deliverPrivateRuntimeCandidate: () => access.deliverPrivateRuntimeCandidate(CASE_ID, "runtime:x", {}, replyOnly),
     deliverPrivateRuntimeDiscriminator: () => access.deliverPrivateRuntimeDiscriminator(CASE_ID, "runtime:x", {}, replyOnly),
     // The runner trial's records (docs/superpowers/specs/2026-11-21-runner-trial-design.md, section 1).
+    recordRunnerPublication: () => access.recordRunnerPublication(CASE_ID, ["runtime:x"], replyOnly),
     recordRunnerReading: () => access.recordRunnerReading(CASE_ID, "runtime:x", {}, replyOnly),
     recordRunnerCheckerLevel: () => access.recordRunnerCheckerLevel(CASE_ID, "runtime:x", {}, replyOnly),
     recordRunnerProvisional: () => access.recordRunnerProvisional(CASE_ID, "runtime:x", {}, replyOnly),

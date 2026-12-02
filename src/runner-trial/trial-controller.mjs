@@ -119,6 +119,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   const journalGate = clientCases.size > 0 && trialDirectory && typeof privateCaseSource.inspectJournalCorpus === "function"
     ? createRunnerJournalGate({ trialDir: trialDirectory, caseAccessService: privateCaseSource, access: journalAccess })
     : null;
+  const tracksPagePublication = (caseId) => Boolean(journalGate && clientCases.has(caseId));
   const runtime = createRunnerTrialRuntime({
     privateCaseSource,
     parts: parts ?? cutRuleParts(rules.protocol),
@@ -131,6 +132,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     fixedMessageOnFailureEnabled: config.runnerFixedMessageOnFailureEnabled === true,
     fixedMessageOnAnyFailureEnabled: config.runnerFixedMessageOnAnyFailureEnabled === true,
     journalGate,
+    tracksPagePublication,
     trialDir: trialDirectory,
     onEvent: hub.publish,
     now
@@ -251,6 +253,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   const loggedController = Object.freeze({
     ...controller,
     workGate,
+    tracksPagePublication,
     run: (input) => runReply(input, (request) => controller.run(request)),
     reconcile: (input) => runReply(input, (request) => controller.reconcile(request)),
     runForPage: (input, publish) => runReply(input, (request) => controller.run(request), { publish }),
