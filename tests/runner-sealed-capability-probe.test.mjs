@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { createSubprocessRegistry, manageSubprocess } from "../src/core/subprocess.mjs";
+import { createSubprocessRegistry, manageSubprocess, runSubprocess } from "../src/core/subprocess.mjs";
 import { TRIAL_FOLDER_LOCK_FILE, withTrialFolderLock } from "../src/runner-trial/folder-lock.mjs";
 import { SealedClaudeWorker } from "../src/runner-trial/sealed-claude.mjs";
 import { SealedCodexWorker } from "../src/runner-trial/sealed-codex.mjs";
@@ -25,6 +25,29 @@ test("an unscoped subprocess settles on ordinary close without probing or killin
   await settle("ordinary close");
   assert.equal(await result, "ordinary close");
   assert.deepEqual(calls, []);
+});
+
+test("unscoped timeouts reject immediately like main while runner timeouts verify group exit", async (t) => {
+  if (process.platform === "win32") return t.skip("POSIX process group probes");
+  const realKill = process.kill;
+  const kills = [];
+  const probes = [];
+  let pretendGroupAlive = true;
+  t.mock.method(process, "kill", (pid, signal) => {
+    if (pid >= 0) return realKill(pid, signal);
+    if (signal === 0 && pretendGroupAlive) { probes.push(pid); return; }
+    if (signal === "SIGKILL") kills.push({ pid, at: performance.now() });
+    return realKill(pid, signal);
+  });
+  const registry = createSubprocessRegistry();
+  t.after(async () => { pretendGroupAlive = false; await registry.drain(); });
+  const options = { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], timeoutMs: 30, label: "Synthetic CLI" };
+  await assert.rejects(runSubprocess(options), { code: "PROVIDER_ERROR", message: "Synthetic CLI timed out after 30 ms." });
+  assert.ok(kills.length === 1 && performance.now() - kills[0].at < 100, "the timeout settles before the runner's 100 ms grace");
+  assert.deepEqual(probes, []);
+
+  await assert.rejects(registry.run({ kind: "reply" }, () => runSubprocess(options)), { code: "SUBPROCESS_GROUP_STILL_RUNNING" });
+  assert.ok(probes.length > 1, "runner timeout waits and probes for the scoped group to exit");
 });
 
 const WORKERS = [

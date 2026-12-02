@@ -33,7 +33,7 @@ export const RUNNER_CLIENTS_VERSION = 2;
 // 1 was the command's ("their words and excerpts going to the companies running the workers"), which names neither the reading nor OpenAI.
 export const JOURNAL_CONSENT_WORDS_VERSION = 2;
 export const JOURNAL_CONSENT_WORDS = "InnerSignal may use my journal in these sessions. When it is added, the whole journal goes to OpenAI, whose model (GPT) reads all of it before it is copied in; in the sessions and their tests, my words and excerpts of my journal go to Anthropic and OpenAI, whose models answer, check and write the test's questions.";
-// The Journal-tab consent's words (the owner's answer i80 3a): new with this build, and shown to him with it (design, section 12).
+// The owner approved these exact Journal-tab consent words on 1 December 2026 (i93 2a).
 export const TAB_CONSENT_WORDS = "The person who runs these sessions may see my Journal tab on their computer: the days I wrote on, and short passages of my journal in my own words, with their dates.";
 
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;

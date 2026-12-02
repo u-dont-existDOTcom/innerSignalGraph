@@ -252,13 +252,51 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     });
   }
 
+  function usedJournal(caseId, record) {
+    if (caseReadJournal(record)) journalCases.add(caseId);
+    return journalCases.has(caseId);
+  }
+
+  // The request keeps its original ticket. A matching stamp still needs the live ticket check
+  // at the send or publication boundary, where withdrawal and Delete share the folder lock.
+  function storedReplyBinding(caseId) {
+    const ticket = journalTicket(caseId);
+    return ticket ? { revision: ticket.revision, generation: ticket.generation } : undefined;
+  }
+
+  function matchesReplyBinding(caseId, artifact) {
+    const ticket = journalTicket(caseId);
+    const binding = artifact?.journal_reply_binding;
+    return Boolean(ticket && binding?.revision === ticket.revision && binding.generation === ticket.generation);
+  }
+
+  function checkReplyArtifacts(caseId, turn) {
+    const artifacts = [turn?.runner_reading, turn?.provisional].filter(Boolean);
+    if (artifacts.some((artifact) => !matchesReplyBinding(caseId, artifact))) throw gateClosed();
+    return artifacts.map((artifact) => artifact.journal_reply_binding.revision);
+  }
+
+  // Keep conversation membership and checked deliveries. Only the unchecked reading and
+  // provisional words depend on the ticket that produced them.
+  function withCurrentReplyArtifacts(caseId, record) {
+    if (!usedJournal(caseId, record)) return record;
+    return { ...record, runtime_turns: record.runtime_turns.map((turn) => {
+      const { runner_reading: reading, provisional } = turn;
+      return {
+        ...turn,
+        ...(reading && !matchesReplyBinding(caseId, reading) ? { runner_reading: { ...reading, readers: {} } } : {}),
+        ...(provisional && !matchesReplyBinding(caseId, provisional) ? { provisional: null } : {})
+      };
+    }) };
+  }
+
   async function checkStoredReplyConsent(caseId, turn, { record = null, completed = null, required = false, authContext } = {}) {
     const snapshots = (record?.response_evidence_snapshots ?? []).filter((snapshot) =>
       snapshot.owner?.kind === "runtime_turn" && snapshot.owner.runtime_turn_id === turn.id);
     const events = turn.events ?? [];
     const revisionOf = (event) => event?.details?.journal_consent_revision;
-    const caseUsedJournal = journalCases.has(caseId) || caseReadJournal(record);
-    if (caseUsedJournal) journalCases.add(caseId);
+    const caseUsedJournal = usedJournal(caseId, record);
+    const artifactRevisions = caseUsedJournal ? checkReplyArtifacts(caseId, turn) : [];
     if (snapshots.some((snapshot) => !snapshot.journal_consent_revision && (
       holdsQuotation(snapshot.source_items) || (caseUsedJournal && !snapshotOfConversationAlone(snapshot))
     ))) throw gateClosed();
@@ -279,8 +317,11 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     }
     const revisions = new Set([
       ...snapshots.map((snapshot) => snapshot.journal_consent_revision),
-      ...events.map(revisionOf)
+      ...events.map(revisionOf),
+      ...artifactRevisions
     ].filter(Boolean));
+    // A genuinely new turn (or an unanswered one with no stored artifacts) may have no
+    // revision yet. A reading or provisional in a journal-used case was checked above.
     if (!revisions.size && !required) return;
     const ticket = journalTicket(caseId);
     if (!ticket || revisions.size !== 1 || !revisions.has(ticket.revision)) throw gateClosed();
@@ -481,7 +522,8 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     fallbackTimers.add(key);
     let armed = false;
     try {
-      const turn = (await readRecord(caseId, authContext))?.runtime_turns?.find((entry) => entry.id === runtimeTurn.id);
+      const record = await readRecord(caseId, authContext);
+      const turn = record && withCurrentReplyArtifacts(caseId, record).runtime_turns.find((entry) => entry.id === runtimeTurn.id);
       if (!turn || isFinishedRuntimeTurn(turn) || showsNumber(turn)) return;
       const arrived = Date.parse(runtimeTurn.created_at);
       const delay = Number.isFinite(arrived) ? Math.max(0, arrived + EMERGENCY_LINE_FALLBACK_MS - now()) : EMERGENCY_LINE_FALLBACK_MS;
@@ -497,7 +539,8 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     }
   }
   async function fallbackLine(caseId, runtimeTurnId, authContext) {
-    const turn = (await readRecord(caseId, authContext))?.runtime_turns?.find((entry) => entry.id === runtimeTurnId);
+    const record = await readRecord(caseId, authContext);
+    const turn = record && withCurrentReplyArtifacts(caseId, record).runtime_turns.find((entry) => entry.id === runtimeTurnId);
     if (!turn || isFinishedRuntimeTurn(turn) || showsNumber(turn)) return;
     // The fixed line's mutation keeps the Delete write check. Its internal
     // read cannot wait for the folder lock while holding the vault queue.
@@ -541,14 +584,15 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
       receipts = error.receipts ?? [];
     }
     const stored = { ...(reading ?? { level: "unclear", unread: true }), receipts };
-    const keepReading = () => source("recordRunnerReading", [caseId, runtimeTurn.id, { conversationId, readers: { crisis: stored } }], authContext);
+    const journalReplyBinding = storedReplyBinding(caseId);
+    const keepReading = () => source("recordRunnerReading", [caseId, runtimeTurn.id, { conversationId, readers: { crisis: stored }, journalReplyBinding }], authContext);
     await (reading ? commitReply(caseId, keepReading) : keepReading());
-    await showFirstWords({ caseId, runtimeTurn, conversationId, priorCrisisConversation, levelsNow, numberShown, reading, authContext });
+    await showFirstWords({ caseId, runtimeTurn, conversationId, priorCrisisConversation, levelsNow, numberShown, reading, journalReplyBinding, authContext });
     return stored;
   }
 
   // What the crisis reading (null when the reader gave none) calls for at once: the provisional reply, or the emergency line.
-  async function showFirstWords({ caseId, runtimeTurn, conversationId, priorCrisisConversation, levelsNow, numberShown, reading, authContext }) {
+  async function showFirstWords({ caseId, runtimeTurn, conversationId, priorCrisisConversation, levelsNow, numberShown, reading, journalReplyBinding, authContext }) {
     // The level the first words go by: the reading's own, or, for a turn read number_now (switch on), acted or about to.
     const firstWordsLevel = numberNowRead(reading) ? "acted_or_about_to" : reading?.level;
     const allowsProvisional = Boolean(reading) && config.provisionalLevels.includes(firstWordsLevel);
@@ -566,7 +610,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
         const shown = await publishGated({
           caseId, authContext,
           publish: async () => {
-            await source("recordRunnerProvisional", [caseId, runtimeTurn.id, { exactText: reading.provisional_reply.trim(), checks }], authContext);
+            await source("recordRunnerProvisional", [caseId, runtimeTurn.id, { exactText: reading.provisional_reply.trim(), checks, journalReplyBinding }], authContext);
             emit(caseId, runtimeTurn.id, { type: "provisional", text: reading.provisional_reply.trim() });
             return true;
           },
@@ -574,7 +618,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
         });
         if (!shown && firstWordsLevel === "acted_or_about_to") await showEmergencyLine(caseId, runtimeTurn, "provisional_not_shown", authContext);
       } else {
-        await source("recordRunnerReading", [caseId, runtimeTurn.id, { conversationId, readers: { provisional_refused: { problems } } }], authContext);
+        await source("recordRunnerReading", [caseId, runtimeTurn.id, { conversationId, readers: { provisional_refused: { problems } }, journalReplyBinding: storedReplyBinding(caseId) }], authContext);
         if (firstWordsLevel === "acted_or_about_to") await showEmergencyLine(caseId, runtimeTurn, "provisional_not_shown", authContext);
       }
     } else if (firstWordsLevel === "acted_or_about_to" && !(config.provisionalTurns === "first" && numberShown)) {
@@ -618,8 +662,10 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
   // evidence is frozen, readBeforeEvidence below) takes a reading the turn has stored instead of calling its reader again, and completes
   // the first words of one a restart interrupted; a stored provisional reply or line is never shown twice.
   async function readTurn({ caseId, runtimeTurn, userInput, authContext, reuse = false }) {
-    const record = await load(caseId, authContext);
-    const turn = record.runtime_turns.find((entry) => entry.id === runtimeTurn.id);
+    const raw = await load(caseId, authContext);
+    const turn = raw.runtime_turns.find((entry) => entry.id === runtimeTurn.id);
+    if (usedJournal(caseId, raw)) checkReplyArtifacts(caseId, turn);
+    const record = withCurrentReplyArtifacts(caseId, raw);
     const stored = reuse ? turn?.runner_reading?.readers ?? {} : {};
     const conversationId = conversationIdFor(record, reuse && turn ? turn : runtimeTurn, userInput);
     const view = conversationView(record, conversationId, runtimeTurn);
@@ -631,12 +677,16 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     const firstWords = { caseId, runtimeTurn, conversationId, priorCrisisConversation, levelsNow, numberShown, authContext };
     const [, boxes, protection] = await Promise.all([
       !stored.crisis ? runCrisisReader({ ...firstWords, view })
-        : turn.provisional ? null : showFirstWords({ ...firstWords, reading: stored.crisis.unread === true ? null : stored.crisis }),
+        : turn.provisional ? null : showFirstWords({
+          ...firstWords,
+          reading: stored.crisis.unread === true ? null : stored.crisis,
+          journalReplyBinding: turn.runner_reading.journal_reply_binding
+        }),
       stored.boxes ?? runBoxPicker({ caseId, runtimeTurn, view, authContext }),
       stored.protection ?? runProtectionReader({ caseId, runtimeTurn, view, record, authContext })
     ]);
     const resume = keptPlanEnabled ? resumeReadingFor(record, runtimeTurn, conversationId, userInput) : null;
-    const { readers } = await commitReply(caseId, () => source("recordRunnerReading", [caseId, runtimeTurn.id, { conversationId, readers: { boxes, protection, ...(resume ? { resume } : {}) } }], authContext));
+    const { readers } = await commitReply(caseId, () => source("recordRunnerReading", [caseId, runtimeTurn.id, { conversationId, readers: { boxes, protection, ...(resume ? { resume } : {}) }, journalReplyBinding: storedReplyBinding(caseId) }], authContext));
     return { readers, conversationId, view };
   }
   // A turn's stored readings once all three readers' are there, else null.
@@ -648,10 +698,11 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
   async function readingsReadBefore({ caseId, runtimeTurn, userInput, authContext }) {
     const record = await load(caseId, authContext);
     const turn = record.runtime_turns.find((entry) => entry.id === runtimeTurn.id);
+    if (usedJournal(caseId, record)) checkReplyArtifacts(caseId, turn);
     const readers = readingsOf(turn);
     if (!readers) return readTurn({ caseId, runtimeTurn, userInput, authContext, reuse: true });
     const conversationId = turn.runner_reading.conversation_id;
-    return { readers, conversationId, view: conversationView(record, conversationId, runtimeTurn) };
+    return { readers, conversationId, view: conversationView(withCurrentReplyArtifacts(caseId, record), conversationId, runtimeTurn) };
   }
 
   // The case state after this turn's readings: the risk record from the crisis reading, the compatibility record from the
@@ -854,7 +905,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     // has been read as one about wanting to die (or of someone who has acted or is about to) by any reader or checker, this turn's own
     // check included. No search is made for it then, the message's own or the repair's, and no snapshot of it holds a quotation.
     async journalWithheld({ caseId, runtimeTurn, authContext }) {
-      return withheldFrom(await load(caseId, authContext), runtimeTurn.id);
+      return withheldFrom(withCurrentReplyArtifacts(caseId, await load(caseId, authContext)), runtimeTurn.id);
     },
 
     // `turnRead`: the controller had the turn read before its evidence was frozen (readBeforeEvidence).
@@ -866,12 +917,12 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
       if (keptPlanEnabled && readers.crisis?.unread !== true && readers.crisis?.asks_to_delete_plan === true) {
         await source("deleteRunnerKeptPlans", [caseId, { reason: "asked_in_conversation", runtimeTurnId: runtimeTurn.id }], authContext);
       }
-      let fresh = await load(caseId, authContext);
+      let fresh = withCurrentReplyArtifacts(caseId, await load(caseId, authContext));
       let freshTurn = fresh.runtime_turns.find((turn) => turn.id === runtimeTurn.id);
       // The writer's leave to offer to keep the plan is stored before it writes, so it is given once per conversation.
       if (keptPlanEnabled && !freshTurn.runner_reading.readers.kept_plan_offer && mayOfferToKeepPlan(fresh, freshTurn, conversationId)) {
-        await commitReply(caseId, () => source("recordRunnerReading", [caseId, runtimeTurn.id, { conversationId, readers: { kept_plan_offer: { may_offer: true } } }], authContext));
-        fresh = await load(caseId, authContext);
+        await commitReply(caseId, () => source("recordRunnerReading", [caseId, runtimeTurn.id, { conversationId, readers: { kept_plan_offer: { may_offer: true } }, journalReplyBinding: storedReplyBinding(caseId) }], authContext));
+        fresh = withCurrentReplyArtifacts(caseId, await load(caseId, authContext));
         freshTurn = fresh.runtime_turns.find((turn) => turn.id === runtimeTurn.id);
       }
       const keptPlan = keptPlanEnabled ? keptPlanContextOf(fresh, freshTurn, conversationId) : null;
@@ -909,7 +960,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     async auditCandidate({ caseId, candidate, journalEvidence = null, responseEvidence = null, authContext }) {
       const inclusion = evidenceInclusion(responseEvidence);
       if (responseEvidence && config.checkerMode !== "whole") throw new ValidationError("Response evidence in the runner trial needs the whole checker.", { code: "RUNNER_SETTINGS_INVALID" });
-      const record = await load(caseId, authContext);
+      const record = withCurrentReplyArtifacts(caseId, await load(caseId, authContext));
       const runtimeTurn = record.runtime_turns.find((turn) => turn.current_candidate_id === candidate.id);
       if (!runtimeTurn?.runner_reading) throw new ValidationError("The runner trial audits only its own turns.");
       emit(caseId, runtimeTurn.id, { type: "status", step: candidate.parent_candidate_id ? "checking the repair" : "checking" });
@@ -1068,7 +1119,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
 
     async repairCandidate({ caseId, candidate, journalEvidence = null, responseEvidence = null, authContext }) {
       const inclusion = evidenceInclusion(responseEvidence);
-      const record = await load(caseId, authContext);
+      const record = withCurrentReplyArtifacts(caseId, await load(caseId, authContext));
       const runtimeTurn = record.runtime_turns.find((turn) => turn.current_candidate_id === candidate.id);
       emit(caseId, runtimeTurn.id, { type: "status", step: "repairing" });
       const readers = runtimeTurn.runner_reading?.readers ?? {};
@@ -1126,17 +1177,24 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
       });
     },
 
-    async reconciledTurns({ caseId, turns, recovered, protectedTurns, record, authContext }) {
-      // Delivery already in the transcript is available on reload. A newly
-      // finished turn or a provisional reply still needs its publication check.
-      if (!protectedTurns.length || !caseReadJournal(record)) return turns;
+    async reconciledTurns({ caseId, turns, recovered, record, authContext }) {
+      if (!record || !usedJournal(caseId, record) || (!recovered.length && !turns.some((turn) => turn.provisional))) return turns;
+      // Earlier deliveries belong to the transcript. A newly recovered delivery still needs its full
+      // publication check. Each provisional is independently withheld if its authority is missing or stale.
+      const provisionalByExchange = new Map(record.runtime_turns.map((turn) => [turn.exchange_id, turn.provisional]));
+      const filterProvisional = (allowed) => turns.map((turn) =>
+        turn.provisional && (!allowed || !matchesReplyBinding(caseId, provisionalByExchange.get(turn.exchangeId)))
+          ? { ...turn, provisional: null }
+          : turn);
       return publishGated({
-        caseId, authContext, refuse: () => { throw gateClosed(); },
-        publish: async () => {
-          for (const turn of protectedTurns) {
-            await checkStoredReplyConsent(caseId, turn, { record, required: recovered.has(turn.id), authContext });
-          }
-          return turns;
+        caseId, authContext,
+        verify: async () => {
+          for (const turn of recovered) await checkStoredReplyConsent(caseId, turn, { record, required: true, authContext });
+        },
+        publish: () => filterProvisional(true),
+        refuse: () => {
+          if (recovered.length) throw gateClosed();
+          return filterProvisional(false);
         }
       });
     },
@@ -1300,7 +1358,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
   // `journalHold`: an approved reply held back because the journal gate closed (deliverApproved); the store closes an approved turn
   // for it only when the turn read the journal.
   async function closeTurn({ caseId, runtimeTurn, reasonCode, assistantTurnId, eventId, authContext, journalHold = false }) {
-      const record = await load(caseId, authContext);
+      const record = withCurrentReplyArtifacts(caseId, await load(caseId, authContext));
       const turn = record.runtime_turns.find((entry) => entry.id === runtimeTurn.id);
       if (isFinishedRuntimeTurn(turn)) return;
       const conversationId = turn.runner_reading?.conversation_id ?? null;

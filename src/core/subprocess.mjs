@@ -235,11 +235,13 @@ export async function runSubprocess({
     cwd, env, stdio, shell: false, detached: process.platform !== "win32"
   });
   const { result, settle, kill } = manageSubprocess(child, { signal, onFinish: () => clearTimeout(timer) });
+  const scoped = Boolean(subprocessScope.getStore());
   timer = setTimeout(() => {
     const error = new ProviderError(`${label} timed out after ${timeoutMs} ms.`, {
       details: { command, args }
     });
-    void settle(error, { failed: true, graceMs: TIMEOUT_GRACE_MS, force: true });
+    if (!scoped) kill();
+    void settle(error, { failed: true, graceMs: TIMEOUT_GRACE_MS, force: scoped });
   }, timeoutMs);
 
   child.on("error", (cause) => {

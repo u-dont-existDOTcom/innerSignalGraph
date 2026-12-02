@@ -404,8 +404,8 @@ of their own. **The owner's own journal is stage 3, a later pull request.** In s
 case and exposes journal controls and consent state only for clients. The version 2 client-list format keeps `own_journal` as a
 null compatibility field. A value left there by the earlier draft cannot grant access or reserve a sealed server copy. The command
 `--journal-consent` shows and records version 2's words for the client's journal consent.
-A consent can be recorded for a client added since the start. The grant takes effect from the next start. The Journal-tab consent
-uses the words from draft pull request #256 for display and recording. Those words await the owner's approval.
+A consent can be recorded for a client added since the start. The grant takes effect from the next start. The owner approved
+these exact words for display and recording on 1 December 2026 (i93 2a).
 
 > The person who runs these sessions may see my Journal tab on their computer: the days I wrote on, and short passages of my journal in my own words, with their dates.
 
@@ -974,8 +974,11 @@ approval.
 - Page admission captures the client's consent ticket and deletion generation in one trial-folder lock hold. Protected file opens
   check the original authority under the same lock hold as the open. Reading and decrypting an already-open handle can finish
   after withdrawal or Delete. The tracked page reply and reconcile also check the deletion generation at each guarded case-file
-  open, including the kept-plan status read. The timed emergency line's fixed-text mutation does not take the read fence inside
-  the vault queue. Its write still checks the local Delete mark.
+  open, including the kept-plan status read.
+- After Delete commits its pending mark, the timed emergency line's vault mutation can still open and decrypt the case locally.
+  The deferred reply log can also open and decrypt it locally when a page reply is refused after restart. These reads send and
+  show no case text, and Delete finishes afterward. The timer keeps its local Delete check on the write. Taking the page's read
+  fence inside the vault queue would reverse the lock order of a guarded reply write.
 - A sealed import that stops can open the vault under its cleanup grant to inspect and discard only the same unnamed import and
   release its reservation. This rollback uses the trial-folder lock and can run after withdrawal or a pending Delete. Delete
   waits for that tracked work before removing the case. A failed drain leaves the pending Delete mark in place.
@@ -990,23 +993,21 @@ approval.
   syncing the directory and verifying the new file share another checked lock hold. Runner startup takes the private vault's
   writer lock and removes leftover journal-object temporary envelopes, including from withdrawn and deleted cases, without
   opening their contents. An accepted Cancel stops the upload at its next protected action.
-- For a case that has read its journal, the first write of a JSON reply or NDJSON final line checks the original request ticket
-  under the trial-folder lock, whether the turn delivered or closed unanswered. Reconcile also checks before publishing a newly
-  finished turn or any provisional text. When that check fails, the response carries a fixed error without reply, provisional,
-  or case-state text. An earlier delivered reply can still appear on reload under the existing transcript rule.
-  A response already started can finish arriving, and a local worker already handed a packet can continue processing it.
+- The first stored reading and provisional each carry the consent revision and Delete generation of their original request.
+  Once a case has read its journal, a missing or mismatched binding withholds the artifact from same-ID retries, resumed
+  writers, and later reader packets. The first JSON write or NDJSON final line rechecks the original authority under the
+  trial-folder lock. On reload, reconcile preserves earlier delivered turns and omits provisional text whose authority cannot
+  be verified. A delivery newly recovered during that reconcile still passes its publication check. A response already started
+  can finish arriving, and a local worker already handed a packet can continue processing it.
 - A client case that has never read its journal can continue under section 4.3. For a case that has used its journal, withdrawal
   closes the journal gate for the whole case. The named copy stays published and unused until consent is confirmed again or the
   case is deleted (i77 4a and i75 2a).
 - With the trial on, shutdown waits up to 15 seconds for its work and folder-lock barriers and for active HTTP requests on both
   listeners, including supervisor submissions. An incomplete shutdown exits nonzero. With the trial off, the listeners wait for
   active HTTP requests to finish without the runner deadline.
-- The existing supervisor draft route can send wording from earlier delivered replies or unsent drafts as case context while
-  a runner client's consent is withdrawn. Generic case-state and run-log reads can open the vault while Delete is pending.
-  Owner-only Turn Details can show stored drafts and checker findings containing journal wording. It checks owner and case
-  access and has no journal-consent or pending-Delete fence. The in-session journal endpoint can append to `journal_entries`
-  under a case-write grant without the runner's journal-consent or pending-Delete fence. Terminal `--copy-key` can create or
-  display a public recipient key without standing journal consent. The page's key action and both sealed imports require consent.
+- The no-model fixtures run with response evidence off and without a case that has read its journal. They have no traps for JSDOM
+  resource loads, parent-process DNS or UDP, or transports inside the parser child. The parser has a separate sandbox fixture.
+  The before-and-after preview comparison misses a temporary write removed between the two snapshots.
 - Delete leaves a random generation keyed by the trial case ID in the private trial folder, so a terminal operation admitted before
   Delete cannot recreate the case's source tie. The generation carries no journal content.
 - The encrypted objects of a previous sealed copy can remain until Delete. If an unfinished import's rollback fails, the
@@ -1015,7 +1016,12 @@ approval.
   (daily-note folders) has no days with writing and no months for then and now.
 - Word's headers, footers, footnotes, comments and text boxes aren't read, nor PDF pages without text.
 - The questions tool needs 24 passages to draw from. The preview only reports whether the estimated count reaches that floor.
-- The Journal-tab consent's displayed words await the owner's approval. The tests use invented journals.
+### Pre-existing paths tracked in follow-up `p-turn-details-consent`
+
+- The supervisor draft route can send earlier journal wording to a model while journal consent is withdrawn.
+- Turn Details and generic case state can show stored journal wording after withdrawal.
+- Generic case-state and Run log reads, and the in-session journal append, run without the runner's consent and pending-Delete fences.
+- Terminal `--copy-key` can create or display a public recipient key without checking standing journal consent.
 
 ### Stage 3 and related later work
 

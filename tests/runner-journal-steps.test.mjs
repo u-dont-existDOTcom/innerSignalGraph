@@ -171,6 +171,10 @@ function request(address, { method = "GET", headers = {}, body = null, onBodyRea
 const listWith = (clients, ownJournal = null) => ({ schema_version: 2, own_journal: ownJournal, clients });
 const client = (caseId, label, journal = {}) => ({ case_id: caseId, label, added_at: T0, journal: { corpus_id: null, consent: null, tab_consent: null, ...journal } });
 
+test("the Journal-tab consent pins the owner's approved wording byte for byte (i93 2a)", () => {
+  assert.equal(TAB_CONSENT_WORDS, "The person who runs these sessions may see my Journal tab on their computer: the days I wrote on, and short passages of my journal in my own words, with their dates.");
+});
+
 test("the client list's version 2: a version 1 file is read as version 2 with its consents in version 1's words, every write is version 2, and a list of another shape is refused", async (t) => {
   const home = await tempDir(t, "runner-list");
   const v1 = { schema_version: 1, clients: [{ case_id: CASE_A, label: "Synthetic A", added_at: T0, journal: { corpus_id: null, consent: { confirmed_at: T0, withdrawn_at: null } } }] };

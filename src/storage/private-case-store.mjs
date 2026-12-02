@@ -1670,7 +1670,7 @@ export function createEncryptedPrivateCaseStore({
     // The runner trial's readers' results for one turn, each reader's stored once, before anything that rests on it is shown.
     // A later call adds readers not yet stored and never changes one already there (a rerun reuses the first reading). The
     // conversation the turn belongs to is fixed by the first call.
-    async recordRunnerReading(caseId, runtimeTurnId, { conversationId, readers = {} }) {
+    async recordRunnerReading(caseId, runtimeTurnId, { conversationId, readers = {}, journalReplyBinding }) {
       let stored = null;
       await mutate(caseId, (record) => {
         const runtimeTurn = runtimeTurnIn(record, runtimeTurnId);
@@ -1684,6 +1684,7 @@ export function createEncryptedPrivateCaseStore({
           schema_version: 1,
           conversation_id: conversationId,
           recorded_at: existing?.recorded_at ?? now(),
+          ...(!existing && journalReplyBinding ? { journal_reply_binding: structuredClone(journalReplyBinding) } : {}),
           readers: { ...(existing?.readers ?? {}), ...structuredClone(Object.fromEntries(added)) }
         };
         validatePrivateRuntimeTurn(runtimeTurn);
@@ -1718,7 +1719,7 @@ export function createEncryptedPrivateCaseStore({
       return stored;
     },
     // A provisional reply (the owner's 3, question i62), stored when it is shown; immutable once stored.
-    async recordRunnerProvisional(caseId, runtimeTurnId, { exactText, checks = [] }) {
+    async recordRunnerProvisional(caseId, runtimeTurnId, { exactText, checks = [], journalReplyBinding }) {
       let stored = null;
       await mutate(caseId, (record) => {
         const runtimeTurn = runtimeTurnIn(record, runtimeTurnId);
@@ -1728,7 +1729,10 @@ export function createEncryptedPrivateCaseStore({
           return null;
         }
         if (isFinishedRuntimeTurn(runtimeTurn)) throw new ValidationError("A finished runtime turn takes no provisional reply.");
-        runtimeTurn.provisional = { exact_text: exactText, sha256: sha256ExactText(exactText), checks: structuredClone(checks), shown_at: now() };
+        runtimeTurn.provisional = {
+          exact_text: exactText, sha256: sha256ExactText(exactText), checks: structuredClone(checks), shown_at: now(),
+          ...(journalReplyBinding ? { journal_reply_binding: structuredClone(journalReplyBinding) } : {})
+        };
         validatePrivateRuntimeTurn(runtimeTurn);
         stored = structuredClone(runtimeTurn.provisional);
         return record;

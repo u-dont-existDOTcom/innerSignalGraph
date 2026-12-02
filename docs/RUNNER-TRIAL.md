@@ -161,15 +161,28 @@ During an upload, Cancel gives the stop request and any retries together up to t
 report that it stopped or that the copy was already kept. If the stop request times out, the page leaves the upload open and you
 can retry Cancel. Whole-journal reading, copying a file into the vault and using your own journal come in a later pull request.
 
-The page takes the client's original consent ticket and Delete generation together. If the case has read its journal, the
-first reply write checks that ticket under the trial-folder lock for delivered and unanswered turns. Reconcile checks it before
-showing a newly finished turn or provisional text and checks Delete before opening the case for kept-plan status. A stale
-ticket gives a fixed error without reply or provisional text. Earlier delivered replies can still appear on reload. A response
-that already started can finish arriving.
+The page takes the client's original consent ticket and Delete generation together. The first stored reading and provisional reply
+each carry that revision and generation. Once the case has read its journal, a stale or unbound artifact is withheld from retries,
+model packets and the first reply write. A reload keeps earlier delivered replies and omits only the provisional text whose
+authority fails verification. Newly recovered deliveries still pass the reply publication check. Reconcile also checks Delete before
+opening the case for kept-plan status. A response that already started can finish arriving.
 
-A stopped sealed import can reopen the vault under its cleanup grant to inspect and discard its own unnamed copy. Delete waits
-for this rollback. The timed emergency line's fixed-text write keeps its local Delete check and avoids taking the read fence
-inside the vault queue. The existing supervisor and generic case route limits are listed in design section 12.
+A stopped sealed import can reopen the vault under its cleanup grant to inspect and discard its own unnamed copy. Delete waits for
+this rollback. The timer's fixed emergency-line mutation and the deferred log for a reply refused after restart can still open and
+decrypt the case locally after Delete's pending mark. Neither shows or sends case text from that read, and Delete then finishes.
+The timer keeps its local Delete check on the write. Applying the page's read fence inside the vault queue would reverse the lock
+order of a guarded reply write.
+
+The no-model fixtures run without response evidence or a case that has read its journal. They do not trap JSDOM resource loads,
+parent-process DNS or UDP, or transports inside the parser child. Comparing files before and after preview cannot detect a temporary
+write that was removed in between.
+
+Pre-existing paths tracked in `p-turn-details-consent`:
+
+- The supervisor draft route can send earlier journal wording to a model during withdrawal.
+- Turn Details and generic case state can show stored wording after withdrawal.
+- Generic case-state and Run log reads, and the in-session journal append, run without the runner's fences.
+- Terminal `--copy-key` does not check standing journal consent.
 
 **Restart** and **Stop** on the page report busy while a reply, reconcile, deletion or sealed-copy import runs. With the trial on,
 shutdown drops previews, stops journal workers and waits up to 15 seconds for admitted work, trial-folder locks and active HTTP
@@ -179,8 +192,8 @@ trial off, the listeners wait normally for active HTTP requests to finish.
 A change to the list waits up to ten seconds for the trial folder's lock. The page rejects a confirmation if the consent has changed
 since the question was shown. The page accepts a withdrawal from a stale view, even during an upload. The routes use the Run log's
 owner-page checks and are available only with the trial on. `GET /v1/runner/people` reads the list. `POST /v1/runner/people/add` and
-`POST /v1/runner/consent` read JSON objects of up to 1 KiB. The Journal-tab wording is shown and recorded as in the original draft
-pull request #256 and awaits the owner's approval. See `tests/runner-journal-steps.test.mjs` and `tests/runner-journal-upload.test.mjs`.
+`POST /v1/runner/consent` read JSON objects of up to 1 KiB. The owner approved the exact Journal-tab wording for display and
+recording on 1 December 2026 (i93 2a). See `tests/runner-journal-steps.test.mjs` and `tests/runner-journal-upload.test.mjs`.
 
 ## A client's journal
 
