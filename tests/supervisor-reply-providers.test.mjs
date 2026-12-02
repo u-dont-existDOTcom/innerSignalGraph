@@ -198,7 +198,7 @@ test("an unpriced audit or repair model leaves review unavailable from startup",
       const answer = await rig.call("submit_reply_draft", { case_id: CASE_ID, source: "external_draft", text: "Synthetic reply.", idempotency_key: "unpriced" });
       assert.equal(answer.isError, true);
       assert.deepEqual(answer.structured, { code: "SUPERVISOR_REVIEW_UNAVAILABLE", reasons: ["NO_PRICE_FOR_MODEL"] });
-      assert.equal(answer.text, 'InnerSignal cannot review a draft because an Anthropic model used for review has no price. Nothing was approved.\n{"reasons":["NO_PRICE_FOR_MODEL"]}');
+      assert.equal(answer.text, 'InnerSignal cannot review a draft because a model used for review is missing from the Anthropic price table. Nothing was approved.\n{"reasons":["NO_PRICE_FOR_MODEL"]}');
       assert.equal(rig.services.requests.length, 0);
       assert.equal(await rig.env.fingerprint(), before);
     });

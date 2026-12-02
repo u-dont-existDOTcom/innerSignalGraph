@@ -90,6 +90,21 @@ test("Anthropic system caching is opt-in and the default request body is byte-id
   });
 });
 
+test("Anthropic fetch failures use fixed words without retaining the rejected header value", async (t) => {
+  const apiKey = "synthetic-rejected-key";
+  const provider = new AnthropicProvider({ apiKey, model: "claude-sonnet-5-5" });
+  const fetch = t.mock.method(globalThis, "fetch", async (_url, { headers }) => {
+    throw new TypeError(`Synthetic rejected header: ${headers["x-api-key"]}`);
+  });
+  await assert.rejects(provider.generate({ system: "Synthetic rules.", user: "Synthetic question?", metadata: { stage: "case_audit" } }), (error) => {
+    assert.equal(error.code, "PROVIDER_ERROR");
+    assert.equal(error.message, "Anthropic request failed during generation.");
+    assert.equal(error.cause, undefined);
+    return true;
+  });
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
 test("the provider emits an explicit unbilled signal for an Anthropic error and forwards complete error usage", async (t) => {
   const receipts = [];
   const provider = new AnthropicProvider({

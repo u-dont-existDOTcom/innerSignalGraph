@@ -103,7 +103,7 @@ test("holders of every existing scope but the new one are refused by every reply
 // --- the access service ------------------------------------------------------------------------------------------------
 
 test("every method of the access service refuses a holder of only the reply-draft scope", async (t) => {
-  const env = await makeReplyEnvironment(t, { withConnector: false });
+  const env = await makeReplyEnvironment(t, { startListener: false });
   const access = env.access;
   const handoff = "handoff:00000000-0000-4000-8000-000000000000";
   const A = {

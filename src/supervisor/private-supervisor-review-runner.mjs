@@ -21,7 +21,7 @@ import { RuntimeError, ValidationError } from "../core/errors.mjs";
 // The work a job does is whatever the caller passes; this module takes no part in what a review decides.
 
 export const SUPERVISOR_REVIEW_BUSY = "SUPERVISOR_REVIEW_BUSY";
-const COOLDOWN_CODES = Object.freeze(["SUPERVISOR_REVIEW_UNAVAILABLE", "PRIVATE_INFERENCE_ISOLATION_UNAVAILABLE"]);
+const COOLDOWN_CODES = Object.freeze(["SUPERVISOR_REVIEW_UNAVAILABLE", "PRIVATE_INFERENCE_ISOLATION_UNAVAILABLE", "VENICE_BALANCE_EXHAUSTED"]);
 
 export function createSupervisorReviewRunner({
   concurrency = 2,
@@ -132,10 +132,14 @@ export function createSupervisorReviewRunner({
       return settle(job);
     },
 
-    // Joins the review running for a draft, if there is one, and answers like `run`; otherwise null.
+    // Joins the active review, reports a remembered failure during cooldown, or returns null.
     watch({ caseId, lineage }) {
-      const job = lineages.get(lineageKey(caseId, lineage));
-      return job ? settle(job) : null;
+      const key = lineageKey(caseId, lineage);
+      const job = lineages.get(key);
+      if (job) return settle(job);
+      const failure = failures.get(key);
+      if (failure && failure.until > now()) throw failure.error;
+      return null;
     },
 
     // What is happening now, without anything that identifies a case or a draft.
