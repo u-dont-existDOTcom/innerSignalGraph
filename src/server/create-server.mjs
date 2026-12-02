@@ -181,9 +181,19 @@ function send(res, status, payload) {
 }
 
 
-function publishRunnerJson(res, payload) {
-  if (res.destroyed || res.writableEnded) return false;
-  return send(res, 200, payload);
+async function runnerJsonResponse(res, run) {
+  try {
+    return await run((payload) => {
+      if (res.destroyed || res.writableEnded) return false;
+      res.writeHead(200, securityHeaders({ "content-type": "application/json; charset=utf-8" }));
+      res.write(`${JSON.stringify(payload)}\n`);
+      return true;
+    });
+  } finally {
+    // Start the response under the publication lock, then finish it once the
+    // runner has recorded publication and released that lock.
+    if (res.headersSent && !res.writableEnded && !res.destroyed) res.end();
+  }
 }
 
 function sendZip(res, buffer, filename) {
@@ -672,10 +682,9 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
             const authorize = () => automaticPrivateTherapy.authorizeTurn({ caseId, authContext });
             return await streamRunnerTurn(res, { events: runnerEvents, caseId, runtimeTurnId, authorize, run, keptPlan: runnerKeptPlan });
           }
-          return await run((result) => {
-            const payload = therapyAnswer(result, { runnerTrial: Boolean(runnerEvents), keptPlan: runnerKeptPlan });
-            return runnerEvents ? publishRunnerJson(res, payload) : send(res, 200, payload);
-          });
+          const answer = (result) => therapyAnswer(result, { runnerTrial: Boolean(runnerEvents), keptPlan: runnerKeptPlan });
+          if (runnerEvents) return await runnerJsonResponse(res, (publish) => run((result) => publish(answer(result))));
+          return await run((result) => send(res, 200, answer(result)));
         }
         if (config.mode !== "mock") {
           return send(res, 503, { error: "Encrypted automatic therapy orchestration is not configured.", code: "PRIVATE_THERAPY_RUNTIME_UNAVAILABLE" });
@@ -905,15 +914,17 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           const options = { caseId, afterExchangeId, currentConversation, authContext };
           // With the kept plan on, whether to ask "Pick up where we left off?": the case has a conversation and the next message opens
           // a new one. Nothing in it says whether a plan is kept.
-          const publish = ({ turns, resume }) => publishRunnerJson(res, {
+          const payload = ({ turns, resume }) => ({
             caseId, turns, ...(resume ? { resume: { hasConversation: resume.hasConversation === true, nextStartsNewConversation: resume.nextStartsNewConversation === true } } : {})
           });
           if (automaticPrivateTherapy.reconcileForPage) {
-            return await automaticPrivateTherapy.reconcileForPage({ ...options, includeResume: runnerKeptPlan }, publish);
+            return await runnerJsonResponse(res, (publish) => automaticPrivateTherapy.reconcileForPage(
+              { ...options, includeResume: runnerKeptPlan }, (result) => publish(payload(result))
+            ));
           }
           const turns = await automaticPrivateTherapy.reconcile(options);
           const resume = runnerKeptPlan ? await automaticPrivateTherapy.resumeStatus({ caseId, authContext }) : null;
-          return publish({ turns, resume });
+          return send(res, 200, payload({ turns, resume }));
         }
         if (url.pathname === "/v1/runner/kept-plan/delete") {
           // The page's "Delete the kept plan", after the person confirmed its plain words. The answer is the same whether or not a

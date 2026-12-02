@@ -764,10 +764,9 @@ for (const format of ["json", "ndjson"]) {
       }
     });
     const stream = format === "ndjson";
-    const method = stream ? "write" : "end";
-    const original = ServerResponse.prototype[method];
+    const original = ServerResponse.prototype.write;
     const replyWrites = [];
-    t.mock.method(ServerResponse.prototype, method, function (body, ...args) {
+    t.mock.method(ServerResponse.prototype, "write", function (body, ...args) {
       if (String(body).includes('"answer":"You wrote:') && (!stream || String(body).startsWith('{"type":"final"'))) {
         replyWrites.push(existsSync(path.join(j.home, TRIAL_FOLDER_LOCK_FILE)));
       }
@@ -970,6 +969,34 @@ for (const flag of ["may_be_under_18", "home_unsafe"]) {
     for (const role of ["W", "CW"]) assert.equal(packetOf(lastRequest(j.calls, role)).kept_plan, undefined, role);
   });
 }
+
+test("the JSON body stays open until the first publication is recorded", { timeout: 15_000 }, async (t) => {
+  const j = await journalTrial(t);
+  const recording = Promise.withResolvers(), resume = Promise.withResolvers();
+  const { base } = await j.serve({
+    ...j.service,
+    async recordRunnerPublication(...args) {
+      recording.resolve();
+      await resume.promise;
+      return j.service.recordRunnerPublication(...args);
+    }
+  });
+  let response;
+  const writeHead = ServerResponse.prototype.writeHead;
+  t.mock.method(ServerResponse.prototype, "writeHead", function (...args) {
+    if (args[0] === 200) response = this;
+    return writeHead.apply(this, args);
+  });
+  const sending = respond(base, j.clientA, "record-before-json-finishes");
+  void sending.catch(() => {});
+  try {
+    await Promise.race([recording.promise, sending.then(() => assert.fail("reply completed before durable publication"))]);
+    assert.equal(response.writableEnded, false);
+  } finally { resume.resolve(); }
+  const result = await sending;
+  assert.equal(result.status, 200);
+  assert.ok((await j.record(j.clientA)).runtime_turns.at(-1).runner_published_at);
+});
 
 test("only a successful page publication makes a final reply available on a withdrawn reload", async (t) => {
   const j = await journalTrial(t);
