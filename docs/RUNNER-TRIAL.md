@@ -397,12 +397,14 @@ gate at turn start, at every worker handoff, including retries, and before showi
 has used its journal, every OpenAI worker handoff requires standing version 2 consent, even when that packet has no new journal
 quotes. The consent check, worker launch and stdin handoff use a single hold of the trial folder's lock. A withdrawal committed
 before handoff stops that packet. A withdrawal after handoff takes effect at the next check. The lock also orders a withdrawal
-against publication of a provisional or delivered reply. A command waits up to ten seconds for that lock. The output is made when it is recorded in
-the case as shown or delivered: a withdrawal after that moment doesn't recall it, so its answer to the page, and the page showing
-the conversation again later, still carry it. While it is closed (a withdrawal, a lost or replaced receipt, a changed publication, reader
-or rule, a grant without the purpose), that case makes no model call at all and delivers nothing: every turn closes as a failed check,
-also an approved one a restart's reconcile finds, because the case's drafts, findings, evidence and delivered replies may hold the
-journal's words. A frozen journal snapshot records the original corpus and a digest of its passing receipt. A recovered draft needs
+against publication of a provisional or delivered reply. A command waits up to ten seconds for that lock. The runner records
+a final answer's first HTTP publication and includes previously published final answers when the page reloads. A final answer
+whose first publication was refused stays withheld on reload unless its producing consent revision and Delete generation match
+the live ticket and its stored evidence passes the publication check. A reload also withholds stale provisional text. Earlier
+crisis, checker and protective flags continue to govern safety after a consent change, including journal search and kept-plan
+decisions. While the gate is closed (a withdrawal, a lost or replaced receipt, a changed publication, reader or rule, or a grant
+without the purpose), the case makes no model calls or new publications of final answers. A turn that needs its gate to complete
+closes as a failed check, including an approved one a restart's reconcile finds. A frozen journal snapshot records the original corpus and a digest of its passing receipt. A recovered draft needs
 that same copy and receipt for delivery. Confirming the consent again (with the copy's receipt in place) opens the gate for new turns,
 and so does a passing cold test where only
 the receipt was missing, or of another reader or rule; deleting the case removes the case, its copies, their journal folder (the key and the

@@ -767,16 +767,17 @@ export function createPrivateTherapyTurnController({
     ...(closesTurns ? {
       authorizeTurn,
       inCaseQueue: (caseId, operation) => queued(caseId, operation),
-      async reconcile({ caseId, afterExchangeId = null, currentConversation = false, authContext, checkAdmission, admittedJournalTicket, includeResume = false, publish } = {}) {
+      async reconcile({ caseId, afterExchangeId = null, currentConversation = false, authContext, checkAdmission, admittedJournalTicket, includeResume = false, commitPublication, publish } = {}) {
         const reconcile = () => queued(caseId, async () => {
           checkAdmission?.();
           const { turns, recovered, record } = await reconcileCase({ caseId, afterExchangeId, currentConversation: currentConversation === true, authContext });
           const resume = publish && includeResume ? await modelRuntime.resumeStatus({ caseId, record: await loadExistingCase(caseId, authContext), authContext }) : null;
-          const response = async () => ({
-            turns: modelRuntime.reconciledTurns ? await modelRuntime.reconciledTurns({ caseId, turns, recovered, record, authContext }) : turns,
-            resume
-          });
-          return publish ? publish(response) : (await response()).turns;
+          const respond = () => {
+            const send = publish && ((visible) => publish({ turns: visible, resume }));
+            if (modelRuntime.reconciledTurns) return modelRuntime.reconciledTurns({ caseId, turns, recovered, record, authContext, publish: send });
+            return send ? send(turns) : turns;
+          };
+          return publish ? commitPublication(respond) : respond();
         });
         return modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, reconcile, checkAdmission, admittedJournalTicket) : reconcile();
       },

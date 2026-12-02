@@ -181,6 +181,11 @@ function send(res, status, payload) {
 }
 
 
+function publishRunnerJson(res, payload) {
+  if (res.destroyed || res.writableEnded) return false;
+  return send(res, 200, payload);
+}
+
 function sendZip(res, buffer, filename) {
   res.writeHead(200, securityHeaders({
     "content-type": "application/zip",
@@ -379,8 +384,11 @@ async function streamRunnerTurn(res, { events, caseId, runtimeTurnId, authorize,
   await authorize();
   res.writeHead(200, securityHeaders({ "content-type": "application/x-ndjson" }));
   const write = (line) => {
-    if (res.writableEnded || res.destroyed) return;
-    try { res.write(`${JSON.stringify(line)}\n`); } catch { /* a page that went away never stops the turn */ }
+    if (res.writableEnded || res.destroyed) return false;
+    try {
+      res.write(`${JSON.stringify(line)}\n`);
+      return true;
+    } catch { return false; } // A page that went away never stops the turn.
   };
   const unsubscribe = events.subscribe(caseId, runtimeTurnId, (event) => {
     const line = runnerEventLine(event);
@@ -391,7 +399,7 @@ async function streamRunnerTurn(res, { events, caseId, runtimeTurnId, authorize,
     await run((result) => {
       const line = { type: "final", ...therapyAnswer(result, { runnerTrial: true, keptPlan }) };
       finalStarted = true;
-      write(line);
+      return write(line);
     });
   } catch (error) {
     if (!finalStarted) {
@@ -664,7 +672,10 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
             const authorize = () => automaticPrivateTherapy.authorizeTurn({ caseId, authContext });
             return await streamRunnerTurn(res, { events: runnerEvents, caseId, runtimeTurnId, authorize, run, keptPlan: runnerKeptPlan });
           }
-          return await run((result) => send(res, 200, therapyAnswer(result, { runnerTrial: Boolean(runnerEvents), keptPlan: runnerKeptPlan })));
+          return await run((result) => {
+            const payload = therapyAnswer(result, { runnerTrial: Boolean(runnerEvents), keptPlan: runnerKeptPlan });
+            return runnerEvents ? publishRunnerJson(res, payload) : send(res, 200, payload);
+          });
         }
         if (config.mode !== "mock") {
           return send(res, 503, { error: "Encrypted automatic therapy orchestration is not configured.", code: "PRIVATE_THERAPY_RUNTIME_UNAVAILABLE" });
@@ -894,7 +905,7 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           const options = { caseId, afterExchangeId, currentConversation, authContext };
           // With the kept plan on, whether to ask "Pick up where we left off?": the case has a conversation and the next message opens
           // a new one. Nothing in it says whether a plan is kept.
-          const publish = ({ turns, resume }) => send(res, 200, {
+          const publish = ({ turns, resume }) => publishRunnerJson(res, {
             caseId, turns, ...(resume ? { resume: { hasConversation: resume.hasConversation === true, nextStartsNewConversation: resume.nextStartsNewConversation === true } } : {})
           });
           if (automaticPrivateTherapy.reconcileForPage) {

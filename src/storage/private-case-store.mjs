@@ -591,6 +591,7 @@ function assertAppendOnly(previous, next, discardedCorpusId) {
     if (before.discriminator != null && JSON.stringify(before.discriminator) !== JSON.stringify(after.discriminator)) throw new ValidationError("Private runtime discriminator is immutable.");
     if (before.discriminator_review != null && JSON.stringify(before.discriminator_review) !== JSON.stringify(after.discriminator_review)) throw new ValidationError("Private runtime discriminator review is immutable.");
     if (before.delivery != null && JSON.stringify(before.delivery) !== JSON.stringify(after.delivery)) throw new ValidationError("Private runtime delivery is immutable.");
+    if (before.runner_published_at != null && before.runner_published_at !== after.runner_published_at) throw new ValidationError("Runner publication time is immutable.");
     // The runner trial's checker levels: every audit attempt's reading is kept, so a later one never erases an earlier one.
     const levelsBefore = before.runner_reading?.checker_levels ?? [];
     const levelsAfter = after.runner_reading?.checker_levels ?? [];
@@ -1664,6 +1665,17 @@ export function createEncryptedPrivateCaseStore({
           projectionPatch: { assistant_turn_id: assistantTurnId, delivery }
         });
         Object.assign(runtimeTurn, updatedRuntime);
+        return record;
+      });
+    },
+    // A delivered reply enters page history only after its first HTTP publication.
+    async recordRunnerPublication(caseId, runtimeTurnIds) {
+      return mutate(caseId, (record) => {
+        const pending = runtimeTurnIds.map((id) => runtimeTurnIn(record, id)).filter((turn) => !turn.runner_published_at);
+        if (!pending.length) return null;
+        if (pending.some((turn) => !turn.delivery)) throw new ValidationError("Runner publication requires a delivered reply.");
+        const timestamp = now();
+        for (const turn of pending) turn.runner_published_at = timestamp;
         return record;
       });
     },

@@ -1081,6 +1081,19 @@ test("a page whose stream failed gets back what each turn missed, in its place a
   assert.equal(page.state.runnerShownThrough, m3);
 });
 
+test("the reconcile cursor waits at a withheld answer and advances when the answer is published", async () => {
+  const page = await pageBlock();
+  const therapy = [];
+  const hidden = { exchangeId: "exchange-hidden", userMessage: "Synthetic first message.", answer: null };
+  const visible = { exchangeId: "exchange-visible", userMessage: "Synthetic later message.", answer: "Synthetic later answer." };
+  assert.equal(page.showRunnerTurns(therapy, [hidden, visible], null), null);
+  assert.equal(page.showRunnerTurns(therapy, [{ ...hidden, answer: "Synthetic recovered answer." }, visible], null), visible.exchangeId);
+  assert.deepEqual(pageParts(therapy).map(([, part, content]) => [part, content]), [
+    ["user", hidden.userMessage], ["reply", "Synthetic recovered answer."],
+    ["user", visible.userMessage], ["reply", visible.answer]
+  ]);
+});
+
 test("after a failed stream, the next turn shown whole moves the cursor only once the failed turn shows its reply", async () => {
   const page = await pageBlock();
   const message = (exchangeId) => ({ id: `${exchangeId}-user`, exchangeId, role: "user", content: `Synthetic ${exchangeId}.` });

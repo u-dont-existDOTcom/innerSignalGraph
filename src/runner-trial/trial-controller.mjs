@@ -233,6 +233,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
             return journalAccess ? journalAccess.lock(publish) : publish();
           });
           const publishWithLog = (payload) => {
+            checkAdmission?.();
             scheduleLog();
             return publish(payload);
           };
@@ -254,12 +255,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     reconcile: (input) => runReply(input, (request) => controller.reconcile(request)),
     runForPage: (input, publish) => runReply(input, (request) => controller.run(request), { publish }),
     // Includes the queue wait, kept-plan expiry and the page's actual publication.
-    reconcileForPage: (input, publish) => runReply(input, (request) =>
-      controller.reconcile({ ...request, publish: (response) => request.commitPublication(async () => {
-        const payload = await response();
-        request.checkAdmission?.();
-        return request.publish(payload);
-      }) }), { publish }),
+    reconcileForPage: (input, publish) => runReply(input, (request) => controller.reconcile(request), { publish }),
     shutdown() {
       shutdown ??= withinRunnerShutdownDeadline(journalSteps ? journalSteps.shutdown() : Promise.all([workGate.drain(), subprocesses.drain()]));
       return shutdown;

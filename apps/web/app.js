@@ -164,7 +164,8 @@ function showRunnerTurns(therapy, turns, shownThrough, inFlight = new Set(), at 
   for (const turn of turns) {
     if (typeof turn?.exchangeId !== "string") continue;
     const shown = !inFlight.has(turn.exchangeId) && mergeRunnerTurn(therapy, turn, at);
-    advancing = advancing && shown;
+    // A withheld final answer can still be eligible on a later reconcile.
+    advancing = advancing && shown && typeof turn.answer === "string";
     if (advancing) cursor = turn.exchangeId;
   }
   return cursor;

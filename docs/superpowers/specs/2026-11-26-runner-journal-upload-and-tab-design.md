@@ -947,8 +947,8 @@ long, so Restart and Stop pause it instead (4.6).
 
 Of the six choices this design first put to him (question i81), five were answered, `1b 3a 4a 5b 6a`; the second was asked again
 as i83 and answered `1a`. Whether his 1b also asks the runner for the later stages of his 18 Oct order, the graph and its checks,
-was asked as i84 and answered `1c` (see "What the owner decided"). The Journal-tab consent's displayed wording awaits the owner's
-approval.
+was asked as i84 and answered `1c` (see "What the owner decided"). The owner approved the Journal-tab consent's displayed wording
+on 1 December 2026 (i93 2a).
 
 ## 12. Limits
 
@@ -994,11 +994,15 @@ approval.
   writer lock and removes leftover journal-object temporary envelopes, including from withdrawn and deleted cases, without
   opening their contents. An accepted Cancel stops the upload at its next protected action.
 - The first stored reading and provisional each carry the consent revision and Delete generation of their original request.
-  Once a case has read its journal, a missing or mismatched binding withholds the artifact from same-ID retries, resumed
-  writers, and later reader packets. The first JSON write or NDJSON final line rechecks the original authority under the
-  trial-folder lock. On reload, reconcile preserves earlier delivered turns and omits provisional text whose authority cannot
-  be verified. A delivery newly recovered during that reconcile still passes its publication check. A response already started
-  can finish arriving, and a local worker already handed a packet can continue processing it.
+  Once a case has read its journal, a missing or mismatched binding withholds stale provisional and journal-derived text from
+  same-ID retries, resumed writers, and later reader packets. Stored crisis, checker and protective flags still govern safety
+  after consent changes, including when deciding whether to search the journal or include a kept plan.
+- The first JSON write or NDJSON final line rechecks the original authority under the trial-folder lock. Reconcile returns
+  previously published final answers on reload and omits provisional text whose authority cannot be verified. A final answer
+  whose first publication was refused stays withheld from later reconciles unless its original consent revision and Delete
+  generation match the live ticket and its stored evidence still passes the publication check. An older stored delivery without
+  a publication record needs the same check. A response already started can finish arriving, and a local worker already handed
+  a packet can continue processing it.
 - A client case that has never read its journal can continue under section 4.3. For a case that has used its journal, withdrawal
   closes the journal gate for the whole case. The named copy stays published and unused until consent is confirmed again or the
   case is deleted (i77 4a and i75 2a).

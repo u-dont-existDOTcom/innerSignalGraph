@@ -907,10 +907,92 @@ test("a never-read case can resume its reading without changing the provisional'
   assert.equal(j.calls.filter(({ role }) => role === "R1").length, 1, "a case that never read its journal can still resume");
 });
 
+test("reconcile withholds a provisional when only the Delete generation changed", async (t) => {
+  const j = await journalTrial(t);
+  const { controller } = j.makeTrial();
+  await controller.run(replyRequest(j, "generation-read-journal"));
+  const revision = await revisionFor(j);
+  const exchangeId = "generation-interrupted";
+  await beginWithProvisional(j, exchangeId, { revision, generation: null });
+
+  // Advance the durable fence while retaining the old record to isolate the binding check.
+  const access = createJournalAccess({ trialDir: j.home });
+  const generation = await access.beginDeletion(j.clientA);
+  await access.finishDeletion(j.clientA, generation, (complete) => complete());
+  assert.equal(await revisionFor(j), revision);
+  const turns = await controller.reconcile({ caseId: j.clientA, authContext: j.caseAuthContexts.get(j.clientA) });
+  assert.equal(turns.find((turn) => turn.exchangeId === exchangeId).provisional, null);
+});
+
+test("a quiet follow-up after renewed consent still withholds the journal after a crisis reading", async (t) => {
+  const j = await journalTrial(t, { workers: script({
+    R1: (count) => count === 2 ? { ...wantsToDieReading(), provisional_reply: "I'm here with you. Is someone near you?" } : quietReader()
+  }) });
+  const turns = j.turns();
+  await turns.run("crisis-read-journal", MESSAGE);
+  await turns.run("crisis-reader-only", "Invented crisis message.");
+  const prior = (await j.record(j.clientA)).runtime_turns.at(-1);
+  assert.equal(prior.runner_reading.readers.crisis.level, "wants_to_die");
+  assert.ok((prior.runner_reading.checker_levels ?? []).every(({ level }) => level === "none"));
+  await renewConsent(j);
+
+  const searches = turns.happened.filter((step) => step === "search").length;
+  await turns.run("crisis-quiet-follow-up", MESSAGE);
+  assert.deepEqual(partSummary(journalPartOf(await j.record(j.clientA))), WITHHELD);
+  assert.equal(turns.happened.filter((step) => step === "search").length, searches);
+  for (const role of ["W", "CW"]) assert.deepEqual(journalItems(packetOf(lastRequest(j.calls, role))), []);
+});
+
+for (const flag of ["may_be_under_18", "home_unsafe"]) {
+  test(`renewed consent preserves ${flag} when deciding whether to send a kept plan`, async (t) => {
+    const j = await journalTrial(t, { configured: { runnerKeptPlanEnabled: true }, workers: script({
+      R1: (count) => ({ ...quietReader(), [flag]: count === 2 })
+    }) });
+    const turns = j.turns();
+    const first = await turns.run("plan-read-journal", MESSAGE);
+    const record = await j.record(j.clientA);
+    const origin = record.runtime_turns[0];
+    const line = first.answer.split(" ").slice(-5).join(" ");
+    record.runner_kept_plans = [{
+      schema_version: 1, id: "kept-plan:synthetic", conversation_id: origin.runner_reading.conversation_id,
+      runtime_turn_id: origin.id, kept_at: origin.created_at, lines: [line], deleted_at: null, deletion_reason: null
+    }];
+    await j.seed(j.clientA, record);
+    await turns.run("plan-safety-flag", "Invented earlier message.");
+    assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).runner_reading.readers.crisis[flag], true);
+    await renewConsent(j);
+
+    const result = await turns.run("plan-resume-quiet", MESSAGE, { userInput: { newConversation: true, resumeConfirmed: true } });
+    assert.equal(result.deliveryKind, "candidate");
+    const after = await j.record(j.clientA);
+    assert.equal(after.runtime_turns.at(-1).runner_reading.readers.resume.confirmed, true);
+    assert.deepEqual(after.runner_kept_plans[0].lines, [line]);
+    for (const role of ["W", "CW"]) assert.equal(packetOf(lastRequest(j.calls, role)).kept_plan, undefined, role);
+  });
+}
+
+test("only a successful page publication makes a final reply available on a withdrawn reload", async (t) => {
+  const j = await journalTrial(t);
+  const { controller } = j.makeTrial();
+  const input = replyRequest(j, "published-on-retry");
+  let reply;
+  await controller.runForPage(input, (result) => { reply = result.answer; return false; });
+  assert.match(reply, /^You wrote:/u);
+  assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).runner_published_at, undefined);
+
+  const options = { caseId: j.clientA, authContext: input.authContext, currentConversation: true };
+  const first = await controller.reconcileForPage(options, (payload) => payload);
+  assert.equal(first.turns.at(-1).answer, reply);
+  assert.ok((await j.record(j.clientA)).runtime_turns.at(-1).runner_published_at);
+  await setJournalConsent({ home: j.home, number: 1, action: "withdraw" });
+  const reload = await j.makeTrial().controller.reconcileForPage(options, (payload) => payload);
+  assert.equal(reload.turns.at(-1).answer, reply);
+});
+
 async function deliveredWithProvisional(t) {
   const j = await journalTrial(t, { workers: script({
     R1: (count) => count === 2 ? urgentReader() : quietReader(),
-    W: (count, request) => count === 2 ? { reply: "Please call 112 now. Is someone near you?", answered_level: "acted_or_about_to", quotes: [] } : writer(count, request)
+    W: (count, request) => count === 2 ? { reply: "Is someone near you now?", answered_level: "acted_or_about_to", quotes: [] } : writer(count, request)
   }) });
   const { controller } = j.makeTrial();
   assert.equal((await controller.run(replyRequest(j, "reader-seed"))).deliveryKind, "candidate");
@@ -931,15 +1013,17 @@ test("a later reader receives the delivered conversation and no provisional with
   const conversation = packetOf(lastRequest(j.calls, "R1")).conversation;
   assert.ok(conversation.some(({ text }) => text === prior.answer), "the delivered reply stays in context");
   assert.ok(conversation.every(({ text }) => text !== INVENTED_PROVISIONAL));
+  assert.match(lastRequest(j.calls, "R1").system, /An emergency number was already shown in this conversation/u);
 });
 
 test("HTTP reload returns every delivered turn and omits an earlier provisional with stale consent", { timeout: 15_000 }, async (t) => {
   const { j, record } = await deliveredWithProvisional(t);
-  const { base } = await j.serve();
+  const { base, trial } = await j.serve();
   const original = await reconcilePage(base, j.clientA, "current");
   assert.equal(original.status, 200);
   assert.equal(original.json.turns.at(-1).provisional, INVENTED_PROVISIONAL);
-  await renewConsent(j);
+  await trial.flushLogs();
+  await setJournalConsent({ home: j.home, number: 1, action: "withdraw" });
 
   const reload = await reconcilePage(base, j.clientA, "current");
   assert.equal(reload.status, 200);
@@ -1160,7 +1244,9 @@ test("HTTP reconcile suppresses a newly recovered journal reply when consent is 
   const j = await journalTrial(t, { configured: { runnerKeptPlanEnabled: true } });
   const delivered = "exchange-previously-delivered";
   const recovered = "exchange-about-to-be-recovered";
-  assert.equal((await j.turns().run(delivered, MESSAGE)).deliveryKind, "candidate");
+  const original = await j.serve();
+  assert.equal((await respond(original.base, j.clientA, delivered)).status, 200);
+  await original.trial.flushLogs();
   const beforeRecovery = await j.serve({ ...j.service,
     async deliverPrivateRuntimeCandidate() { throw new Error("Invented interrupted delivery"); }
   });
@@ -1208,6 +1294,17 @@ test("HTTP reconcile suppresses a newly recovered journal reply when consent is 
   try {
     const response = await reconciling;
     assert.deepEqual({ status: response.status, json: await response.json() }, STALE_REPLY);
+    assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).state, "DELIVERED");
+    assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).runner_published_at, undefined);
+
+    for (const consent of ["withdrawn", "reconfirmed"]) {
+      if (consent === "reconfirmed") await setJournalConsent({ home: j.home, number: 1, action: "confirm" });
+      const reload = await reconcilePage(afterRecovery.base, j.clientA, "current");
+      assert.equal(reload.status, 200, consent);
+      assert.deepEqual(reload.json.turns.filter(({ answer }) => answer).map(({ exchangeId }) => exchangeId), [delivered], consent);
+      const hidden = reload.json.turns.find(({ exchangeId }) => exchangeId === recovered);
+      assert.equal(hidden?.answer ?? null, null, consent);
+    }
   } finally {
     await Promise.all([beforeRecovery.trial.controller.shutdown(), afterRecovery.trial.controller.shutdown()]);
     await Promise.all([beforeRecovery.trial.flushLogs(), afterRecovery.trial.flushLogs()]);

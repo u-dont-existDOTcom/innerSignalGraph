@@ -173,6 +173,10 @@ export function validatePrivateRuntimeTurn(value) {
   if (value.runner_reading != null) validateRunnerReading(value.runner_reading);
   if (Object.hasOwn(value, "runner_config")) validateRunnerConfig(value.runner_config);
   if (value.provisional != null) validateProvisional(value.provisional);
+  if (Object.hasOwn(value, "runner_published_at")) {
+    if (!value.delivery) throw new ValidationError("Runner publication requires a delivered reply.");
+    requiredTimestamp(value.runner_published_at, "runtime turn runner_published_at");
+  }
   // The runner trial's kept plan (src/runner-trial/kept-plan.mjs): when this turn kept a plan, and when it deleted the kept plan on
   // the person's request. The plan itself is in the case record, never on the turn.
   for (const field of ["kept_plan_kept_at", "kept_plan_deleted_at"]) if (value[field] != null) requiredTimestamp(value[field], `runtime turn ${field}`);

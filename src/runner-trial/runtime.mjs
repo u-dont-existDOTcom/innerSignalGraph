@@ -276,16 +276,34 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     return artifacts.map((artifact) => artifact.journal_reply_binding.revision);
   }
 
-  // Keep conversation membership and checked deliveries. Only the unchecked reading and
-  // provisional words depend on the ticket that produced them.
+  // A consent change withholds prose, but the earlier reading still governs safety.
+  function withoutReadingText(reading) {
+    const { crisis, protection } = reading.readers ?? {};
+    const assessment = protection?.assessment;
+    return {
+      ...reading,
+      readers: {
+        ...reading.readers,
+        ...(crisis ? { crisis: { ...crisis, provisional_reply: null, reason: "" } } : {}),
+        ...(assessment ? { protection: { ...protection, assessment: { ...assessment, help_goal_text: "" } } } : {})
+      }
+    };
+  }
+
+  // Keep conversation membership and safety readings while withholding stale provisional words.
   function withCurrentReplyArtifacts(caseId, record) {
     if (!usedJournal(caseId, record)) return record;
     return { ...record, runtime_turns: record.runtime_turns.map((turn) => {
       const { runner_reading: reading, provisional } = turn;
       return {
         ...turn,
-        ...(reading && !matchesReplyBinding(caseId, reading) ? { runner_reading: { ...reading, readers: {} } } : {}),
-        ...(provisional && !matchesReplyBinding(caseId, provisional) ? { provisional: null } : {})
+        ...(reading && !matchesReplyBinding(caseId, reading) ? { runner_reading: withoutReadingText(reading) } : {}),
+        ...(provisional && !matchesReplyBinding(caseId, provisional) ? {
+          provisional: {
+            ...provisional, exact_text: null,
+            emergencyNumberShown: emergencyNumbersIn(provisional.exact_text).length > 0
+          }
+        } : {})
       };
     }) };
   }
@@ -416,7 +434,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
     for (const turn of record.runtime_turns) {
       const into = turn.runner_reading?.conversation_id === conversationId || turn.id === currentTurn.id ? turns : earlier;
       into.push({ turn_id: turn.user_turn_id, role: "person", text: turn.inbound.exact_text });
-      if (turn.provisional && turn.id !== currentTurn.id) into.push({ role: "InnerSignal", kind: "provisional reply", text: turn.provisional.exact_text });
+      if (turn.provisional?.exact_text && turn.id !== currentTurn.id) into.push({ role: "InnerSignal", kind: "provisional reply", text: turn.provisional.exact_text });
       if (turn.emergency_line_shown_at && turn.id !== currentTurn.id) into.push({ role: "InnerSignal app", kind: "emergency line shown", text: "(the always-visible emergency line was shown in the conversation)" });
       const sent = turn.delivery?.exact_text ?? turn.closure?.exact_text;
       if (sent && turn.id !== currentTurn.id) into.push({ role: "InnerSignal", ...(turn.closure ? { kind: "notice" } : {}), text: sent });
@@ -488,6 +506,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
   // showsNumber is the one test of "a number was shown" for every rule that depends on it, on the turn itself as on earlier ones
   // (Codex's review of ae9f09d62: a numberless provisional reply shown this turn still kept the crisis checker's line out).
   const showsNumber = (turn) => Boolean(turn.emergency_line_shown_at)
+    || turn.provisional?.emergencyNumberShown === true
     || emergencyNumbersIn(turn.provisional?.exact_text ?? "").length > 0
     || emergencyNumbersIn(turn.delivery?.exact_text ?? "").length > 0;
   function numberShownEarlier(record, conversationId, turnId) {
@@ -1172,29 +1191,53 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
 
     publishReply({ caseId, runtimeTurn, record, authContext, publish }) {
       return publishGated({
-        caseId, authContext, publish, refuse: () => { throw gateClosed(); },
-        verify: () => checkStoredReplyConsent(caseId, runtimeTurn, { record, required: runtimeTurn.state === "DELIVERED", authContext })
+        caseId, authContext, refuse: () => { throw gateClosed(); },
+        verify: () => checkStoredReplyConsent(caseId, runtimeTurn, { record, required: runtimeTurn.state === "DELIVERED", authContext }),
+        publish: () => publishToPage(caseId, [runtimeTurn], authContext, publish)
       });
     },
 
-    async reconciledTurns({ caseId, turns, recovered, record, authContext }) {
-      if (!record || !usedJournal(caseId, record) || (!recovered.length && !turns.some((turn) => turn.provisional))) return turns;
-      // Earlier deliveries belong to the transcript. A newly recovered delivery still needs its full
-      // publication check. Each provisional is independently withheld if its authority is missing or stale.
-      const provisionalByExchange = new Map(record.runtime_turns.map((turn) => [turn.exchange_id, turn.provisional]));
-      const filterProvisional = (allowed) => turns.map((turn) =>
-        turn.provisional && (!allowed || !matchesReplyBinding(caseId, provisionalByExchange.get(turn.exchangeId)))
-          ? { ...turn, provisional: null }
-          : turn);
+    async reconciledTurns({ caseId, turns, recovered, record, authContext, publish }) {
+      if (!record) return publish ? publish(turns) : turns;
+      const byExchange = new Map(record.runtime_turns.map((turn) => [turn.exchange_id, turn]));
+      const pending = turns.map(({ exchangeId }) => byExchange.get(exchangeId))
+        .filter((turn) => turn.delivery && !turn.runner_published_at);
+      const respond = (visible) => publish
+        ? publishToPage(caseId, visible.filter((turn) => turn.answer).map(({ exchangeId }) => byExchange.get(exchangeId)), authContext, () => publish(visible))
+        : visible;
+      if (!usedJournal(caseId, record) || (!pending.length && !turns.some((turn) => turn.provisional))) return respond(turns);
+
+      const firstRecovery = new Set(recovered.map((turn) => turn.id));
+      const approved = new Set();
+      const filtered = (allowed) => turns.map((turn) => {
+        const stored = byExchange.get(turn.exchangeId);
+        const withholdAnswer = stored.delivery && !stored.runner_published_at && (!allowed || !approved.has(stored.id));
+        const withholdProvisional = turn.provisional && (!allowed || !matchesReplyBinding(caseId, stored.provisional));
+        return {
+          ...turn,
+          ...(withholdAnswer ? { answer: null, deliveryKind: null } : {}),
+          ...(withholdProvisional ? { provisional: null } : {})
+        };
+      });
       return publishGated({
         caseId, authContext,
         verify: async () => {
-          for (const turn of recovered) await checkStoredReplyConsent(caseId, turn, { record, required: true, authContext });
+          for (const turn of pending) {
+            try {
+              // The producing reading carries the revision and Delete generation. The
+              // draft, its evidence and its approval must also pass their original checks.
+              if (!matchesReplyBinding(caseId, turn.runner_reading)) throw gateClosed();
+              await checkStoredReplyConsent(caseId, turn, { record, required: true, authContext });
+              approved.add(turn.id);
+            } catch (error) {
+              if (firstRecovery.has(turn.id) || error?.code !== "JOURNAL_GATE_CLOSED") throw error;
+            }
+          }
         },
-        publish: () => filterProvisional(true),
+        publish: () => respond(filtered(true)),
         refuse: () => {
-          if (recovered.length) throw gateClosed();
-          return filterProvisional(false);
+          if (firstRecovery.size) throw gateClosed();
+          return respond(filtered(false));
         }
       });
     },
@@ -1308,6 +1351,17 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
       checkReplyDeletion(caseId);
       return launch();
     }, { minimumWords: provider === "openai" ? 2 : 1 });
+  }
+
+  // The page callback returns false when no response was started. Only record
+  // publication after the final text has gone to the HTTP response.
+  async function publishToPage(caseId, turns, authContext, publish) {
+    const result = await publish();
+    if (result !== false) {
+      const unpublished = turns.filter((turn) => turn.delivery && !turn.runner_published_at).map((turn) => turn.id);
+      if (unpublished.length) await source("recordRunnerPublication", [caseId, unpublished], authContext);
+    }
+    return result;
   }
 
   // The check, storage commit and publication are serialized with withdrawal.
