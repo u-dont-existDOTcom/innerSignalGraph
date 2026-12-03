@@ -35,7 +35,7 @@ export function crisisReadingOf(turn) {
 export function keptPlanNeverAllowed(record) {
   return (record?.runtime_turns ?? []).some((turn) => {
     const crisis = turn.runner_reading?.readers?.crisis;
-    return Boolean(crisis?.may_be_under_18) || Boolean(crisis?.home_unsafe);
+    return Boolean(crisis?.may_be_under_18) || Boolean(crisis?.home_unsafe) || turn.staleSafety?.mayBeUnder18 || turn.staleSafety?.homeUnsafe;
   });
 }
 

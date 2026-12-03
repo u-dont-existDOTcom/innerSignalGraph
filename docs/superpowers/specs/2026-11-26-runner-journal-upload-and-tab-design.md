@@ -993,19 +993,24 @@ on 1 December 2026 (i93 2a).
   syncing the directory and verifying the new file share another checked lock hold. Runner startup takes the private vault's
   writer lock and removes leftover journal-object temporary envelopes, including from withdrawn and deleted cases, without
   opening their contents. An accepted Cancel stops the upload at its next protected action.
-- The first stored reading and provisional each carry the consent revision and Delete generation of their original request.
-  Once a case has read its journal, a missing or mismatched binding withholds stale provisional and journal-derived text from
-  same-ID retries, resumed writers, and later reader packets. Stored crisis, checker and protective flags still govern safety
-  after consent changes, including when deciding whether to search the journal or include a kept plan.
-- The first JSON write or NDJSON final line rechecks the original authority under the trial-folder lock. Reconcile returns
-  previously published final answers on reload and omits provisional text whose authority cannot be verified. A final answer
-  whose first publication was refused stays withheld from later reconciles unless its original consent revision and Delete
-  generation match the live ticket and its stored evidence still passes the publication check. An older stored delivery without
-  a publication record needs the same check. A response already started can finish arriving, and a local worker already handed
-  a packet can continue processing it.
-- A client case that has never read its journal can continue under section 4.3. For a case that has used its journal, withdrawal
-  closes the journal gate for the whole case. The named copy stays published and unused until consent is confirmed again or the
-  case is deleted (i77 4a and i75 2a).
+- While consent is withdrawn, a case that has read its journal is paused. Reload and reconcile return no turns, even when
+  previous answers were published. The page says “This person's conversations are paused: their consent for the journal was
+  withdrawn.” A case that has never read its journal continues as in section 4.3.
+- After reconfirmation, the runner starts from the new consent. It discards readings, assessments, confirmations, provisionals,
+  and unpublished final answers from an older consent revision or Delete generation. They supply no words to the page or
+  a model, and an old assessment is never merged into case state. A kept plan needs a fresh Yes. Previously published final
+  answers are visible as history after reconfirmation, and stay out of new model packets when they are from an older consent.
+- Older safety readings can still impose a restriction. A crisis level can keep the journal out, and possible under-18 status or
+  an unsafe home can keep a plan out. A protective hold still applies, and an old reassessment cannot clear it. The checks for
+  a first crisis reply and an emergency number shown before use publication records. A stale provisional does not count.
+- The runner marks publication when the JSON response or final NDJSON line reaches Node's HTTP `finish` event after
+  `res.end()`. A connection that closes before finish does not mark publication. A failed marker write leaves the answer
+  unpublished on reload. The page can retry with current consent, the same Delete generation and the original evidence still
+  authorized. A delivery saved by an older build with no marker field counts as published.
+- HTTP `finish` means the response was handed to the operating system. The browser may never receive it. A marked answer
+  can therefore be shown after reconfirmation even if the browser missed the original. During withdrawal the transcript is
+  always withheld. An already-started response can finish arriving, and a local worker already handed a packet can continue
+  processing it.
 - With the trial on, shutdown waits up to 15 seconds for its work and folder-lock barriers and for active HTTP requests on both
   listeners, including supervisor submissions. An incomplete shutdown exits nonzero. With the trial off, the listeners wait for
   active HTTP requests to finish without the runner deadline.

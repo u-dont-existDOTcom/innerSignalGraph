@@ -181,19 +181,30 @@ function send(res, status, payload) {
 }
 
 
-async function runnerJsonResponse(res, run) {
-  try {
-    return await run((payload) => {
-      if (res.destroyed || res.writableEnded) return false;
-      res.writeHead(200, securityHeaders({ "content-type": "application/json; charset=utf-8" }));
-      res.write(`${JSON.stringify(payload)}\n`);
-      return true;
-    });
-  } finally {
-    // Start the response under the publication lock, then finish it once the
-    // runner has recorded publication and released that lock.
-    if (res.headersSent && !res.writableEnded && !res.destroyed) res.end();
-  }
+// The runner records publication only when Node finishes handing off the response.
+function finishRunnerResponse(res, payload) {
+  if (res.destroyed || res.writableEnded) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const settle = (finished) => {
+      res.off("finish", finishedResponse);
+      res.off("close", closedResponse);
+      resolve(finished);
+    };
+    const finishedResponse = () => settle(true);
+    const closedResponse = () => settle(false);
+    res.once("finish", finishedResponse);
+    res.once("close", closedResponse);
+    try { res.end(payload); }
+    catch (error) { settle(false); res.destroy(error); }
+  });
+}
+
+function runnerJsonResponse(res, run) {
+  return run((payload) => {
+    if (res.destroyed || res.writableEnded) return false;
+    res.writeHead(200, securityHeaders({ "content-type": "application/json; charset=utf-8" }));
+    return finishRunnerResponse(res, `${JSON.stringify(payload)}\n`);
+  });
 }
 
 function sendZip(res, buffer, filename) {
@@ -409,7 +420,7 @@ async function streamRunnerTurn(res, { events, caseId, runtimeTurnId, authorize,
     await run((result) => {
       const line = { type: "final", ...therapyAnswer(result, { runnerTrial: true, keptPlan }) };
       finalStarted = true;
-      return write(line);
+      return finishRunnerResponse(res, `${JSON.stringify(line)}\n`);
     });
   } catch (error) {
     if (!finalStarted) {
@@ -913,11 +924,19 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           // shows its earlier turns asks for those after the last one it shows.
           const currentConversation = input.conversation === "current";
           const afterExchangeId = currentConversation || input.afterExchangeId == null ? null : safeEntryId(input.afterExchangeId, null);
-          const options = { caseId, afterExchangeId, currentConversation, authContext };
+          const options = { caseId, afterExchangeId, currentConversation, retryUnpublished: !currentConversation || input.retryUnpublished === true, authContext };
           // With the kept plan on, whether to ask "Pick up where we left off?": the case has a conversation and the next message opens
           // a new one. Nothing in it says whether a plan is kept.
-          const payload = ({ turns, resume }) => ({
-            caseId, turns, ...(resume ? { resume: { hasConversation: resume.hasConversation === true, nextStartsNewConversation: resume.nextStartsNewConversation === true } } : {})
+          const payload = ({ turns, resume, notice, retryUnpublished, durableCaseState, caseStateDiff }) => ({
+            caseId, turns,
+            ...(notice ? { notice } : {}),
+            ...(retryUnpublished ? { retryUnpublished: true } : {}),
+            ...(resume ? { resume: { hasConversation: resume.hasConversation === true, nextStartsNewConversation: resume.nextStartsNewConversation === true } } : {}),
+            ...(durableCaseState ? {
+              durableCaseState: caseStateForClient(durableCaseState),
+              caseState: projectCaseStateForInspection(durableCaseState),
+              caseStateDiff
+            } : {})
           });
           if (automaticPrivateTherapy.reconcileForPage) {
             const reconcile = (publish) => automaticPrivateTherapy.reconcileForPage(

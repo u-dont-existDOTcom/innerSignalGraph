@@ -267,7 +267,8 @@ export function createPrivateTherapyTurnController({
       snapshotId: `snapshot:runtime:${operationKey}:r${revision}`, owner: { kind: "runtime_turn", runtime_turn_id: runtimeTurn.id },
       revision, parentSnapshotId: previous?.id ?? null, revisionReason: reason, candidateOrigin: "backend_produced",
       inbound: { turn_id: runtimeTurn.user_turn_id, exact_text_sha256: runtimeTurn.inbound.sha256, audience: "client", source_kind: "exact_client_turn" },
-      historyRequirements: [], journal: journalPartForStore, journalAccessBinding
+      historyRequirements: [], journal: journalPartForStore, journalAccessBinding,
+      runnerReplyBinding: modelRuntime.modelHistoryBinding?.(caseId, record, journalPartForStore)
     }], authContext);
   };
   const evidenceExhausted = () => new RuntimeError("InnerSignal could not safely complete this response. Nothing unaudited was delivered.", {
@@ -716,7 +717,7 @@ export function createPrivateTherapyTurnController({
         });
         if (!publish) return result;
         return commitPublication(() => modelRuntime.publishReply({
-          caseId, record, runtimeTurn, authContext, publish: () => publish(result)
+          caseId, record, runtimeTurn, authContext, result, publish: (project = result) => publish(project)
         }));
       }
       if (runtimeTurn.state === "DELIVERED") {
@@ -732,7 +733,7 @@ export function createPrivateTherapyTurnController({
         });
         if (!publish) return result;
         return commitPublication(() => modelRuntime.publishReply({
-          caseId, record, runtimeTurn, authContext, publish: () => publish(result)
+          caseId, record, runtimeTurn, authContext, result, publish: (project = result) => publish(project)
         }));
       }
 
@@ -767,14 +768,14 @@ export function createPrivateTherapyTurnController({
     ...(closesTurns ? {
       authorizeTurn,
       inCaseQueue: (caseId, operation) => queued(caseId, operation),
-      async reconcile({ caseId, afterExchangeId = null, currentConversation = false, authContext, checkAdmission, admittedJournalTicket, includeResume = false, commitPublication, publish } = {}) {
+      async reconcile({ caseId, afterExchangeId = null, currentConversation = false, authContext, checkAdmission, admittedJournalTicket, includeResume = false, retryUnpublished = false, commitPublication, publish } = {}) {
         const reconcile = () => queued(caseId, async () => {
           checkAdmission?.();
           const { turns, recovered, record } = await reconcileCase({ caseId, afterExchangeId, currentConversation: currentConversation === true, authContext });
           const resume = publish && includeResume ? await modelRuntime.resumeStatus({ caseId, record: await loadExistingCase(caseId, authContext), authContext }) : null;
           const respond = () => {
-            const send = publish && ((visible) => publish({ turns: visible, resume }));
-            if (modelRuntime.reconciledTurns) return modelRuntime.reconciledTurns({ caseId, turns, recovered, record, authContext, publish: send });
+            const send = publish && ((visible, options) => publish({ turns: visible, resume, ...options }));
+            if (modelRuntime.reconciledTurns) return modelRuntime.reconciledTurns({ caseId, turns, recovered, record, authContext, retryUnpublished, publish: send });
             return send ? send(turns) : turns;
           };
           return publish ? commitPublication(respond) : respond();

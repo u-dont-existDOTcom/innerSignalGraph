@@ -396,15 +396,25 @@ passing cold-test receipt names exactly the copy's current publication, the read
 gate at turn start, at every worker handoff, including retries, and before showing a provisional or delivered reply. In a case that
 has used its journal, every OpenAI worker handoff requires standing version 2 consent, even when that packet has no new journal
 quotes. The consent check, worker launch and stdin handoff use a single hold of the trial folder's lock. A withdrawal committed
-before handoff stops that packet. A withdrawal after handoff takes effect at the next check. The lock also orders a withdrawal
-against publication of a provisional or delivered reply. A command waits up to ten seconds for that lock. The runner records
-the first HTTP publication of a client's final answer and includes previously published final answers when the page reloads. A final answer
-whose first publication was refused stays withheld on reload unless its producing consent revision and Delete generation match
-the live ticket and its stored evidence passes the publication check. A reload also withholds stale provisional text. Earlier
-crisis, checker and protective flags continue to govern safety after a consent change, including journal search and kept-plan
-decisions. While the gate is closed (a withdrawal, a lost or replaced receipt, a changed publication, reader or rule, or a grant
-without the purpose), the case makes no model calls or new publications of final answers. A turn that needs its gate to complete
-closes as a failed check, including an approved one a restart's reconcile finds. A frozen journal snapshot records the original corpus and a digest of its passing receipt. A recovered draft needs
+before handoff stops that packet. A withdrawal after handoff takes effect at the next check. The same lock orders withdrawal
+and sending a reply. A command waits up to ten seconds for that lock.
+
+- While consent is withdrawn, reload and reconcile return no turns for a case that has read its journal. The page shows a
+  paused notice. A case that has never read its journal can continue.
+- After reconfirmation, earlier published final replies return as history. Readings, assessments, confirmations, provisionals
+  and unpublished answers from an earlier consent revision or Delete generation are void. Those old artifacts supply no
+  words to a model. The kept plan needs a fresh Yes. Earlier crisis readings, possible under-18 status, an unsafe home and
+  protective holds can still restrict what happens. An old reassessment cannot clear a hold.
+- Only marked publications count toward whether a crisis reply or emergency number was already shown. The server writes
+  the marker after the HTTP response finishes for JSON or NDJSON. A failed send or failed marker write leaves the final answer
+  out of reload until it is sent again under the same consent and Delete generation. The page can retry. A legacy delivery with
+  no marker field counts as published.
+- HTTP finish means the operating system took the response. The browser might have missed it. A marked answer can appear
+  after reconfirmation even in that case. It stays hidden during withdrawal.
+
+A missing receipt, changed publication, reader or rule, or a grant without journal access can close the gate even while consent
+stands. The case then makes no model calls or new publications of final replies. A turn that needs the gate to complete closes
+as a failed check, including an approved one found on restart. A frozen journal snapshot records the original corpus and a digest of its passing receipt. A recovered draft needs
 that same copy and receipt for delivery. Confirming the consent again (with the copy's receipt in place) opens the gate for new turns,
 and so does a passing cold test where only
 the receipt was missing, or of another reader or rule; deleting the case removes the case, its copies, their journal folder (the key and the

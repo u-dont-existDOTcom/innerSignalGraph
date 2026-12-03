@@ -1157,6 +1157,7 @@ async function recordRunnerConsent() {
   setRunnerPeopleStatus(sent.payload?.changed === false ? RUNNER_PEOPLE_WORDS.alreadyRecorded : parts.includes("journal") ? RUNNER_PEOPLE_WORDS.recorded : RUNNER_PEOPLE_WORDS.recordedTab);
   await loadRunnerPeople();
   await runnerPeople.afterChange();
+  if (parts.includes("journal") && runnerCases.current === form.person.caseId) await reconcileRunnerCase();
 }
 
 async function withdrawRunnerConsent(person, part) {
@@ -1168,6 +1169,7 @@ async function withdrawRunnerConsent(person, part) {
   setRunnerPeopleStatus(sent.payload?.changed === false ? RUNNER_PEOPLE_WORDS.alreadyWithdrawn : RUNNER_PEOPLE_WORDS.withdrawn);
   await loadRunnerPeople();
   await runnerPeople.afterChange();
+  if (part === "journal" && runnerCases.current === person.caseId) await reconcileRunnerCase();
 }
 
 async function addRunnerClient() {
@@ -1258,14 +1260,40 @@ async function reconcileRunnerCase() {
   const progress = $("#runner-progress");
   progress.hidden = false;
   progress.textContent = RUNNER_RECONCILE_LABEL;
+  let paused = false;
   try {
-    const response = await fetch("/v1/runner/reconcile", {
+    const request = (body) => fetch("/v1/runner/reconcile", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(runnerReconcileRequest(caseId, transcript, state.runnerShownThrough))
+      body: JSON.stringify(body)
     });
-    const payload = await response.json().catch(() => null);
-    if (!response.ok || !Array.isArray(payload?.turns) || payload.caseId !== caseId || runnerEpoch(caseId) !== epoch) return;
+    const reconcile = async (body) => {
+      const response = await request(body);
+      const payload = await response.json().catch(() => null);
+      return response.ok && Array.isArray(payload?.turns) && payload.caseId === caseId && runnerEpoch(caseId) === epoch ? payload : null;
+    };
+    const options = runnerReconcileRequest(caseId, transcript, state.runnerShownThrough);
+    let payload = await reconcile(options);
+    if (payload?.retryUnpublished) payload = await reconcile({ ...options, retryUnpublished: true }) ?? payload;
+    if (!payload) return false;
+    if (payload.notice) {
+      transcript.splice(0);
+      bucket.runnerShownThrough = null;
+      if (current()) {
+        paused = true;
+        state.runnerShownThrough = null;
+        runnerTrial.hasConversation = false;
+        if (runnerTrial.keptPlanOn) showRunnerResume(false);
+        progress.textContent = payload.notice;
+        state.durableCaseState = null;
+        state.caseStateView = null;
+        state.lastStateDiff = null;
+        saveState();
+        renderTherapy();
+        renderCaseState();
+      }
+      return true;
+    }
     if (!current()) {
       bucket.runnerShownThrough = showRunnerTurns(transcript, payload.turns, bucket.runnerShownThrough, bucket.inFlight);
       return;
@@ -1276,14 +1304,23 @@ async function reconcileRunnerCase() {
       if (runnerAsksResumeOnLoad(payload.resume)) showRunnerResume(true);
     }
     state.runnerShownThrough = showRunnerTurns(state.therapy, payload.turns, state.runnerShownThrough, runnerTrial.inFlight);
+    if (payload.durableCaseState) {
+      state.durableCaseState = payload.durableCaseState;
+      state.caseStateView = payload.caseState;
+      state.lastStateDiff = payload.caseStateDiff ?? null;
+      saveState();
+      renderCaseState();
+      renderHandoffStatus();
+    }
     if (payload.turns.length) {
       saveState();
       renderTherapy();
     }
+    return Boolean(payload.durableCaseState);
   } catch {
     // The page works without it: the next message closes what a restart left unfinished.
   } finally {
-    if (current()) {
+    if (current() && !paused) {
       progress.hidden = true;
       progress.textContent = "";
     }
@@ -2120,8 +2157,7 @@ async function chooseRunnerCase(caseId) {
   renderTherapy();
   renderCaseState();
   renderHandoffStatus();
-  await reconcileRunnerCase();
-  await loadRunnerCaseState(caseId);
+  if (!await reconcileRunnerCase()) await loadRunnerCaseState(caseId);
 }
 
 // The cases the trial's page may use, asked of the server when the page loads; with only the owner's own case, the page takes it.

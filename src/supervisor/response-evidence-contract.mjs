@@ -1,3 +1,4 @@
+import { runnerAnswersOutsideModelContext } from "../runner-trial/reply-publication.mjs";
 import { SELF_DIRECTED_RISK_AUDIT_CODES } from "../prompts/self-directed-risk-audit.mjs";
 import { ValidationError } from "../core/errors.mjs";
 import { compatibilityStateBinding } from "../case-formulation/protective-compatibility.mjs";
@@ -298,12 +299,13 @@ export function writtenFromConversationAlone(record, runtimeTurn, candidate) {
   }
   return false;
 }
-export function buildResponseEvidenceSourceItems(record, { journalItems = [], inbound = null, lineageRootId = null } = {}) {
+export function buildResponseEvidenceSourceItems(record, { journalItems = [], inbound = null, lineageRootId = null, runnerReplyBinding } = {}) {
   const projection = projectCommunicationState(record);
   // The normal context projection lists 25 entries. Source classification must also resolve older referenced turns.
   const sourceProjection = projectCommunicationState(record, { listedItemsLimit: Math.max(25, record.raw_transcript.length
     + record.candidate_responses.length + (record.communication_events ?? []).length + (record.runtime_turns ?? []).length) });
-  const turns = [...effectiveTurns(record)];
+  const excluded = runnerReplyBinding === undefined ? new Set() : runnerAnswersOutsideModelContext(record, runnerReplyBinding);
+  const turns = effectiveTurns(record).filter((turn) => !excluded.has(turn.id));
   // An inbound not committed yet is a transcript locator resolved from runtime_turns by the model-view builder.
   if (inbound && !turns.some((turn) => turn.id === inbound.turn_id)) {
     const runtime = (record.runtime_turns ?? []).find((entry) => entry.user_turn_id === inbound.turn_id);
@@ -444,7 +446,7 @@ export function buildResponseEvidenceSnapshot(record, input, { createdAt, priorJ
     normalized.journal.budget.used_bytes = costs.reduce((sum, cost) => sum + cost.bytes, 0);
     normalized.journal.budget.used_tokens = costs.reduce((sum, cost) => sum + cost.tokens, 0);
   }
-  const sources = buildResponseEvidenceSourceItems(record, { journalItems: normalized.source_items, inbound, lineageRootId: input.lineageRootId });
+  const sources = buildResponseEvidenceSourceItems(record, { journalItems: normalized.source_items, inbound, lineageRootId: input.lineageRootId, runnerReplyBinding: input.runnerReplyBinding });
   // Reserve one inventory slot for the trusted retrieval record; a caller can supply only quotations.
   if (sources.source_items.length >= 200) {
     sources.source_items.shift();
