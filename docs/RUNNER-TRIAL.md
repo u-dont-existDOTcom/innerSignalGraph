@@ -161,11 +161,11 @@ During an upload, Cancel gives the stop request and any retries together up to t
 report that it stopped or that the copy was already kept. If the stop request times out, the page leaves the upload open and you
 can retry Cancel. Whole-journal reading, copying a file into the vault and using your own journal come in a later pull request.
 
-The page takes the client's original consent ticket and Delete generation together. The first stored reading and provisional reply
-each carry that revision and generation. Once the case has read its journal, a stale or unbound artifact is withheld from retries,
-model packets and the first reply write. A reload keeps earlier delivered replies and omits only the provisional text whose
-authority fails verification. Newly recovered deliveries still pass the reply publication check. Reconcile also checks Delete before
-opening the case for kept-plan status. A response that already started can finish arriving.
+The page takes the client's original consent ticket and Delete generation together. The first stored reading and provisional
+reply each carry that revision and generation. While consent is withdrawn, a case that has read its journal returns no turns
+on reload or reconcile. After reconfirmation, published final answers return as history. Older provisionals and unpublished
+final answers stay withheld. A newly recovered reply still needs the original consent and Delete generation to be current.
+Reconcile checks Delete before opening the case for kept-plan status. A response that already started can finish arriving.
 
 A stopped sealed import can reopen the vault under its cleanup grant to inspect and discard its own unnamed copy. Delete waits for
 this rollback. The timer's fixed emergency-line mutation and the deferred log for a reply refused after restart can still open and
