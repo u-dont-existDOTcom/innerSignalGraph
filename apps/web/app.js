@@ -1156,8 +1156,7 @@ async function recordRunnerConsent() {
   closeRunnerConsentForm();
   setRunnerPeopleStatus(sent.payload?.changed === false ? RUNNER_PEOPLE_WORDS.alreadyRecorded : parts.includes("journal") ? RUNNER_PEOPLE_WORDS.recorded : RUNNER_PEOPLE_WORDS.recordedTab);
   await loadRunnerPeople();
-  await runnerPeople.afterChange();
-  if (parts.includes("journal") && runnerCases.current === form.person.caseId) await reconcileRunnerCase();
+  await runnerPeople.afterChange(parts.includes("journal") ? form.person.caseId : null);
 }
 
 async function withdrawRunnerConsent(person, part) {
@@ -1168,8 +1167,7 @@ async function withdrawRunnerConsent(person, part) {
   if (runnerPeople.form?.person.caseId === person.caseId) closeRunnerConsentForm();
   setRunnerPeopleStatus(sent.payload?.changed === false ? RUNNER_PEOPLE_WORDS.alreadyWithdrawn : RUNNER_PEOPLE_WORDS.withdrawn);
   await loadRunnerPeople();
-  await runnerPeople.afterChange();
-  if (part === "journal" && runnerCases.current === person.caseId) await reconcileRunnerCase();
+  await runnerPeople.afterChange(part === "journal" ? person.caseId : null);
 }
 
 async function addRunnerClient() {
@@ -1184,7 +1182,7 @@ async function addRunnerClient() {
   await runnerPeople.afterChange();
 }
 
-// `afterChange`: what else the page reads again after a change (the conversation's list of cases).
+// `afterChange` refreshes the case list and receives the case ID when its journal consent was updated.
 function initRunnerPeople({ afterChange = () => {} } = {}) {
   runnerPeople.afterChange = afterChange;
   document.defaultView.addEventListener("focus", checkRunnerJournalPreview);
@@ -2157,7 +2155,8 @@ async function chooseRunnerCase(caseId) {
   renderTherapy();
   renderCaseState();
   renderHandoffStatus();
-  if (!await reconcileRunnerCase()) await loadRunnerCaseState(caseId);
+  const caseStateHandled = await reconcileRunnerCase();
+  if (!caseStateHandled) await loadRunnerCaseState(caseId);
 }
 
 // The cases the trial's page may use, asked of the server when the page loads; with only the owner's own case, the page takes it.
@@ -2735,7 +2734,10 @@ $("#guide-packet-rollback").addEventListener("click", async () => {
 $("#guide-packet-export").addEventListener("click", () => downloadResponse("/v1/guides/export", "inner-signal-guide-packet-installed.zip").catch((error) => alert(error.message)));
 
 initRunnerLauncherControls();
-initRunnerPeople({ afterChange: () => loadRunnerCases() });
+initRunnerPeople({ afterChange: async (journalCaseId) => {
+  await loadRunnerCases();
+  if (journalCaseId && runnerCases.current === journalCaseId) await reconcileRunnerCase();
+} });
 $("#dev-approve").addEventListener("click", () => submitDevelopmentDecision("approve").catch((error) => alert(error.message)));
 $("#dev-reject").addEventListener("click", () => submitDevelopmentDecision("reject").catch((error) => alert(error.message)));
 

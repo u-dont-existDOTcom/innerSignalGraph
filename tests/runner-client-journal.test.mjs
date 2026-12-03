@@ -1125,7 +1125,7 @@ for (const format of ["json", "ndjson"]) {
       body: JSON.stringify({ caseId: j.clientA, exchangeId: "broken-at-final", userMessage: MESSAGE })
     }).then((response) => response.text());
     await assert.rejects(send);
-    await trial.flushLogs();
+    await trial.controller.inCaseQueue(j.clientA, () => {});
     assert.equal(skippedFinish, true);
     assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).runner_published_at, null);
     const reload = await reconcilePage(base, j.clientA, "current");
@@ -1133,7 +1133,7 @@ for (const format of ["json", "ndjson"]) {
 
     breakConnection = false;
     assert.match(await send(), /You wrote:/u);
-    await trial.flushLogs();
+    await trial.controller.inCaseQueue(j.clientA, () => {});
     assert.ok((await j.record(j.clientA)).runtime_turns.at(-1).runner_published_at);
   });
 }
@@ -1156,7 +1156,7 @@ test("a failed marker write keeps the finished answer withheld on reload and the
     }
   });
   const original = await respond(base, j.clientA, "retry-marker-write");
-  await trial.flushLogs();
+  await trial.controller.inCaseQueue(j.clientA, () => {});
   assert.equal(original.status, 200);
   assert.equal(writes, 1);
   assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).runner_published_at, null);
@@ -1166,7 +1166,7 @@ test("a failed marker write keeps the finished answer withheld on reload and the
   assert.equal(hidden.json.retryUnpublished, true);
   const retried = await reconcilePage(base, j.clientA, "current", { retryUnpublished: true });
   assert.equal(retried.json.turns.at(-1).answer, original.json.answer);
-  await trial.flushLogs();
+  await trial.controller.inCaseQueue(j.clientA, () => {});
   assert.ok((await j.record(j.clientA)).runtime_turns.at(-1).runner_published_at);
 });
 
@@ -1175,7 +1175,7 @@ test("withdrawal pauses both reload and reconcile even for published history, an
   const { base, trial } = await j.serve();
   const original = await respond(base, j.clientA, "published-before-withdrawal");
   assert.equal(original.status, 200);
-  await trial.flushLogs();
+  await trial.controller.inCaseQueue(j.clientA, () => {});
   assert.ok((await j.record(j.clientA)).runtime_turns.at(-1).runner_published_at);
   await setJournalConsent({ home: j.home, number: 1, action: "withdraw" });
   for (const conversation of ["current", undefined]) {

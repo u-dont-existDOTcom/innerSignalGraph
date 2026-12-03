@@ -555,15 +555,15 @@ async function peoplePage(t, { view, launcher = "on", answers = {} }) {
     confirm: (words) => { asked.push(words); return page.confirm; }
   });
   vm.runInContext(between("// runner-people:start", "// runner-people:end"), context);
-  let changes = 0;
-  context.afterChange = () => { changes += 1; };
-  vm.runInContext("initRunnerPeople({ afterChange: () => afterChange() })", context);
+  const changedCases = [];
+  context.afterChange = (caseId) => changedCases.push(caseId);
+  vm.runInContext("initRunnerPeople({ afterChange })", context);
   await vm.runInContext("loadRunnerPeople()", context);
   const rows = () => [...document.querySelectorAll("#runner-people li")].map((item) => [...item.querySelectorAll("h3, p, button")].map((node) => node.textContent));
   const button = (rowIndex, words) => [...document.querySelectorAll("#runner-people li")[rowIndex].querySelectorAll("button")].find((node) => node.textContent === words);
   const settle = () => new Promise((resolve) => { setTimeout(resolve, 10); });
   const stored = () => JSON.stringify({ local: { ...dom.window.localStorage }, session: { ...dom.window.sessionStorage }, href: dom.window.location.href });
-  return { document, context, fetched, asked, page, rows, button, settle, stored, changes: () => changes };
+  return { document, context, fetched, asked, page, rows, button, settle, stored, changes: () => changedCases.length, changedCases };
 }
 
 const wordsView = { journal: { version: 2, text: JOURNAL_CONSENT_WORDS }, tab: { text: TAB_CONSENT_WORDS } };
@@ -597,6 +597,7 @@ test("the People tab lists You and each client by number and label as text, says
   assert.deepEqual(JSON.parse(sent.body), { caseId: CASE_B, action: "confirm", parts: ["journal", "tab"], words: 2, revision: REVISION });
   assert.equal(p.document.querySelector("#runner-people-status").textContent, "Recorded, with the time. It holds at once if it already stood when the runner last started, otherwise from its next start; a journal is used only once it has a copy that passed its cold test.");
   assert.equal(p.changes(), 1);
+  assert.deepEqual(p.changedCases, [CASE_B], "reconcile the client's conversations after recording journal consent");
   // Record consent for a client with none: the tab alone is refused on the page too.
   p.button(1, "Record consent").click();
   const ticks = [...p.document.querySelectorAll("#runner-consent-questions input")];
@@ -633,6 +634,7 @@ test("each consent is withdrawn from the same place after the page asks once; a 
     { caseId: CASE_B, action: "withdraw", parts: ["tab"] }, { caseId: CASE_B, action: "withdraw", parts: ["journal"] }
   ]);
   assert.equal(p.document.querySelector("#runner-people-status").textContent, "Withdrawn, with the time: it holds at once.");
+  assert.deepEqual(p.changedCases, [CASE_B], "reconcile the client's conversations after withdrawing journal consent");
   p.page.confirm = false;
   p.button(2, "Withdraw Journal-tab consent").click();
   await p.settle();
