@@ -225,6 +225,9 @@
               "type": "integer",
               "minimum": 0
             },
+            "joins_previous": {
+              "const": true
+            },
             "parse_status": {
               "enum": [
                 "readable",

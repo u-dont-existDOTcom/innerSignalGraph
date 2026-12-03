@@ -1081,6 +1081,19 @@ test("a page whose stream failed gets back what each turn missed, in its place a
   assert.equal(page.state.runnerShownThrough, m3);
 });
 
+test("the reconcile cursor waits at a withheld answer and advances when the answer is published", async () => {
+  const page = await pageBlock();
+  const therapy = [];
+  const hidden = { exchangeId: "exchange-hidden", userMessage: "Synthetic first message.", answer: null };
+  const visible = { exchangeId: "exchange-visible", userMessage: "Synthetic later message.", answer: "Synthetic later answer." };
+  assert.equal(page.showRunnerTurns(therapy, [hidden, visible], null), null);
+  assert.equal(page.showRunnerTurns(therapy, [{ ...hidden, answer: "Synthetic recovered answer." }, visible], null), visible.exchangeId);
+  assert.deepEqual(pageParts(therapy).map(([, part, content]) => [part, content]), [
+    ["user", hidden.userMessage], ["reply", "Synthetic recovered answer."],
+    ["user", visible.userMessage], ["reply", visible.answer]
+  ]);
+});
+
 test("after a failed stream, the next turn shown whole moves the cursor only once the failed turn shows its reply", async () => {
   const page = await pageBlock();
   const message = (exchangeId) => ({ id: `${exchangeId}-user`, exchangeId, role: "user", content: `Synthetic ${exchangeId}.` });
@@ -1362,6 +1375,7 @@ async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingR
   const runnerState = between("// `keptPlanOn`: the plan kept for next time is on", "let healthChecked").replace("const runnerTrial", "var runnerTrial");
   vm.runInContext([
     between("// runner-trial-page:start", "// runner-trial-page:end"),
+    between("// runner-people:start", "// runner-people:end"),
     runnerState,
     between("function emptyPageState()", "function loadState()"),
     between("// One trial turn on the page", "async function postRunnerTurn"),
@@ -1636,7 +1650,8 @@ test("after Delete this case the page holds nothing of the case: not in its stat
     renderCaseState: spy("renderCaseState"),
     renderHandoffStatus: spy("renderHandoffStatus")
   });
-  vm.runInContext(`${block}\n${app.slice(emptyStart, emptyEnd)}\n${app.slice(start, end)}`, context);
+  const people = app.slice(app.indexOf("// runner-people:start"), app.indexOf("// runner-people:end"));
+  vm.runInContext(`${block}\n${people}\n${app.slice(emptyStart, emptyEnd)}\n${app.slice(start, end)}`, context);
   assert.equal(typeof handler, "function");
   await handler();
 

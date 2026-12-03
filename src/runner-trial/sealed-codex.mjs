@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { ProviderError } from "../core/errors.mjs";
-import { runSubprocess, sealedInferenceEnvironment } from "../core/subprocess.mjs";
+import { createSharedSubprocessProbe, sealedInferenceEnvironment, startGuardedSubprocess } from "../core/subprocess.mjs";
 import { detectCodexCapabilities } from "../core/cli-capabilities.mjs";
 import { CODEX_ISOLATION_CONFIG } from "../evals/protocol-application.mjs";
 
@@ -23,7 +23,7 @@ import { CODEX_ISOLATION_CONFIG } from "../evals/protocol-application.mjs";
 const INTROSPECTION_TOOLS = Object.freeze(["list_mcp_resources", "list_mcp_resource_templates"]);
 const isIntrospection = (item) => item?.type === "mcp_tool_call" && item.server === "codex" && INTROSPECTION_TOOLS.includes(item.tool);
 const REQUIRED_FLAGS = ["ephemeral", "json", "sandbox", "skipGit", "config", "outputSchema", "ignoreUserConfig", "ignoreRules"];
-const capabilityCache = new Map();
+const probeCapabilities = createSharedSubprocessProbe(detectCodexCapabilities);
 
 export function classifyCodexFailure(text) {
   if (/usage limit|rate limit|quota|too many requests|\b429\b/iu.test(text)) return "PLAN_LIMIT";
@@ -62,16 +62,15 @@ export class SealedCodexWorker {
   }
 
   async capabilities() {
-    if (!capabilityCache.has(this.command)) capabilityCache.set(this.command, detectCodexCapabilities(this.command).catch((error) => { capabilityCache.delete(this.command); throw error; }));
-    const capabilities = await capabilityCache.get(this.command);
+    const capabilities = await probeCapabilities(this.command);
     const missing = REQUIRED_FLAGS.filter((flag) => !capabilities?.flags?.[flag]);
     if (missing.length) throw new ProviderError("The installed Codex CLI can't make a sealed runner call.", { code: "PRIVATE_INFERENCE_ISOLATION_UNAVAILABLE", details: { missing } });
     return capabilities;
   }
 
-  // `beforeSend`, when given, is asked after the preparation (the capability check, the folder) and right before the packet leaves:
-  // a check that must still hold then (the runner trial's journal gate) stops the call.
-  async call({ system, user, schema, timeoutMs, stage, beforeSend = null }) {
+  // The journal gate can bracket the CLI's stdin handoff after setup. Callers
+  // using beforeSend alone still get a check at the same point.
+  async call({ system, user, schema, timeoutMs, stage, beforeSend = null, withSend = null }) {
     const capabilities = await this.capabilities();
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-runner-codex-"));
     const work = path.join(folder, "work");
@@ -86,10 +85,14 @@ export class SealedCodexWorker {
     const started = Date.now();
     try {
       const environment = { ...sealedInferenceEnvironment(this.environment), CODEX_HOME: codexHome };
-      if (beforeSend) await beforeSend();
+      const { result } = await startGuardedSubprocess({
+        command: this.command,
+        args: sealedCodexArgs({ model: this.model, effort: this.effort, instructionsPath, schemaPath, approvalFlag: Boolean(capabilities.flags.approval) }),
+        stdin: `${user}\n`, cwd: work, env: environment, timeoutMs, label: `Runner ${stage}`
+      }, { beforeSend, withSend });
       let run;
       try {
-        run = await runSubprocess({ command: this.command, args: sealedCodexArgs({ model: this.model, effort: this.effort, instructionsPath, schemaPath, approvalFlag: Boolean(capabilities.flags.approval) }), stdin: `${user}\n`, cwd: work, env: environment, timeoutMs, label: `Runner ${stage}` });
+        run = await result;
       } catch (error) {
         throw new ProviderError(`Runner ${stage} failed to finish.`, { code: /timed out/iu.test(error.message) ? "TIMEOUT" : "PROVIDER_FAILED", details: { stage } });
       }

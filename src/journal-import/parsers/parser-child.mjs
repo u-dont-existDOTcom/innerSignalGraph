@@ -1,5 +1,10 @@
 import "./network-guard.mjs";
 
+process.report.reportOnSignal = false;
+process.report.reportOnFatalError = false;
+process.report.reportOnUncaughtException = false;
+process.report.directory = "";
+
 let handled = false;
 let terminating = false;
 
@@ -25,12 +30,20 @@ process.on("message", async (message) => {
   handled = true;
   try {
     if (!message || typeof message !== "object") throw Object.assign(new Error("PARSER_REQUEST_INVALID"), { code: "PARSER_REQUEST_INVALID" });
-    const adapter = message.format === "pdf"
-      ? await import("./pdfjs-adapter.mjs")
-      : await import("./text-adapter.mjs");
-    const result = message.format === "pdf"
-      ? await adapter.parsePdfFile(message)
-      : await adapter.parseUtf8File(message);
+    let result;
+    switch (message.format) {
+      case "pdf": result = await (await import("./pdfjs-adapter.mjs")).parsePdfFile(message); break;
+      case "docx": result = await (await import("./docx-adapter.mjs")).parseDocxFile(message); break;
+      case "text": result = await (await import("./text-adapter.mjs")).parseUtf8File(message); break;
+      case "sealed_copy_preflight": {
+        const { parseJournalCopyPlaintext, dryRunJournalCopy } = await import("../journal-copy.mjs");
+        const bundle = parseJournalCopyPlaintext(message.inputBytes);
+        try { result = { bundle, shardTargetBytes: await dryRunJournalCopy(bundle, message.caseId) }; }
+        catch { throw Object.assign(new Error("The journal copy cannot be built."), { code: "JOURNAL_COPY_BUILD_INVALID" }); }
+        break;
+      }
+      default: throw Object.assign(new Error("SOURCE_FORMAT_UNSUPPORTED"), { code: "SOURCE_FORMAT_UNSUPPORTED" });
+    }
     await deliver({ ok: true, result });
   } catch (error) {
     try { await deliver(failure(error)); }

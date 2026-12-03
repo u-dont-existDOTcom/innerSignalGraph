@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { ProviderError } from "../core/errors.mjs";
-import { runSubprocess, sealedInferenceEnvironment } from "../core/subprocess.mjs";
+import { createSharedSubprocessProbe, sealedInferenceEnvironment, startGuardedSubprocess } from "../core/subprocess.mjs";
 import { detectClaudeCapabilities } from "../core/cli-capabilities.mjs";
 
 // Claude for a runner-trial worker: one sealed `claude -p` call, with the isolation the app's ClaudeCliProvider uses for its
@@ -13,7 +13,7 @@ import { detectClaudeCapabilities } from "../core/cli-capabilities.mjs";
 // prompt file; the case packet only on stdin, never in a file or on the command line.
 
 const REQUIRED_FLAGS = ["print", "outputFormat", "jsonSchema", "tools", "noSessionPersistence", "permissionMode", "noChrome", "safeMode", "strictMcpConfig", "systemPromptFile"];
-const capabilityCache = new Map();
+const probeCapabilities = createSharedSubprocessProbe(detectClaudeCapabilities);
 
 export function classifyClaudeFailure(text) {
   if (/weekly limit|usage limit|rate limit|hit your .*limit|limit reached|too many requests|\b429\b/iu.test(text)) return "PLAN_LIMIT";
@@ -39,15 +39,15 @@ export class SealedClaudeWorker {
   }
 
   async capabilities() {
-    if (!capabilityCache.has(this.command)) capabilityCache.set(this.command, detectClaudeCapabilities(this.command).catch((error) => { capabilityCache.delete(this.command); throw error; }));
-    const capabilities = await capabilityCache.get(this.command);
+    const capabilities = await probeCapabilities(this.command);
     const missing = REQUIRED_FLAGS.filter((flag) => !capabilities?.flags?.[flag]);
     if (missing.length) throw new ProviderError("The installed Claude CLI can't make a sealed runner call.", { code: "PRIVATE_INFERENCE_ISOLATION_UNAVAILABLE", details: { missing } });
     return capabilities;
   }
 
-  // `beforeSend`, when given, is asked after the preparation and right before the packet leaves (the runner trial's journal gate).
-  async call({ system, user, schema, timeoutMs, stage, beforeSend = null }) {
+  // The journal gate can bracket the CLI's stdin handoff after setup. Callers
+  // using beforeSend alone still get a check at the same point.
+  async call({ system, user, schema, timeoutMs, stage, beforeSend = null, withSend = null }) {
     const capabilities = await this.capabilities();
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-runner-claude-"));
     const systemPath = path.join(folder, "system.txt");
@@ -59,11 +59,13 @@ export class SealedClaudeWorker {
       args.push("--output-format", "json", "--json-schema", JSON.stringify(schema), "--tools", "");
       if (capabilities.flags.maxTurns) args.push("--max-turns", "2");
       args.push("--no-session-persistence", "--permission-mode", "dontAsk", "--no-chrome", "--safe-mode", "--strict-mcp-config", "--system-prompt-file", systemPath);
-      if (beforeSend) await beforeSend();
+      const env = { ...sealedInferenceEnvironment(this.environment), ...(this.configDir ? { CLAUDE_CONFIG_DIR: this.configDir } : {}) };
+      const { result } = await startGuardedSubprocess({
+        command: this.command, args, stdin: user, cwd: folder, env, timeoutMs, label: `Runner ${stage}`
+      }, { beforeSend, withSend });
       let run;
       try {
-        const env = { ...sealedInferenceEnvironment(this.environment), ...(this.configDir ? { CLAUDE_CONFIG_DIR: this.configDir } : {}) };
-        run = await runSubprocess({ command: this.command, args, stdin: user, cwd: folder, env, timeoutMs, label: `Runner ${stage}` });
+        run = await result;
       } catch (error) {
         throw new ProviderError(`Runner ${stage} failed to finish.`, { code: /timed out/iu.test(error.message) ? "TIMEOUT" : "PROVIDER_FAILED", details: { stage } });
       }

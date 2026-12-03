@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { ValidationError } from "../core/errors.mjs";
 import { withOpenedRegularFile } from "../core/opened-regular-file.mjs";
 import { COLD_QUESTION_AUTHORS, COLD_TEST_RULE } from "./cold-test-rule.mjs";
@@ -25,6 +25,16 @@ export const COLD_TEST_ATTEMPT_FILE = "cold-test-attempt.json";
 export const QUESTIONS_HELD_BACK_FILE = "questions-held-back.json";
 export const MAX_RUNNER_CLIENTS = 50;
 export const CLIENT_LABEL_MAX = 80;
+// The list's version (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, 4.3): version 2 adds the words a journal
+// consent was confirmed in and the Journal-tab consent. A version 1 file is read as version 2, its consents confirmed in version 1's
+// words. Every write is version 2 with a null own_journal field for compatibility with earlier draft builds.
+export const RUNNER_CLIENTS_VERSION = 2;
+// The journal consent's words, version 2, exactly as the design gives them (4.3): what a person agrees to, read out by the owner. Version
+// 1 was the command's ("their words and excerpts going to the companies running the workers"), which names neither the reading nor OpenAI.
+export const JOURNAL_CONSENT_WORDS_VERSION = 2;
+export const JOURNAL_CONSENT_WORDS = "InnerSignal may use my journal in these sessions. When it is added, the whole journal goes to OpenAI, whose model (GPT) reads all of it before it is copied in; in the sessions and their tests, my words and excerpts of my journal go to Anthropic and OpenAI, whose models answer, check and write the test's questions.";
+// The owner approved these exact Journal-tab consent words on 1 December 2026 (i93 2a).
+export const TAB_CONSENT_WORDS = "The person who runs these sessions may see my Journal tab on their computer: the days I wrote on, and short passages of my journal in my own words, with their dates.";
 
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
 const CORPUS_ID = /^[A-Za-z0-9:_-]{1,160}$/u;
@@ -50,9 +60,10 @@ export function validateClientLabel(value) {
   return label;
 }
 
-function validateConsent(value, name) {
+function validateConsent(value, name, { words = false } = {}) {
   if (value === null) return null;
-  exactKeys(value, ["confirmed_at", "withdrawn_at"], name);
+  exactKeys(value, words ? ["confirmed_at", "withdrawn_at", "words"] : ["confirmed_at", "withdrawn_at"], name);
+  if (words && ![1, JOURNAL_CONSENT_WORDS_VERSION].includes(value.words)) invalid(`${name} names words of an unknown version.`);
   timestamp(value.confirmed_at, `${name}.confirmed_at`);
   if (value.withdrawn_at !== null) {
     timestamp(value.withdrawn_at, `${name}.withdrawn_at`);
@@ -61,9 +72,25 @@ function validateConsent(value, name) {
   return value;
 }
 
+// A journal's fields on the list: the copy the list names, the consent, a client's tab consent (version 2) and, once a first import has
+// touched the vault, the server case its copies come from.
+function validateJournalFields(journal, name, version) {
+  const fields = ["corpus_id", "consent", ...(version === 2 ? ["tab_consent"] : [])];
+  const optional = ["source_sha256", ...(version === 2 ? ["uploads"] : [])].filter((field) => Object.hasOwn(journal ?? {}, field));
+  exactKeys(journal, [...fields, ...optional], `${name}.journal`);
+  if (Object.hasOwn(journal, "uploads") && (!Array.isArray(journal.uploads)
+    || journal.uploads.some((digest) => typeof digest !== "string" || !DIGEST.test(digest))
+    || new Set(journal.uploads).size !== journal.uploads.length)) invalid(`${name}'s journal upload digests are invalid.`);
+  if (Object.hasOwn(journal, "source_sha256") && !/^[0-9a-f]{64}$/u.test(journal.source_sha256 ?? "")) invalid(`${name}'s journal source is invalid.`);
+  if (journal.corpus_id !== null && (typeof journal.corpus_id !== "string" || !CORPUS_ID.test(journal.corpus_id))) invalid(`${name}'s journal corpus id is invalid.`);
+  validateConsent(journal.consent, `${name}'s journal consent`, { words: version === 2 });
+  if (version === 2) validateConsent(journal.tab_consent, `${name}'s Journal-tab consent`);
+}
+
 export function validateRunnerClients(value) {
-  exactKeys(value, ["schema_version", "clients"], "The client list");
-  if (value.schema_version !== 1) invalid("The client list's version is unknown.");
+  exactKeys(value, value?.schema_version === 1 ? ["schema_version", "clients"] : ["schema_version", "own_journal", "clients"], "The client list");
+  if (![1, RUNNER_CLIENTS_VERSION].includes(value.schema_version)) invalid("The client list's version is unknown.");
+  const version = value.schema_version;
   if (!Array.isArray(value.clients) || value.clients.length > MAX_RUNNER_CLIENTS) invalid(`The client list holds at most ${MAX_RUNNER_CLIENTS} clients.`);
   const caseIds = new Set();
   const labels = new Set();
@@ -81,21 +108,70 @@ export function validateRunnerClients(value) {
     // `source_sha256`: a digest of the server case the client's copies come from (scripts/runner-trial-journal.mjs, --import), written
     // before the first import touches the vault and kept until a Delete of theirs that the vault finishes: no other server case can be
     // imported for them, and this one for no other client. Absent before a first import.
-    exactKeys(client.journal, Object.hasOwn(client.journal ?? {}, "source_sha256") ? ["corpus_id", "consent", "source_sha256"] : ["corpus_id", "consent"], `${name}.journal`);
-    if (Object.hasOwn(client.journal, "source_sha256") && !/^[0-9a-f]{64}$/u.test(client.journal.source_sha256 ?? "")) invalid(`${name}'s journal source is invalid.`);
-    if (client.journal.corpus_id !== null && (typeof client.journal.corpus_id !== "string" || !CORPUS_ID.test(client.journal.corpus_id))) invalid(`${name}'s journal corpus id is invalid.`);
-    validateConsent(client.journal.consent, `${name}'s journal consent`);
+    validateJournalFields(client.journal, name, version);
   });
-  return value;
+  // Stages 1 and 2 use only client journals. A draft's own-journal field is inert and cannot make the client list unavailable.
+  return version === 2 && value.own_journal !== null ? { ...value, own_journal: null } : value;
 }
 
-export const emptyRunnerClients = () => ({ schema_version: 1, clients: [] });
+// A list of either version as version 2: a version 1 consent was confirmed in version 1's words, and no tab consent or own journal was
+// recorded under version 1.
+export function upgradeRunnerClients(value) {
+  const list = validateRunnerClients(value);
+  if (list.schema_version === RUNNER_CLIENTS_VERSION) return list;
+  return {
+    schema_version: RUNNER_CLIENTS_VERSION,
+    own_journal: null,
+    clients: list.clients.map((client) => ({
+      ...client,
+      journal: { ...client.journal, consent: client.journal.consent === null ? null : { ...client.journal.consent, words: 1 }, tab_consent: null }
+    }))
+  };
+}
+
+export const emptyRunnerClients = () => ({ schema_version: RUNNER_CLIENTS_VERSION, own_journal: null, clients: [] });
 
 // Whether the owner has confirmed this client's consent and not withdrawn it (design, point 5a). Read at every journal retrieval
 // and again before every delivery, because a grant is read only once, when the server starts.
-export function journalConsentCurrent(client) {
+// With `words`, only a consent confirmed in those words or later ones counts (a file's journal needs version 2's: design, 4.3 and 4.4).
+export function journalConsentCurrent(client, { words = 1 } = {}) {
   const consent = client?.journal?.consent;
-  return Boolean(consent && typeof consent.confirmed_at === "string" && consent.withdrawn_at === null);
+  return Boolean(consent && typeof consent.confirmed_at === "string" && consent.withdrawn_at === null && (consent.words ?? 1) >= words);
+}
+
+// The version of the words a standing or withdrawn journal consent was confirmed in; null without one.
+export function journalConsentWords(client) {
+  const consent = client?.journal?.consent;
+  return consent ? consent.words ?? 1 : null;
+}
+
+export function tabConsentState(client) {
+  const consent = client?.journal?.tab_consent;
+  if (!consent) return "none";
+  return consent.withdrawn_at === null ? "confirmed" : "withdrawn";
+}
+
+// Uploads and readings bind the journal consent independently of the Journal tab.
+export function journalConsentRevision(entry) {
+  const consent = entry?.journal?.consent;
+  return JSON.stringify([consent?.confirmed_at ?? null, consent?.withdrawn_at ?? null, consent?.words ?? null]);
+}
+
+// The consent revision (design, 5.1: when the two consents were recorded): an opaque digest of both records, which changes with every
+// confirmation or withdrawal. A confirmation from the page names the revision it showed, so one made on a stale view is refused.
+export function consentRevision(entry) {
+  const consent = entry?.journal?.consent ?? null;
+  const tab = entry?.journal?.tab_consent ?? null;
+  const parts = [consent?.confirmed_at ?? null, consent?.withdrawn_at ?? null, consent?.words ?? null, tab?.confirmed_at ?? null, tab?.withdrawn_at ?? null];
+  return createHash("sha256").update(JSON.stringify(parts), "utf8").digest("hex").slice(0, 16);
+}
+
+// The Journal-tab consent counts only while both it and the journal consent stand (design, 4.3).
+export const tabConsentCounts = (client) => tabConsentState(client) === "confirmed" && journalConsentCurrent(client);
+
+export function runnerListEntry(list, caseId) {
+  const index = list.clients.findIndex((entry) => entry.case_id === caseId);
+  return index === -1 ? null : { kind: "client", number: index + 1, entry: list.clients[index] };
 }
 
 export function journalConsentState(client) {
@@ -109,13 +185,13 @@ const NOT_A_FILE = new Set(["ELOOP", "ENXIO", "ERR_NOT_REGULAR_FILE"]);
 
 // A private file of the trial folder: a regular file only you can read (mode 0600), never a link. Its text, or null when missing. It is
 // opened once, without following a link or waiting on a pipe, and checked and read through that one handle.
-async function readPrivateFile(file, name) {
+export async function readPrivateFile(file, name, options) {
   try {
     return await withOpenedRegularFile(file, async (handle, info) => {
       if ((info.mode & 0o077) !== 0) invalid(`${name} can be read by others (it must be mode 0600).`);
       if (typeof process.getuid === "function" && info.uid !== process.getuid()) invalid(`${name} belongs to another user.`);
       return handle.readFile("utf8");
-    });
+    }, options);
   } catch (error) {
     if (error?.code === "ENOENT") return null;
     if (NOT_A_FILE.has(error?.code)) invalid(`${name} must be a file, not a link or a folder.`);
@@ -132,12 +208,13 @@ export async function readRunnerClients(trialDir) {
   if (text === null) return emptyRunnerClients();
   let value;
   try { value = JSON.parse(text); } catch { invalid(`${RUNNER_CLIENTS_FILE} isn't valid JSON.`); }
-  return validateRunnerClients(value);
+  return upgradeRunnerClients(value);
 }
 
-// Written whole or not at all, mode 0600: a new file beside it, synced, then renamed over it.
-export async function writeRunnerClients(trialDir, value) {
-  validateRunnerClients(value);
+// Written whole or not at all, mode 0600: a new file beside it, synced, then renamed over it. Always as version 2.
+// onRenamed marks when the replacement becomes visible, before the directory sync confirms durability.
+export async function writeRunnerClients(trialDir, value, { check = () => {}, onRenamed = () => {} } = {}) {
+  value = upgradeRunnerClients(value);
   const file = runnerClientsPath(trialDir);
   const temporary = `${file}.${randomUUID()}.tmp`;
   const handle = await fs.open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -150,24 +227,33 @@ export async function writeRunnerClients(trialDir, value) {
     throw error;
   }
   await handle.close();
-  try { await fs.rename(temporary, file); } catch (error) {
+  try { await check(); await fs.rename(temporary, file); } catch (error) {
     await fs.rm(temporary, { force: true });
     throw error;
   }
+  onRenamed();
   await syncFolder(trialDir);
+}
+
+export function updateRunnerJournal(trialDir, list, found, journal, options) {
+  found.entry.journal = journal;
+  return writeRunnerClients(trialDir, list, options);
 }
 
 // After "Delete this case" of a client has removed their copies from the vault: the list names no copy of theirs and no server case they
 // came from, so a copy from another one can be imported for them. With `keepSource` (the vault removed the case and couldn't finish, so
 // the case and its copies may come back after a power cut) the list keeps naming the server case, which stays theirs alone. Their consent
-// stays as recorded. A list with nothing to take off is made durable, since an earlier Delete may have changed it and not got that far.
-// The caller holds the folder's lock.
+// stays as recorded, both parts of it (design, 4.10). A list with nothing to take off is made durable, since an earlier Delete may have
+// changed it and not got that far. The caller holds the folder's lock.
 export async function forgetClientCopy(trialDir, caseId, { keepSource = false } = {}) {
   const list = await readRunnerClients(trialDir);
-  const client = list.clients.find((entry) => entry.case_id === caseId);
-  const tied = Boolean(client) && Object.hasOwn(client.journal, "source_sha256");
-  if (!client || (client.journal.corpus_id === null && (keepSource || !tied))) return syncFolder(trialDir);
-  client.journal = { corpus_id: null, consent: client.journal.consent, ...(keepSource && tied ? { source_sha256: client.journal.source_sha256 } : {}) };
+  const found = runnerListEntry(list, caseId);
+  if (!found) return syncFolder(trialDir);
+  const { journal } = found.entry;
+  const tied = Object.hasOwn(journal, "source_sha256");
+  if (journal.corpus_id === null && !Object.hasOwn(journal, "uploads") && (keepSource || !tied)) return syncFolder(trialDir);
+  found.entry.journal = { corpus_id: null, consent: journal.consent, tab_consent: journal.tab_consent,
+    ...(keepSource && tied ? { source_sha256: journal.source_sha256 } : {}) };
   await writeRunnerClients(trialDir, list);
 }
 
@@ -240,6 +326,22 @@ export async function readColdTestReceipt(trialDir, caseId) {
   }
 }
 
+// The sealed import replaces the named copy without a test. Its callers hold the folder lock.
+export async function removeColdTestReceipts(folder, check = () => {}) {
+  const files = await fs.readdir(folder).catch((error) => { if (error?.code !== "ENOENT") throw error; return []; });
+  const names = [COLD_TEST_RECEIPT_FILE,
+    ...files.filter((name) => /^cold-test-receipt-[A-Za-z0-9:_-]{1,160}\.json$/u.test(name)),
+    COLD_TEST_ATTEMPT_FILE];
+  for (const name of names) {
+    await check();
+    try { await fs.unlink(path.join(folder, name)); }
+    catch (error) { if (error?.code === "ENOENT") continue; throw error; }
+    await syncFolder(folder);
+  }
+  // Also sync if a previous attempt removed the names without a durable sync.
+  await syncFolder(folder).catch((error) => { if (error?.code !== "ENOENT") throw error; });
+}
+
 // The marker every cold test writes when it starts: its attempt, the copy it tests and how many tests were started on that copy, itself
 // included. Only the test it names may give a receipt or take one away (scripts/runner-trial-journal.mjs). Null when it's missing or
 // malformed, so that no test may.
@@ -262,11 +364,29 @@ export async function readColdTestAttempt(trialDir, caseId) {
 }
 
 const DIGEST = /^[0-9a-f]{64}$/u;
+const KEYED_DIGEST = /^hmac:[0-9a-f]{64}$/u;
 const MAX_HELD_BACK = 100_000;
 const heldBackPath = (trialDir, caseId) => path.join(clientJournalFolder(trialDir, caseId), QUESTIONS_HELD_BACK_FILE);
 
 // The passages the questions tool holds back for a client, as digests: none when the file isn't there. A file that isn't the tool's
 // stops the tool (what it holds back can't be told), as any private file of the trial folder does.
+export const READING_HELD_BACK_FILE = "reading-held-back.json";
+const READING_REFUSAL_REASONS = new Set(["tool_refused", "reader_output_invalid"]);
+
+export async function readReadingHeldBack(trialDir, caseId) {
+  const text = await readPrivateFile(path.join(clientJournalFolder(trialDir, caseId), READING_HELD_BACK_FILE), READING_HELD_BACK_FILE);
+  if (text === null) return new Map();
+  let value;
+  try { value = JSON.parse(text); } catch { invalid(`${READING_HELD_BACK_FILE} isn't valid JSON.`); }
+  exactKeys(value, ["schema_version", "kind", "digests"], READING_HELD_BACK_FILE);
+  if (value.schema_version !== 1 || value.kind !== "runner_reading_held_back" || !plainObject(value.digests)) invalid("The reading's held-back file is invalid.");
+  const entries = Object.entries(value.digests);
+  if (entries.length > MAX_HELD_BACK || entries.some(([digest, reason]) => !DIGEST.test(digest) || !READING_REFUSAL_REASONS.has(reason))) {
+    invalid("The reading's held-back file is invalid.");
+  }
+  return new Map(entries);
+}
+
 export async function readQuestionsHeldBack(trialDir, caseId) {
   const text = await readPrivateFile(heldBackPath(trialDir, caseId), QUESTIONS_HELD_BACK_FILE);
   if (text === null) return new Set();
@@ -274,16 +394,20 @@ export async function readQuestionsHeldBack(trialDir, caseId) {
   try { value = JSON.parse(text); } catch { invalid(`${QUESTIONS_HELD_BACK_FILE} isn't valid JSON.`); }
   exactKeys(value, ["schema_version", "kind", "digests"], QUESTIONS_HELD_BACK_FILE);
   if (value.schema_version !== 1 || value.kind !== "runner_questions_held_back" || !Array.isArray(value.digests) || value.digests.length > MAX_HELD_BACK
-    || !value.digests.every((digest) => typeof digest === "string" && DIGEST.test(digest))) invalid(`${QUESTIONS_HELD_BACK_FILE} isn't the questions tool's.`);
+    || !value.digests.every((digest) => typeof digest === "string" && (DIGEST.test(digest) || KEYED_DIGEST.test(digest)))) invalid(`${QUESTIONS_HELD_BACK_FILE} isn't the questions tool's.`);
   return new Set(value.digests);
 }
 
 // Adds digests to a client's held-back passages, written whole or not at all (mode 0600) and made durable. The caller holds the folder's
 // lock, and the client's journal folder exists.
-export async function addQuestionsHeldBack(trialDir, caseId, digests) {
+export async function addQuestionsHeldBack(trialDir, caseId, digests, { check } = {}) {
   if (!Array.isArray(digests) || !digests.every((digest) => typeof digest === "string" && DIGEST.test(digest))) invalid("Held-back passages are digests.");
-  const all = new Set(await readQuestionsHeldBack(trialDir, caseId));
-  for (const digest of digests) all.add(digest);
+  const previous = await readQuestionsHeldBack(trialDir, caseId);
+  const { ensureJournalFingerprintKey, questionsHoldFingerprint, withJournalFingerprintKey } = await import("./journal-fingerprints.mjs");
+  await ensureJournalFingerprintKey(trialDir, caseId, check, { create: ![...previous].some((digest) => KEYED_DIGEST.test(digest)) });
+  const all = await withJournalFingerprintKey(trialDir, caseId, (key) => new Set(
+    [...previous, ...digests].map((digest) => KEYED_DIGEST.test(digest) ? digest : questionsHoldFingerprint(key, digest))
+  ));
   if (all.size > MAX_HELD_BACK) invalid(`${QUESTIONS_HELD_BACK_FILE} would hold too many passages.`);
   const file = heldBackPath(trialDir, caseId);
   const temporary = `${file}.${randomUUID()}.tmp`;
@@ -297,7 +421,10 @@ export async function addQuestionsHeldBack(trialDir, caseId, digests) {
     throw error;
   }
   await handle.close();
-  try { await fs.rename(temporary, file); } catch (error) {
+  try {
+    await check?.();
+    await fs.rename(temporary, file);
+  } catch (error) {
     await fs.rm(temporary, { force: true });
     throw error;
   }
@@ -336,4 +463,22 @@ export function runnerCasesView({ ownCaseId, clients, grantedCaseIds, receiptsFo
     });
   }
   return { cases, clientsAwaitingRestart: waiting };
+}
+
+// What the People tab shows (design, section 2, steps 2 and 3): "You" and each client on the list, by number and label, whether the running
+// server can use them yet (a client added since it started can't, until a restart), each consent's state and the version of the words a
+// journal consent was confirmed in, with the words the page asks in. Nothing else of the list: no times, copies or server cases.
+export function runnerPeopleView({ ownCaseId, list, grantedCaseIds }) {
+  const granted = new Set(grantedCaseIds);
+  const people = [];
+  if (ownCaseId) {
+    people.push({ caseId: ownCaseId, kind: "own", number: null, label: null, ready: true, journal: null });
+  }
+  for (const [index, client] of list.clients.entries()) {
+    people.push({
+      caseId: client.case_id, kind: "client", number: index + 1, label: client.label, ready: granted.has(client.case_id), revision: consentRevision(client),
+      journal: { consent: journalConsentState(client), words: journalConsentWords(client), tabConsent: tabConsentState(client) }
+    });
+  }
+  return { people, words: { journal: { version: JOURNAL_CONSENT_WORDS_VERSION, text: JOURNAL_CONSENT_WORDS }, tab: { text: TAB_CONSENT_WORDS } } };
 }

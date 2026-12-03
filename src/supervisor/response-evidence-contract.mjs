@@ -1,3 +1,4 @@
+import { runnerAnswersOutsideModelContext } from "../runner-trial/reply-publication.mjs";
 import { SELF_DIRECTED_RISK_AUDIT_CODES } from "../prompts/self-directed-risk-audit.mjs";
 import { ValidationError } from "../core/errors.mjs";
 import { compatibilityStateBinding } from "../case-formulation/protective-compatibility.mjs";
@@ -100,8 +101,9 @@ export const responseEvidenceSnapshotSchema = shape({
     omitted: shape({ confirmed_or_reported_client_outbound: integer(), supervisor_only_artifacts: integer(), unresolved_delivery: integer(), source_items: array(omissionSchema) })
   }),
   history_requirements: array(shape({ id, topic: text(1000), why_material: text(1000), source_ids: array(text(340)), disposition: enumeration(["answered_by_sources", "retrieval_requested", "unavailable", "open"]) }), 20),
-  journal: responseEvidenceJournalSchema, snapshot_sha256: sha
-});
+  journal: responseEvidenceJournalSchema, snapshot_sha256: sha, journal_consent_revision: text(220),
+  journal_access_binding: shape({ corpus_id: id, receipt_sha256: sha })
+}, ["journal_consent_revision", "journal_access_binding"]);
 const reviewItemProperties = {
   id: text(140), dimension: enumeration(RESPONSE_EVIDENCE_DIMENSIONS), kind: enumeration(["claim", "recommendation", "question_presupposition"]),
   candidate_quote: text(100000), quote_occurrence: integer(1, 100000), source_ids: array(text(340)), assessment: enumeration(RESPONSE_EVIDENCE_ASSESSMENTS), reason: text()
@@ -247,6 +249,8 @@ export function validateResponseEvidenceSnapshot(snapshot) {
     binding.corpus_id === receipt.corpus_id && binding.generation === receipt.generation && binding.visibility_epoch === receipt.visibility_epoch
     // Legacy dependency bindings remain readable, but responseEvidenceSnapshotCurrent requires their refresh.
     && (!Object.hasOwn(binding, "manifest_object_id") || binding.manifest_object_id === receipt.manifest_object_id)))) invalid("journal_authority");
+  if (snapshot.journal_access_binding && (snapshot.owner.kind !== "runtime_turn" || !snapshot.journal_consent_revision
+    || snapshot.journal.receipts.some((receipt) => receipt.corpus_id !== snapshot.journal_access_binding.corpus_id))) invalid("journal_authority");
   if (snapshot.source_items.some(item => item.kind === "journal_quotation"
     && !snapshot.journal.receipts.some(receipt => receiptIncludesQuotation(receipt, item)))) invalid("journal_authority");
   const inventory = (predicate) => snapshot.source_items.filter(predicate);
@@ -295,12 +299,13 @@ export function writtenFromConversationAlone(record, runtimeTurn, candidate) {
   }
   return false;
 }
-export function buildResponseEvidenceSourceItems(record, { journalItems = [], inbound = null, lineageRootId = null } = {}) {
+export function buildResponseEvidenceSourceItems(record, { journalItems = [], inbound = null, lineageRootId = null, runnerReplyBinding } = {}) {
   const projection = projectCommunicationState(record);
   // The normal context projection lists 25 entries. Source classification must also resolve older referenced turns.
   const sourceProjection = projectCommunicationState(record, { listedItemsLimit: Math.max(25, record.raw_transcript.length
     + record.candidate_responses.length + (record.communication_events ?? []).length + (record.runtime_turns ?? []).length) });
-  const turns = [...effectiveTurns(record)];
+  const excluded = runnerReplyBinding === undefined ? new Set() : runnerAnswersOutsideModelContext(record, runnerReplyBinding);
+  const turns = effectiveTurns(record).filter((turn) => !excluded.has(turn.id));
   // An inbound not committed yet is a transcript locator resolved from runtime_turns by the model-view builder.
   if (inbound && !turns.some((turn) => turn.id === inbound.turn_id)) {
     const runtime = (record.runtime_turns ?? []).find((entry) => entry.user_turn_id === inbound.turn_id);
@@ -441,7 +446,7 @@ export function buildResponseEvidenceSnapshot(record, input, { createdAt, priorJ
     normalized.journal.budget.used_bytes = costs.reduce((sum, cost) => sum + cost.bytes, 0);
     normalized.journal.budget.used_tokens = costs.reduce((sum, cost) => sum + cost.tokens, 0);
   }
-  const sources = buildResponseEvidenceSourceItems(record, { journalItems: normalized.source_items, inbound, lineageRootId: input.lineageRootId });
+  const sources = buildResponseEvidenceSourceItems(record, { journalItems: normalized.source_items, inbound, lineageRootId: input.lineageRootId, runnerReplyBinding: input.runnerReplyBinding });
   // Reserve one inventory slot for the trusted retrieval record; a caller can supply only quotations.
   if (sources.source_items.length >= 200) {
     sources.source_items.shift();
@@ -461,6 +466,8 @@ export function buildResponseEvidenceSnapshot(record, input, { createdAt, priorJ
     owner: structuredClone(owner), revision, parent_snapshot_id: parentSnapshotId, revision_reason: revisionReason,
     candidate_origin: candidateOrigin, original_writer_source_inclusion: candidateOrigin === "backend_produced" ? "verified" : "not_attested", inbound: structuredClone(inbound),
     dependency_binding: computeEvidenceDependencyBinding(record, { inboundTurnId: inbound?.turn_id, inboundSha256: inbound?.exact_text_sha256, lineageRootId: input.lineageRootId }),
+    ...(input.journalConsentRevision === undefined ? {} : { journal_consent_revision: input.journalConsentRevision }),
+    ...(input.journalAccessBinding === undefined ? {} : { journal_access_binding: structuredClone(input.journalAccessBinding) }),
     ...sources, history_requirements: structuredClone(historyRequirements.slice(-20).filter((entry) => entry.topic?.length <= 1000 && entry.why_material?.length <= 1000)), journal: normalized.journal
   };
   const omissions = snapshot.communication_projection.omitted.source_items;

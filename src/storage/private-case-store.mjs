@@ -1,7 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
+import { withOpenedRegularFile } from "../core/opened-regular-file.mjs";
 import {
   RESPONSE_EVIDENCE_POLICY_VERSION, RESPONSE_EVIDENCE_BUDGETS, assessResponseEvidenceAdmission,
   buildEvidenceModelView, buildResponseEvidenceSnapshot, responseEvidenceSnapshotCurrent, responseEvidenceDependenciesCurrent, normalizeResponseEvidenceJournal,
@@ -549,7 +551,7 @@ function newRecord(caseId, now) {
   };
 }
 
-function assertAppendOnly(previous, next) {
+function assertAppendOnly(previous, next, discardedCorpusId) {
   if (next.raw_transcript.length < previous.raw_transcript.length) throw new ValidationError("Raw transcript is append-only.");
   for (let index = 0; index < previous.raw_transcript.length; index += 1) {
     if (JSON.stringify(previous.raw_transcript[index]) !== JSON.stringify(next.raw_transcript[index])) throw new ValidationError("Raw transcript is append-only and existing turns cannot be rewritten.");
@@ -589,6 +591,9 @@ function assertAppendOnly(previous, next) {
     if (before.discriminator != null && JSON.stringify(before.discriminator) !== JSON.stringify(after.discriminator)) throw new ValidationError("Private runtime discriminator is immutable.");
     if (before.discriminator_review != null && JSON.stringify(before.discriminator_review) !== JSON.stringify(after.discriminator_review)) throw new ValidationError("Private runtime discriminator review is immutable.");
     if (before.delivery != null && JSON.stringify(before.delivery) !== JSON.stringify(after.delivery)) throw new ValidationError("Private runtime delivery is immutable.");
+    for (const field of ["runner_published_at", "runner_provisional_published_at", "runner_emergency_line_published_at"]) {
+      if (before[field] != null && before[field] !== after[field]) throw new ValidationError("Runner publication time is immutable.");
+    }
     // The runner trial's checker levels: every audit attempt's reading is kept, so a later one never erases an earlier one.
     const levelsBefore = before.runner_reading?.checker_levels ?? [];
     const levelsAfter = after.runner_reading?.checker_levels ?? [];
@@ -625,20 +630,39 @@ function assertAppendOnly(previous, next) {
   if (afterInvocations.length < beforeInvocations.length || beforeInvocations.some((entry, index) => JSON.stringify(entry) !== JSON.stringify(afterInvocations[index]))) {
     throw new ValidationError("Supervisor invocations are append-only and immutable.", { code: "RESPONSE_EVIDENCE_INVALID" });
   }
-  if (next.journal_corpus_keys.length < previous.journal_corpus_keys.length) throw new ValidationError("Journal corpus keys are append-only.");
-  for (let index = 0; index < previous.journal_corpus_keys.length; index += 1) {
-    if (JSON.stringify(previous.journal_corpus_keys[index]) !== JSON.stringify(next.journal_corpus_keys[index])) {
+  const previousKeys = previous.journal_corpus_keys.filter(({ corpus_id }) => corpus_id !== discardedCorpusId);
+  if (next.journal_corpus_keys.length < previousKeys.length) throw new ValidationError("Journal corpus keys are append-only.");
+  for (let index = 0; index < previousKeys.length; index += 1) {
+    if (JSON.stringify(previousKeys[index]) !== JSON.stringify(next.journal_corpus_keys[index])) {
       throw new ValidationError("Journal corpus keys are immutable.");
     }
   }
   const previousCorpora = new Map(previous.journal_corpora.map((reference) => [reference.corpus_id, reference]));
   for (const [corpusId] of previousCorpora) {
+    if (corpusId === discardedCorpusId) continue;
     if (!next.journal_corpora.some((reference) => reference.corpus_id === corpusId)) throw new ValidationError("Journal corpus references cannot be removed by ordinary mutation.");
   }
   assertKeptPlansAppendOnly(previous.runner_kept_plans ?? [], next.runner_kept_plans ?? []);
 }
 
-async function durableEncryptedWrite(file, envelope) {
+const caseWriteGuard = new AsyncLocalStorage();
+const caseReadGuard = new AsyncLocalStorage();
+
+export function withPrivateCaseWriteGuard(caseId, check, operation) {
+  return caseWriteGuard.run({ caseId, check }, operation);
+}
+
+// A journal operation also opens the encrypted case to get its corpus key and reference.
+// Only the matching case's file handle open needs to share the journal ticket's lock.
+export function withPrivateCaseReadGuard(caseId, openWithin, operation) {
+  return caseReadGuard.run({ caseId, openWithin }, operation);
+}
+
+export function withoutPrivateCaseReadGuard(operation) {
+  return caseReadGuard.run(undefined, operation);
+}
+
+async function durableEncryptedWrite(file, envelope, check) {
   const temporary = `${file}.tmp`;
   const body = Buffer.from(`${JSON.stringify(serializeVaultEnvelope(envelope))}\n`, "utf8");
   let handle;
@@ -648,6 +672,7 @@ async function durableEncryptedWrite(file, envelope) {
     await handle.sync();
     await handle.close();
     handle = null;
+    check?.();
     await fs.rename(temporary, file);
     const directory = await fs.open(path.dirname(file), "r");
     try { await directory.sync(); } finally { await directory.close(); }
@@ -737,7 +762,14 @@ export function createEncryptedPrivateCaseStore({
   const readExistingWithEnvelope = async (caseId) => {
     ensureOpen();
     let serialized;
-    try { serialized = JSON.parse(await fs.readFile(fileFor(caseId), "utf8")); }
+    try {
+      const file = fileFor(caseId);
+      const guard = caseReadGuard.getStore();
+      const text = guard?.caseId === caseId
+        ? await withOpenedRegularFile(file, (handle) => handle.readFile("utf8"), { openWithin: guard.openWithin })
+        : await fs.readFile(file, "utf8");
+      serialized = JSON.parse(text);
+    }
     catch (error) { if (error?.code === "ENOENT") return null; throw error; }
     const envelope = deserializeVaultEnvelope(serialized);
     const plaintext = await openEnvelopePlaintext(envelope);
@@ -763,12 +795,12 @@ export function createEncryptedPrivateCaseStore({
     } finally { plaintext.fill(0); }
   };
   const readExisting = async (caseId) => (await readExistingWithEnvelope(caseId))?.record ?? null;
-  const write = async (caseId, record, previous = null, currentEnvelope = null) => {
+  const write = async (caseId, record, previous = null, currentEnvelope = null, discardedCorpusId) => {
     ensureOpen();
     safeCaseId(caseId);
     const candidate = validatePrivateCaseRecord(structuredClone(record));
     if (candidate.case_id !== caseId) throw new ValidationError("Private case record identity mismatch.");
-    if (previous) assertAppendOnly(previous, candidate);
+    if (previous) assertAppendOnly(previous, candidate, discardedCorpusId);
     // The empty optional extension is normalized in memory. Keeping it absent on disk preserves ordinary v7 payload bytes
     // when no snapshot has ever been frozen; once nonempty, append-only validation keeps it permanently.
     const payload = { ...candidate };
@@ -785,7 +817,8 @@ export function createEncryptedPrivateCaseStore({
       }
       await fs.mkdir(rootDir, { recursive: true, mode: 0o700 });
       await fs.chmod(rootDir, 0o700);
-      await durableEncryptedWrite(fileFor(caseId), envelope);
+      const guard = caseWriteGuard.getStore();
+      await durableEncryptedWrite(fileFor(caseId), envelope, guard?.caseId === caseId ? guard.check : undefined);
     } finally { plaintext.fill(0); }
     return structuredClone(candidate);
   };
@@ -793,7 +826,7 @@ export function createEncryptedPrivateCaseStore({
   // `afterWrite` writes a file that names the case (a locator) in the same turn of the case's queue as the record, after it: a
   // deletion queued behind finds the file and removes it, so none can appear after a deletion returned. `requireExisting` leaves a
   // case that has no file as it is (the operation isn't run and the result is null), where every other write would create it.
-  const mutate = async (caseId, operation, { afterWrite = null, requireExisting = false } = {}) => coordinator.run(safeCaseId(caseId), async () => {
+  const mutate = async (caseId, operation, { afterWrite = null, requireExisting = false, discardedCorpusId } = {}) => coordinator.run(safeCaseId(caseId), async () => {
     const id = safeCaseId(caseId);
     const existing = await readExistingWithEnvelope(id);
     if (!existing && requireExisting) return null;
@@ -814,7 +847,7 @@ export function createEncryptedPrivateCaseStore({
     else {
       next.updated_at = now();
       next.revision = previous.revision + 1;
-      result = await write(id, next, previous, currentEnvelope);
+      result = await write(id, next, previous, currentEnvelope, discardedCorpusId);
     }
     if (afterWrite) await afterWrite(result);
     return result;
@@ -1148,8 +1181,8 @@ export function createEncryptedPrivateCaseStore({
           if ((input.journal?.source_items?.length ?? 0) !== journal.source_items.length) {
             throw new ValidationError("Response evidence replay unverifiable.", { code: "RESPONSE_EVIDENCE_INVALID", details: { reasons: ["omitted_input_replay_unverifiable"] } });
           }
-          const identity = (entry) => [entry.owner, entry.revision, entry.parent_snapshot_id, entry.revision_reason, entry.candidate_origin, entry.inbound, entry.history_requirements, entry.journal, entry.source_items.filter((item) => item.kind === "journal_quotation")];
-          const requested = { owner, revision: input.revision ?? 1, parent_snapshot_id: input.parentSnapshotId ?? null, revision_reason: input.revisionReason ?? "initial", candidate_origin: input.candidateOrigin ?? "backend_produced", inbound: input.inbound, history_requirements: input.historyRequirements ?? [], journal: journal.journal, source_items: journal.source_items };
+          const identity = (entry) => [entry.owner, entry.revision, entry.parent_snapshot_id, entry.revision_reason, entry.candidate_origin, entry.inbound, entry.history_requirements, entry.journal, entry.journal_consent_revision ?? null, entry.journal_access_binding ?? null, entry.source_items.filter((item) => item.kind === "journal_quotation")];
+          const requested = { owner, revision: input.revision ?? 1, parent_snapshot_id: input.parentSnapshotId ?? null, revision_reason: input.revisionReason ?? "initial", candidate_origin: input.candidateOrigin ?? "backend_produced", inbound: input.inbound, history_requirements: input.historyRequirements ?? [], journal: journal.journal, journal_consent_revision: input.journalConsentRevision, journal_access_binding: input.journalAccessBinding, source_items: journal.source_items };
           if (sha256Json(identity(existing)) !== sha256Json(identity(requested))) throw new ValidationError("Response evidence replay conflict.", { code: "RESPONSE_EVIDENCE_INVALID", details: { reasons: ["snapshot_replay_conflict"] } });
           frozen = existing;
           return null;
@@ -1161,6 +1194,9 @@ export function createEncryptedPrivateCaseStore({
         }
         const revision = input.revision ?? 1;
         const parent = owned.at(-1);
+        if (parent?.journal_access_binding && sha256Json(parent.journal_access_binding) !== sha256Json(input.journalAccessBinding ?? null)) {
+          throw new ValidationError("Response evidence journal binding changed during revision.", { code: "RESPONSE_EVIDENCE_INVALID" });
+        }
         const unusedReceived = runtime?.state === "RECEIVED" && input.revisionReason === "dependency_refresh"
           && !runtime.events.some(entry => entry.stage === "candidate" && entry.event_type === "INVOCATION_COMPLETED")
           && !record.candidate_responses.some(entry => owned.some(snapshot => entry.metadata.response_evidence?.snapshot_id === snapshot.id));
@@ -1534,7 +1570,7 @@ export function createEncryptedPrivateCaseStore({
         return record;
       });
     },
-    async deliverPrivateRuntimeCandidate(caseId, runtimeTurnId, { candidateId, assistantTurnId, eventId }) {
+    async deliverPrivateRuntimeCandidate(caseId, runtimeTurnId, { candidateId, assistantTurnId, eventId, trackRunnerPublication = false }) {
       return mutate(caseId, (record) => {
         const runtimeTurn = runtimeTurnIn(record, runtimeTurnId);
         if (runtimeTurn.state === "DELIVERED") {
@@ -1585,7 +1621,7 @@ export function createEncryptedPrivateCaseStore({
           toState: "DELIVERED",
           at: timestamp,
           details: { kind: "candidate", candidate_id: candidate.id, candidate_version: candidate.version, audit_id: gate.audit_id },
-          projectionPatch: { assistant_turn_id: assistantTurnId, delivery }
+          projectionPatch: { assistant_turn_id: assistantTurnId, delivery, ...(trackRunnerPublication ? { runner_published_at: null } : {}) }
         });
         Object.assign(runtimeTurn, updatedRuntime);
         return record;
@@ -1634,10 +1670,31 @@ export function createEncryptedPrivateCaseStore({
         return record;
       });
     },
+    // The response finished with these exact parts. A retry can mark any parts still missing.
+    async recordRunnerPublication(caseId, publications) {
+      return mutate(caseId, (record) => {
+        const timestamp = now();
+        let changed = false;
+        for (const { id, answer, provisional, emergencyLine } of publications) {
+          const turn = runtimeTurnIn(record, id);
+          for (const [included, artifact, marker] of [
+            [answer, turn.delivery, "runner_published_at"],
+            [provisional, turn.provisional, "runner_provisional_published_at"],
+            [emergencyLine, turn.emergency_line_shown_at, "runner_emergency_line_published_at"]
+          ]) {
+            if (!included || turn[marker]) continue;
+            if (!artifact) throw new ValidationError("Runner publication requires a stored reply or line.");
+            turn[marker] = timestamp;
+            changed = true;
+          }
+        }
+        return changed ? record : null;
+      });
+    },
     // The runner trial's readers' results for one turn, each reader's stored once, before anything that rests on it is shown.
     // A later call adds readers not yet stored and never changes one already there (a rerun reuses the first reading). The
     // conversation the turn belongs to is fixed by the first call.
-    async recordRunnerReading(caseId, runtimeTurnId, { conversationId, readers = {} }) {
+    async recordRunnerReading(caseId, runtimeTurnId, { conversationId, readers = {}, journalReplyBinding }) {
       let stored = null;
       await mutate(caseId, (record) => {
         const runtimeTurn = runtimeTurnIn(record, runtimeTurnId);
@@ -1651,6 +1708,7 @@ export function createEncryptedPrivateCaseStore({
           schema_version: 1,
           conversation_id: conversationId,
           recorded_at: existing?.recorded_at ?? now(),
+          ...(!existing && journalReplyBinding ? { journal_reply_binding: structuredClone(journalReplyBinding) } : {}),
           readers: { ...(existing?.readers ?? {}), ...structuredClone(Object.fromEntries(added)) }
         };
         validatePrivateRuntimeTurn(runtimeTurn);
@@ -1685,7 +1743,7 @@ export function createEncryptedPrivateCaseStore({
       return stored;
     },
     // A provisional reply (the owner's 3, question i62), stored when it is shown; immutable once stored.
-    async recordRunnerProvisional(caseId, runtimeTurnId, { exactText, checks = [] }) {
+    async recordRunnerProvisional(caseId, runtimeTurnId, { exactText, checks = [], journalReplyBinding }) {
       let stored = null;
       await mutate(caseId, (record) => {
         const runtimeTurn = runtimeTurnIn(record, runtimeTurnId);
@@ -1695,7 +1753,10 @@ export function createEncryptedPrivateCaseStore({
           return null;
         }
         if (isFinishedRuntimeTurn(runtimeTurn)) throw new ValidationError("A finished runtime turn takes no provisional reply.");
-        runtimeTurn.provisional = { exact_text: exactText, sha256: sha256ExactText(exactText), checks: structuredClone(checks), shown_at: now() };
+        runtimeTurn.provisional = {
+          exact_text: exactText, sha256: sha256ExactText(exactText), checks: structuredClone(checks), shown_at: now(),
+          ...(journalReplyBinding ? { journal_reply_binding: structuredClone(journalReplyBinding) } : {})
+        };
         validatePrivateRuntimeTurn(runtimeTurn);
         stored = structuredClone(runtimeTurn.provisional);
         return record;
@@ -2771,6 +2832,28 @@ export function createEncryptedPrivateCaseStore({
         visibility_epoch: reference.visibility_epoch,
         tombstone_id: reference.manifest_object_id
       });
+    },
+    // Roll back a runner import whose fresh corpus was never named on the trial list. The caller holds
+    // the trial lock and checks the list. Match the exact staging or publication reference before erasing it.
+    async discardUnnamedJournalCopy(caseId, { corpusId, expectedGeneration, expectedManifest, expectedEpoch }) {
+      const discardedCorpusId = safeJournalId(corpusId, "corpusId");
+      if (!/^journal-copy-[a-f0-9]{32}$/u.test(discardedCorpusId) || expectedEpoch !== 0) {
+        throw new ValidationError("Only a fresh sealed journal copy can be discarded.");
+      }
+      await mutate(caseId, async (candidate) => {
+        const reference = candidate.journal_corpora.find((item) => item.corpus_id === discardedCorpusId);
+        if (!reference) return null;
+        if (reference.active_generation !== expectedGeneration || reference.manifest_object_id !== expectedManifest
+          || reference.visibility_epoch !== expectedEpoch || reference.previous_generations.length) {
+          throw new ValidationError("The unnamed journal copy changed.", { code: "REVISION_CONFLICT" });
+        }
+        const directory = privateJournalCorpusDirectory({ rootDir, caseId, corpusId: discardedCorpusId });
+        await fs.rm(directory, { recursive: true, force: true });
+        await syncDirectory(path.dirname(directory));
+        candidate.journal_corpora = candidate.journal_corpora.filter((item) => item.corpus_id !== discardedCorpusId);
+        candidate.journal_corpus_keys = candidate.journal_corpus_keys.filter((item) => item.corpus_id !== discardedCorpusId);
+        return candidate;
+      }, { requireExisting: true, discardedCorpusId });
     },
     async getCurrentEpisode(caseId) { return structuredClone((await readRequired(caseId)).case_state.current_episode); },
     // `forReplyCheck` is set only by the audit input and the repair packet. It adds the older turns that hold the person's highest earlier

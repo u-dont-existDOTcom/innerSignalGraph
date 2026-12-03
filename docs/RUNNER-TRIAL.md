@@ -79,7 +79,7 @@ One folder outside the checkout, only yours (mode 0700): `$HOME/.local/share/inn
   server through its environment, nowhere else. Nothing prints a key or a token. This is the development file provider, not
   OS-backed security: whoever can read your files can open the vault. If the file goes missing while the vault or the client list
   holds anything, the command stops instead of making new keys, which couldn't open them.
-- `clients.json` (mode 0600), once you add a client: each client's label, case and journal consent (below).
+- `clients.json` (mode 0600), once you add a client: each client's label, case and both consents (below, "People and consent").
 - `released-rules/`: a private (0700) snapshot of `origin/stable`'s `plugins/inner-signal-therapy`, extracted with `git archive`.
   Before starting the server the command quietly tries `git fetch origin stable`; if that fails it uses the local ref. A complete
   snapshot is published through an atomically replaced commit link, never an in-progress extraction.
@@ -124,13 +124,84 @@ client's own words, so your own notes don't belong there. The server refuses a c
 and each client's token opens only that client's case. A client added while the trial runs is counted on the page until the next
 start, which Restart at the top of the page makes for a runner the icon started; a consent recorded meanwhile takes effect then too.
 
+## People and consent
+
+The page's **People** tab shares the functions behind `--add-client` and `--journal-consent` (`src/runner-trial/people.mjs`).
+See sections 4.2, 4.3 and 4.10 of the [journal design](superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md).
+
+- **Add a client** takes the label in the request's body alone, never in an address; the page keeps no label in the browser's storage.
+  The client's row says "Ready after a restart" until the next start gives the case its grant.
+- **Record consent** shows the two questions in the words you read out, you tick what the client agreed to, and the page repeats it
+  before recording it with the time. Version 2 of the journal consent names both companies and the planned whole-journal reading by
+  OpenAI's GPT. The separate, optional consent covers the planned Journal tab. The tab consent
+  can be recorded only while the journal consent stands, and counts only while both do; withdrawing the journal consent leaves the tab
+  consent's record as it is, so it counts again once the journal consent is recorded again (the page says so, and each can be
+  withdrawn from the same place). A consent recorded in version 1's words still holds for what it named, and the page shows it as given
+  in the earlier words, with "Ask again in the new words"; `--journal-consent confirm` now shows version 2's words and does the same.
+- **Delete this case** first stops the case's journal work and admits none until it is over (`createRunnerJournalSteps`,
+  `stopForDeletion`). A failed stop or deletion keeps the case closed to new work across restart. Retry Delete to finish clearing
+  the vault and journal data. Delete keeps both consent records.
+
+**Add journal** opens a file picker for one PDF, UTF-8 text or Markdown, or Word file of up to 64 MB under version 2 consent. The
+filename stays in the browser. The preview shows counts and dates, and the runner keeps it in memory for up to 15 minutes. Cancel
+clears the details from the page immediately and asks the runner to drop the preview. Withdrawal, Delete and shutdown also drop it.
+An open page checks the preview on focus and about every two seconds, clearing it if the check fails or times out. The People tab
+and upload routes make no model calls. The runner may finish work on upload bytes it already received, including counting dates
+and passages. The original consent and Delete checks still govern new protected opens, parser handoff and preview publication.
+A pending Delete after restart makes Add journal ask you to retry Delete.
+
+A `.sealed.json` server copy uses the same picker under either standing consent version. A local sandboxed process validates it
+before the runner starts writing the copy to the encrypted vault. The original ticket guards both the temporary file's open and
+its later encrypted publication. An already-open file can finish writing or syncing. Startup clears leftover temporary journal
+envelopes while holding the vault's writer lock. The terminal import may parse plaintext after leaving its decryption lock and
+checks the original ticket again before using the bundle. **Key for a copy from the server** shows the public key for the export
+while that client's consent stands.
+
+During an upload, Cancel gives the stop request and any retries together up to three seconds. The upload's own response can still
+report that it stopped or that the copy was already kept. If the stop request times out, the page leaves the upload open and you
+can retry Cancel. Whole-journal reading, copying a file into the vault and using your own journal come in a later pull request.
+
+The page takes the client's original consent ticket and Delete generation together. The first stored reading and provisional
+reply each carry that revision and generation. While consent is withdrawn, a case that has read its journal returns no turns
+on reload or reconcile. After reconfirmation, published final answers return as history. Older provisionals and unpublished
+final answers stay withheld. A newly recovered reply still needs the original consent and Delete generation to be current.
+Reconcile checks Delete before opening the case for kept-plan status. A response that already started can finish arriving.
+
+A stopped sealed import can reopen the vault under its cleanup grant to inspect and discard its own unnamed copy. Delete waits for
+this rollback. The timer's fixed emergency-line mutation and the deferred log for a reply refused after restart can still open and
+decrypt the case locally after Delete's pending mark. Neither shows or sends case text from that read, and Delete then finishes.
+The timer keeps its local Delete check on the write. Applying the page's read fence inside the vault queue would reverse the lock
+order of a guarded reply write.
+
+The no-model fixtures run without response evidence or a case that has read its journal. They do not trap JSDOM resource loads,
+parent-process DNS or UDP, or transports inside the parser child. Comparing files before and after preview cannot detect a temporary
+write that was removed in between.
+
+Pre-existing paths tracked in `p-turn-details-consent`:
+
+- The supervisor draft route can send earlier journal wording to a model during withdrawal.
+- Turn Details and generic case state can show stored wording after withdrawal.
+- Generic case-state and Run log reads, and the in-session journal append, run without the runner's fences.
+- Terminal `--copy-key` does not check standing journal consent.
+
+**Restart** and **Stop** on the page report busy while a reply, reconcile, deletion or sealed-copy import runs. With the trial on,
+shutdown drops previews, stops journal workers and waits up to 15 seconds for admitted work, trial-folder locks and active HTTP
+requests, including supervisor drafts. The launcher reports an incomplete shutdown or a folder lock left behind. With the
+trial off, the listeners wait normally for active HTTP requests to finish.
+
+A change to the list waits up to ten seconds for the trial folder's lock. The page rejects a confirmation if the consent has changed
+since the question was shown. The page accepts a withdrawal from a stale view, even during an upload. The routes use the Run log's
+owner-page checks and are available only with the trial on. `GET /v1/runner/people` reads the list. `POST /v1/runner/people/add` and
+`POST /v1/runner/consent` read JSON objects of up to 1 KiB. The owner approved the exact Journal-tab wording for display and
+recording on 1 December 2026 (i93 2a). See `tests/runner-journal-steps.test.mjs` and `tests/runner-journal-upload.test.mjs`.
+
 ## A client's journal
 
 A client's journal can inform their replies only through the session-use journal reader (pull request 241), with
 `--response-evidence` on, and only when all three hold for that client at that moment:
 
-1. **Consent.** You confirm that the client agreed to their journal being used in these sessions, and to their words and journal
-   excerpts going to the companies that run the trial's workers (with `--provider mixed`, Anthropic and OpenAI):
+1. **Consent.** You confirm that the client agreed to the journal consent's words (above, "People and consent"), on the People tab or
+   with the command:
 
    ```bash
    node scripts/runner-trial-start.mjs --journal-consent confirm
@@ -164,9 +235,10 @@ A client's journal can inform their replies only through the session-use journal
      node scripts/runner-trial-journal.mjs --import /absolute/path/copy.sealed.json
      ```
 
-     Both ask the client's number (the one `--journal-consent` shows). `--copy-key` makes that client's key once and prints its
+     Both ask the client's number (the one `--journal-consent` shows). The terminal `--copy-key` is available before consent.
+     It makes that client's key once and prints its
      public half; the private half stays in their journal folder, which their Delete removes, and with it the means to open any
-     copy sealed for them. `--import` takes a file outside the trial folder and opens it with that client's key: a copy sealed for
+     copy sealed for them. `--import` requires standing journal consent before reading the sealed file outside the trial folder or opening it with that client's key: a copy sealed for
      another key is refused, and so is a copy of a journal already copied for another client. A client's copies come from one
      server case until their Delete: before the vault is touched, the list names that server case (as a digest; a server case is
      one person's, whatever its corpora) and keeps it also when the import then fails, so a copy from another one is refused for
@@ -195,6 +267,8 @@ A client's journal can inform their replies only through the session-use journal
    node scripts/runner-trial-journal.mjs --cold-test /absolute/path/questions.json --provider mixed
    ```
 
+   The test requires standing journal consent. A questions-file test with `--provider claude` accepts either consent version.
+   `--provider mixed`, `--provider codex` and GPT's question writer require version 2 because they send passages to OpenAI.
    The questions file (mode 0600, outside the checkout) is `{"schema_version": 1, "kind": "journal_cold_questions", "author": ...,
    "questions": [...]}`. `author` is who wrote it: `anthropic`, `openai` or `person`; not the company whose model judges (with `mixed`,
    Anthropic), or the command refuses it. Up to 100 questions, each `{"id", "question", "answerable", "evidence_quotes", "planted"}`: the id
@@ -229,11 +303,10 @@ A client's journal can inform their replies only through the session-use journal
    that run alone; the command prints the tool's numbers before the test's. The questions' author is `openai`, so the tool doesn't run
    with `--provider codex`, whose judge is GPT too.
 
-   Until a consent in its new words names GPT's questions (pull request 3 of that design), they run only on an invented journal: in a
-   trial folder set apart for invented journals by a file named `invented-journals-only` in it (with no permission for group or others;
-   no command writes it), never the default trial folder or a folder a runner starts from, one holding the icon's `launcher.json`
-   (refused even with the file), and on a copy whose first passage, in the copy's source order, is a passage a reply may quote whose
-   words are exactly this sentence of the code's, byte for byte (the invented-journal sentinel):
+   The terminal GPT questions command requires standing version 2 consent and an invented journal. It runs in a trial folder set
+   apart by a file named `invented-journals-only`, with no permission for group or others. The default trial folder and any folder
+   holding the icon's `launcher.json` are excluded. The copy's first passage in source order must be one a reply may quote and
+   match the invented-journal sentinel byte for byte.
 
    ```text
    This journal is invented for a test of InnerSignal, and nothing in it is anyone's: no person wrote it, no person is in it, and no reply to any person will ever quote it.
@@ -276,12 +349,10 @@ A client's journal can inform their replies only through the session-use journal
    when the newer one failed or was killed (it says that the newer one decides), and an earlier one that doesn't pass leaves the receipt
    the newer one gave. An earlier test runs on to its end, its packets included.
 
-   The test sends excerpts of the client's journal to the companies that run its two workers: with `mixed`, Anthropic and OpenAI; with
-   `claude`, Anthropic; with `codex`, OpenAI. So it needs the client's confirmed consent, read again under the trial folder's lock right
-   before each packet is handed to a worker's process, and before the receipt is written, with the copy: that the list names it and that the
-   vault has it as it was published when the test started (a Delete takes the case from the vault first, and may not get to the list). A
-   withdrawal, a Delete or another publication before that reading stops the packet; one after the hand-over is honoured at the next packet,
-   or before the receipt is written.
+   The test sends journal excerpts to Anthropic and OpenAI with `mixed`, Anthropic with `claude`, and OpenAI with `codex`. The runner
+   checks the original consent revision and the copy's publication under the trial folder's lock, then starts the worker and hands
+   its packet to stdin under that same lock. The lock is released while the worker runs. A withdrawal, Delete or replacement copy
+   prevents the next handoff or passing receipt.
 
    What it prints is numbers: how many questions of each kind, how many had their passages found and how many were answered right (each
    for the questions the rule counts and for the others), what was wrong (and how many answers were judged), disputed, incomplete or left
@@ -321,18 +392,31 @@ each draft, which kept leaving a way).
 
 **Once a client's case has read its journal, the case is used only while the gate is open.** The gate is open when the owner's
 confirmation of the consent stands, the client list names the copy, the client's current grant opens it for session use, and a
-passing cold-test receipt names exactly the copy's current publication, the reader in use and the pass rule. It is asked when a turn starts, before
-every call of a reader, the writer, a checker or the repair (each retry included), by the worker itself at the last moment before its
-packet leaves, before a provisional reply is shown (the fixed emergency line shows instead) and before a reply is delivered. The consent
-is read last in each check, so a withdrawal holds for everything that starts after it; a packet already past its last check, in
-the instant before it leaves, still goes. Each output to the person (a provisional reply, a delivered reply) in such a case is
-checked and made under the trial folder's lock, which `--journal-consent` takes too, so a withdrawal lands wholly before it (and
-nothing is shown) or wholly after it; a command waits up to ten seconds for that lock. The output is made when it is recorded in
-the case as shown or delivered: a withdrawal after that moment doesn't recall it, so its answer to the page, and the page showing
-the conversation again later, still carry it. While it is closed (a withdrawal, a lost or replaced receipt, a changed publication, reader
-or rule, a grant without the purpose), that case makes no model call at all and delivers nothing: every turn closes as a failed check,
-also an approved one a restart's reconcile finds, because the case's drafts, findings, evidence and delivered replies may hold the
-journal's words. Confirming the consent again (with the copy's receipt in place) opens it, and so does a passing cold test where only
+passing cold-test receipt names exactly the copy's current publication, the reader in use and the pass rule. The runner checks the
+gate at turn start, at every worker handoff, including retries, and before showing a provisional or delivered reply. In a case that
+has used its journal, every OpenAI worker handoff requires standing version 2 consent, even when that packet has no new journal
+quotes. The consent check, worker launch and stdin handoff use a single hold of the trial folder's lock. A withdrawal committed
+before handoff stops that packet. A withdrawal after handoff takes effect at the next check. The same lock orders withdrawal
+and sending a reply. A command waits up to ten seconds for that lock.
+
+- While consent is withdrawn, reload and reconcile return no turns for a case that has read its journal. The page shows a
+  paused notice. A case that has never read its journal can continue.
+- After reconfirmation, earlier published final replies return as history. Readings, assessments, confirmations, provisionals
+  and unpublished answers from an earlier consent revision or Delete generation are void. Those old artifacts supply no
+  words to a model. The kept plan needs a fresh Yes. Earlier crisis readings, possible under-18 status, an unsafe home and
+  protective holds can still restrict what happens. An old reassessment cannot clear a hold.
+- Only marked publications count toward whether a crisis reply or emergency number was already shown. The server writes
+  the marker after the HTTP response finishes for JSON or NDJSON. A failed send or failed marker write leaves the final answer
+  out of reload until it is sent again under the same consent and Delete generation. The page can retry. A legacy delivery with
+  no marker field counts as published.
+- HTTP finish means the operating system took the response. The browser might have missed it. A marked answer can appear
+  after reconfirmation even in that case. It stays hidden during withdrawal.
+
+A missing receipt, changed publication, reader or rule, or a grant without journal access can close the gate even while consent
+stands. The case then makes no model calls or new publications of final replies. A turn that needs the gate to complete closes
+as a failed check, including an approved one found on restart. A frozen journal snapshot records the original corpus and a digest of its passing receipt. A recovered draft needs
+that same copy and receipt for delivery. Confirming the consent again (with the copy's receipt in place) opens the gate for new turns,
+and so does a passing cold test where only
 the receipt was missing, or of another reader or rule; deleting the case removes the case, its copies, their journal folder (the key and the
 receipt) and everything drawn from it, and the list then names no copy and no server case of theirs (the consent stays as recorded),
 so the client starts afresh. The page says so under a client whose consent

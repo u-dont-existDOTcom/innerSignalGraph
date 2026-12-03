@@ -6,6 +6,7 @@ import { ValidationError } from "../core/errors.mjs";
 import { validateJournalGraph } from "./contracts.mjs";
 import { buildGraphIndexes, persistGraphGeneration, readGenerationDirectory } from "./graph.mjs";
 import { openPrivateJournalGraph } from "./retrieval.mjs";
+import { SEALED_JOURNAL_COPY_KIND } from "./sealed-copy-format.mjs";
 
 // The copy step for a client's journal (docs/superpowers/specs/2026-11-23-runner-client-cases-design.md, point 4; the owner's answer
 // 1a to question i73): the client's published session-use generation is exported where it lives (the server's vault, a server step
@@ -70,7 +71,7 @@ export function sealJournalCopy(bundle, recipientPublicKey) {
   const plaintext = Buffer.from(JSON.stringify(bundle), "utf8");
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const sealed = {
-    schema_version: 1, kind: "runner_journal_copy_sealed", recipient_sha256: journalCopyRecipientDigest(recipientPublicKey),
+    schema_version: 1, kind: SEALED_JOURNAL_COPY_KIND, recipient_sha256: journalCopyRecipientDigest(recipientPublicKey),
     ephemeral_public_key: ephemeral.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
     salt: salt.toString("base64"), iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), ciphertext: ciphertext.toString("base64")
   };
@@ -78,8 +79,8 @@ export function sealJournalCopy(bundle, recipientPublicKey) {
   return sealed;
 }
 
-export function openJournalCopy(sealed, keyPair) {
-  if (sealed?.schema_version !== 1 || sealed.kind !== "runner_journal_copy_sealed") invalid("JOURNAL_COPY_INVALID");
+export function decryptJournalCopy(sealed, keyPair) {
+  if (sealed?.schema_version !== 1 || sealed.kind !== SEALED_JOURNAL_COPY_KIND) invalid("JOURNAL_COPY_INVALID");
   if (sealed.recipient_sha256 !== journalCopyRecipientDigest(keyPair.publicKey)) invalid("JOURNAL_COPY_OTHER_RECIPIENT", "The journal copy was sealed for another key.");
   const iv = Buffer.from(String(sealed.iv), "base64");
   const tag = Buffer.from(String(sealed.tag), "base64");
@@ -91,12 +92,31 @@ export function openJournalCopy(sealed, keyPair) {
   try {
     const decipher = createDecipheriv("aes-256-gcm", key, iv, { authTagLength: TAG_BYTES });
     decipher.setAuthTag(tag);
-    const plaintext = Buffer.concat([decipher.update(Buffer.from(String(sealed.ciphertext), "base64")), decipher.final()]);
-    try { return validateJournalCopyBundle(JSON.parse(plaintext.toString("utf8"))); } finally { plaintext.fill(0); }
+    const decrypted = decipher.update(Buffer.from(String(sealed.ciphertext), "base64"));
+    try {
+      const tail = decipher.final();
+      if (tail.length === 0) return decrypted;
+      try { return Buffer.concat([decrypted, tail]); }
+      finally { decrypted.fill(0); tail.fill(0); }
+    } catch (error) { decrypted.fill(0); throw error; }
   } catch (error) {
     if (error instanceof ValidationError) throw error;
     return invalid("JOURNAL_COPY_UNREADABLE", "The journal copy can't be opened with this key.");
   } finally { key.fill(0); shared.fill(0); }
+}
+
+// Consumes the decrypted buffer. The caller can authenticate under its own
+// lock, then do the potentially large JSON and graph checks after release.
+export function parseJournalCopyPlaintext(plaintext) {
+  try { return validateJournalCopyBundle(JSON.parse(plaintext.toString("utf8"))); }
+  catch (error) {
+    if (error instanceof ValidationError) throw error;
+    return invalid("JOURNAL_COPY_UNREADABLE", "The journal copy can't be opened with this key.");
+  } finally { plaintext.fill(0); }
+}
+
+export function openJournalCopy(sealed, keyPair) {
+  return parseJournalCopyPlaintext(decryptJournalCopy(sealed, keyPair));
 }
 
 const contentDigest = (bundle) => sha256(JSON.stringify({ graph: bundle.graph, source_representations: bundle.source_representations,
@@ -158,16 +178,21 @@ export async function writeSealedJournalCopy(file, sealed, { fileSystem = fs } =
 
 // `file`: a path, or a handle the caller opened and checked.
 export async function readSealedJournalCopy(file) {
+  return parseSealedJournalCopy(await fs.readFile(file, "utf8").catch(() => invalid("JOURNAL_COPY_UNREADABLE", "The sealed journal copy can't be read.")));
+}
+
+export function parseSealedJournalCopy(text) {
   let value;
-  try { value = JSON.parse(await fs.readFile(file, "utf8")); } catch { return invalid("JOURNAL_COPY_UNREADABLE", "The sealed journal copy can't be read."); }
-  if (value?.schema_version !== 1 || value.kind !== "runner_journal_copy_sealed") invalid("JOURNAL_COPY_INVALID");
+  try { value = JSON.parse(text); } catch { return invalid("JOURNAL_COPY_UNREADABLE", "The sealed journal copy can't be read."); }
+  if (value?.schema_version !== 1 || value.kind !== SEALED_JOURNAL_COPY_KIND) invalid("JOURNAL_COPY_INVALID");
   return value;
 }
 
 // A whole index, its pieces joined in stored order (graph.mjs, postingPieces and packIndex).
-async function readWholeIndex(corpusStore, descriptors) {
+async function readWholeIndex(corpusStore, descriptors, check = () => {}) {
   const index = new Map();
   for (const descriptor of descriptors ?? []) {
+    check();
     const shard = await corpusStore.readJsonObject({ objectId: descriptor.object_id });
     for (const [key, values] of shard.entries) index.set(key, [...(index.get(key) ?? []), ...values]);
   }
@@ -175,10 +200,12 @@ async function readWholeIndex(corpusStore, descriptors) {
 }
 
 // The generation's source texts, by representation id.
-async function readRepresentations(corpusStore, manifest) {
+async function readRepresentations(corpusStore, manifest, check = () => {}) {
+  check();
   const directory = await readGenerationDirectory(manifest, corpusStore);
   const texts = new Map();
   for (const [id, descriptor] of Object.entries(directory.objects)) {
+    check();
     if (Array.isArray(descriptor.chunks)) {
       const bytes = await corpusStore.reassembleOriginal(descriptor);
       try {
@@ -195,10 +222,41 @@ async function readRepresentations(corpusStore, manifest) {
   return texts;
 }
 
-async function readRecords(corpusStore, manifest) {
+async function readRecords(corpusStore, manifest, check = () => {}) {
   const records = [];
-  for (const shard of manifest.record_shards) records.push(...(await corpusStore.readJsonObject({ objectId: shard.object_id })).records);
+  for (const shard of manifest.record_shards) {
+    check();
+    for (const record of (await corpusStore.readJsonObject({ objectId: shard.object_id })).records) records.push(record);
+  }
   return records;
+}
+
+export async function readJournalUploadBase({ caseAccessService, caseId, corpusId, authContext, check }) {
+  check();
+  return caseAccessService.withJournalCorpus(caseId, corpusId, { requiredScope: "case:read", requiredPurpose: "session_use" },
+    async ({ corpusStore, reference }) => {
+      check();
+      if (!reference.active_generation) invalid("RUNNER_JOURNAL_BASE_CHANGED", "This person's journal changed meanwhile. Add the journal again.");
+      const manifest = await corpusStore.readJsonObject({ objectId: reference.manifest_object_id });
+      if (manifest.generation !== reference.active_generation || manifest.visibility_epoch !== reference.visibility_epoch
+        || !manifest.permitted_uses?.includes("session_use")) invalid("RUNNER_JOURNAL_BASE_CHANGED", "This person's journal changed meanwhile. Add the journal again.");
+      const records = await readRecords(corpusStore, manifest, check);
+      if (records.some((record) => record.kind === "passage" && (record.lifecycle !== "active" || record.data.disclosure === "restricted"))) {
+        invalid("RUNNER_JOURNAL_BASE_RESTRICTED", "This copy has passages that can't be carried into Add more.");
+      }
+      const lookup = await readWholeIndex(corpusStore, manifest.indexes?.record_lookup, check);
+      const order = new Map();
+      for (const record of records) {
+        if (record.kind === "passage") order.set(record.data.representation_id, lookup.get(record.id)?.[0]?.order?.[0]);
+      }
+      const texts = await readRepresentations(corpusStore, manifest, check);
+      const sourceOrder = records.filter((record) => record.kind === "source")
+        .sort((a, b) => (order.get(a.data.representation_id) ?? Infinity) - (order.get(b.data.representation_id) ?? Infinity));
+      const numericOrder = reference.active_generation.endsWith("-day-first") ? "day_first" : "month_first";
+      return { reference, numericOrder, sources: sourceOrder.map(({ data }) => ({ representation_id: data.representation_id,
+        text: texts.get(data.representation_id), uncertain: data.parse_status !== "readable",
+        ...(data.joins_previous === true ? { joins_previous: true } : {}) })) };
+    }, authContext);
 }
 
 const isEdge = (record) => typeof record.relation === "string" && "from" in record && "to" in record;
@@ -273,6 +331,49 @@ const keepsNothing = Object.freeze({
   }
 });
 
+const preflightedCopies = new WeakMap();
+const RUNNER_COPY_CORPUS_ID = /^journal-copy-[0-9a-f]{32}$/u;
+
+function rebindGraph(bundle, caseId, corpusId) {
+  const rebind = (record) => ({ ...record, case_id: caseId, corpus_id: corpusId });
+  return { ...bundle.graph, case_id: caseId, corpus_id: corpusId, nodes: bundle.graph.nodes.map(rebind), edges: bundle.graph.edges.map(rebind) };
+}
+
+function buildCopyGraph({ corpusStore, graph, bundle, shardTargetBytes }) {
+  return persistGraphGeneration({ corpusStore, graph, sourceRepresentations: bundle.source_representations,
+    permittedUses: bundle.source.permitted_uses.filter((use) => COPY_USES.includes(use)), shardTargetBytes,
+    extraIndexes: Object.fromEntries(Object.entries(bundle.extra_indexes).map(([name, entries]) => [name, new Map(entries)])),
+    indexRepresentations: bundle.index_representations });
+}
+
+async function dryRunCopyGraph(bundle, graph) {
+  try {
+    await buildCopyGraph({ corpusStore: keepsNothing, graph, bundle, shardTargetBytes: COPY_SHARD_BYTES });
+    return COPY_SHARD_BYTES;
+  } catch (error) {
+    if (!TOO_LARGE_FOR_A_SHARD.has(error?.code)) throw error;
+    await buildCopyGraph({ corpusStore: keepsNothing, graph, bundle });
+    return undefined;
+  }
+}
+
+// The parser checks the actual recipient case. Its corpus ID later comes from a
+// keyed fingerprint (or an existing legacy ID), both the same shape and width as
+// the ID used here. Rebinding changes only case and corpus fields, never record IDs.
+export function dryRunJournalCopy(bundle, caseId) {
+  return dryRunCopyGraph(bundle, rebindGraph(bundle, caseId, journalCopyCorpusId(bundle)));
+}
+
+export async function preflightServerJournalCopy({ inputBytes, caseId, signal, commitHandoff }) {
+  const { runSealedCopyPreflight } = await import("./parsers/sealed-copy-preflight.mjs");
+  const { bundle, shardTargetBytes } = await runSealedCopyPreflight({ inputBytes, caseId, signal, commitHandoff });
+  // Only the import/access boundary keeps the validated journal body. Callers
+  // get the small identity needed to reserve the source and derive the corpus ID.
+  const identity = Object.freeze({ source: Object.freeze(bundle.source), exported_at: bundle.exported_at, content_sha256: bundle.content_sha256 });
+  preflightedCopies.set(identity, { bundle, caseId, shardTargetBytes });
+  return identity;
+}
+
 // The import half, on the laptop, into the client's runner case: the bundle checked whole before anything is written (its graph, and
 // its generation built once into a store that keeps nothing), the graph rebuilt under that case and the copy's own corpus with the
 // generation's own indexes, published for session use, then every usable passage's quotation checked against the stored bytes by the
@@ -280,32 +381,28 @@ const keepsNothing = Object.freeze({
 // builder compared with the export's. The caller holds the vault (the runner stopped) and a one-time grant with write and the archive,
 // organize_search and session_use purposes the store asks, for that case alone. A copy already imported (the same corpus, published with
 // the same generation) is checked again rather than written twice; one an earlier import left unpublished is refused.
-export async function importJournalCopy({ caseAccessService, caseId, corpusId, authContext, bundle }) {
-  validateJournalCopyBundle(bundle);
+// The page gives its staging reference an import-specific identity so it can discard a stopped attempt.
+export async function importJournalCopy({ caseAccessService, caseId, corpusId, authContext, bundle, check = () => {}, stagingManifest = "manifest:staging" }) {
+  check();
   if (!ID.test(corpusId)) invalid("JOURNAL_COPY_INVALID");
-  const rebind = (record) => ({ ...record, case_id: caseId, corpus_id: corpusId });
-  const graph = { ...bundle.graph, case_id: caseId, corpus_id: corpusId, nodes: bundle.graph.nodes.map(rebind), edges: bundle.graph.edges.map(rebind) };
-  validateJournalGraph(graph, bundle.source_representations);
+  const prepared = preflightedCopies.get(bundle);
+  if (prepared) {
+    if (prepared.caseId !== caseId || !RUNNER_COPY_CORPUS_ID.test(corpusId)) invalid("JOURNAL_COPY_INVALID");
+    bundle = prepared.bundle;
+  } else validateJournalCopyBundle(bundle);
+  const graph = rebindGraph(bundle, caseId, corpusId);
+  if (!prepared) validateJournalGraph(graph, bundle.source_representations);
   const readAccess = { requiredScope: "case:read", requiredPurpose: "session_use" };
   let existing = null;
   try { existing = (await caseAccessService.inspectJournalCorpus(caseId, corpusId, readAccess, authContext)).reference; }
   catch (error) { if (error?.code !== "PRIVATE_CASE_NOT_FOUND") throw error; }
   if (existing && existing.active_generation !== graph.generation) invalid("JOURNAL_COPY_PARTLY_IMPORTED", "An earlier import of this copy stopped before publishing it; export a new copy.");
   if (!existing) {
-    const build = (corpusStore, shardTargetBytes) => persistGraphGeneration({ corpusStore, graph, sourceRepresentations: bundle.source_representations,
-      permittedUses: bundle.source.permitted_uses.filter((use) => COPY_USES.includes(use)), shardTargetBytes,
-      extraIndexes: Object.fromEntries(Object.entries(bundle.extra_indexes).map(([name, entries]) => [name, new Map(entries)])),
-      indexRepresentations: bundle.index_representations });
-    let shardTargetBytes = COPY_SHARD_BYTES;
-    try { await build(keepsNothing, shardTargetBytes); } catch (error) {
-      if (!TOO_LARGE_FOR_A_SHARD.has(error?.code)) throw error;
-      shardTargetBytes = undefined;
-      await build(keepsNothing, shardTargetBytes);
-    }
-    await caseAccessService.createJournalCorpus(caseId, { corpusId, manifestObjectId: "manifest:staging" }, authContext);
+    const shardTargetBytes = prepared ? prepared.shardTargetBytes : await dryRunCopyGraph(bundle, graph);
+    await caseAccessService.createJournalCorpus(caseId, { corpusId, manifestObjectId: stagingManifest }, authContext);
     let persisted;
     await caseAccessService.withJournalCorpus(caseId, corpusId, { requiredScope: "case:write", requiredPurpose: "archive" }, async ({ corpusStore }) => {
-      persisted = await build(corpusStore, shardTargetBytes);
+      persisted = await buildCopyGraph({ corpusStore, graph, bundle, shardTargetBytes });
     }, authContext);
     await caseAccessService.publishJournalGeneration(caseId, { corpusId, generation: graph.generation, manifestObjectId: persisted.manifest_object_id }, authContext);
   }
@@ -315,17 +412,20 @@ export async function importJournalCopy({ caseAccessService, caseId, corpusId, a
     const reader = await openPrivateJournalGraph({ corpusStore, cursorSecret, caseId, corpusId, generation: reference.active_generation,
       manifestObjectId: reference.manifest_object_id, visibilityEpoch: reference.visibility_epoch, purpose: "session_use" });
     try {
-      for (let start = 0; start < passageIds.length; start += EVIDENCE_BATCH) await reader.resolveEvidence(passageIds.slice(start, start + EVIDENCE_BATCH));
+      for (let start = 0; start < passageIds.length; start += EVIDENCE_BATCH) {
+        check();
+        await reader.resolveEvidence(passageIds.slice(start, start + EVIDENCE_BATCH));
+      }
     } finally { reader.close(); }
     const manifest = await corpusStore.readJsonObject({ objectId: reference.manifest_object_id });
-    const stored = await readRecords(corpusStore, manifest);
+    const stored = await readRecords(corpusStore, manifest, check);
     if (stored.length !== expected.size || stored.some((record) => expected.get(record.id) !== JSON.stringify(record))) invalid("JOURNAL_COPY_RECORDS_MISMATCH", "The stored copy differs from the export.");
-    const texts = await readRepresentations(corpusStore, manifest);
+    const texts = await readRepresentations(corpusStore, manifest, check);
     const exported = new Map(Object.entries(bundle.source_representations));
     if (texts.size !== exported.size || [...texts].some(([id, text]) => exported.get(id) !== text)) invalid("JOURNAL_COPY_SOURCE_MISMATCH", "The stored copy differs from the export.");
     const byKey = (left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0);
     for (const [name, entries] of Object.entries(bundle.extra_indexes)) {
-      const kept = [...(await readWholeIndex(corpusStore, manifest.indexes?.[name]))];
+      const kept = [...(await readWholeIndex(corpusStore, manifest.indexes?.[name], check))];
       if (JSON.stringify(kept.sort(byKey)) !== JSON.stringify([...entries].sort(byKey))) invalid("JOURNAL_COPY_INDEX_MISMATCH", "The stored copy differs from the export.");
     }
     return { generation: reference.active_generation, manifest_object_id: reference.manifest_object_id, visibility_epoch: reference.visibility_epoch,

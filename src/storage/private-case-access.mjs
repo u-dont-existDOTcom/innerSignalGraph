@@ -362,6 +362,9 @@ export function createPrivateCaseAccessService({
       return write(caseId, authContext, (store) => store.deliverPrivateRuntimeDiscriminator(caseId, runtimeTurnId, input));
     },
     // The runner trial's records (docs/superpowers/specs/2026-11-21-runner-trial-design.md, section 1).
+    async recordRunnerPublication(caseId, runtimeTurnIds, authContext) {
+      return write(caseId, authContext, (store) => store.recordRunnerPublication(caseId, runtimeTurnIds));
+    },
     async recordRunnerReading(caseId, runtimeTurnId, reading, authContext) {
       return write(caseId, authContext, (store) => store.recordRunnerReading(caseId, runtimeTurnId, reading));
     },
@@ -535,6 +538,9 @@ export function createPrivateCaseAccessService({
     },
     async tombstoneJournalCorpus(caseId, input, authContext) {
       return withStore(caseId, authContext, PRIVATE_CASE_SCOPES.WRITE, (store) => store.tombstoneJournalCorpus(caseId, input), PRIVATE_JOURNAL_PURPOSES.DELETE);
+    },
+    async discardUnnamedJournalCopy(caseId, input, authContext) {
+      return withStore(caseId, authContext, PRIVATE_CASE_SCOPES.WRITE, (store) => store.discardUnnamedJournalCopy(caseId, input), PRIVATE_JOURNAL_PURPOSES.DELETE);
     },
     async withJournalCorpus(caseId, corpusId, { requiredScope = PRIVATE_CASE_SCOPES.READ, requiredPurpose = PRIVATE_JOURNAL_PURPOSES.ORGANIZE_SEARCH } = {}, operation, authContext) {
       if (typeof operation !== "function") throw new ValidationError("Journal corpus operation must be a function.");

@@ -123,6 +123,39 @@ test("quote units are exact, trimmed, bounded spans that cover every non-space b
   assert.ok(third.some(({ text }) => text.includes("Café ☕ visit with Jonás")), "multibyte text stays exact");
 });
 
+test("quote spans and IDs match main with and without sentence-splitting padding", () => {
+  const text = "A".repeat(599) + ". " + "b".repeat(399);
+  const units = (value) => splitQuoteUnits({ representationId: "compat:padding", text: value })
+    .map(({ start_byte, end_byte, unit_id }) => [start_byte, end_byte, unit_id]);
+  // Calculated by splitQuoteUnits on main at 8050a665a.
+  assert.deepEqual(units(text), [[0, 1000, "unit:3df541f1f394a175b76b6f0c3a2d27d6"]]);
+  assert.deepEqual(units(text + " ".repeat(700)), [
+    [0, 600, "unit:f43cd54dc35e44f033333565d8d83a04"],
+    [601, 1000, "unit:0ecb7b508e48c10343863cd9f9e3bc86"]
+  ]);
+});
+
+test("quote spans and IDs match main for headings, Unicode cuts and multiline paragraphs", () => {
+  const fixtures = [
+    ["compat:heading", "  24 November 2026  \n\n  Café ☕.  \n\n  Another line.  ", [
+      [2, 18, "unit:f5d9f8eb4a59aa4a1c15826971fa09b8"],
+      [24, 53, "unit:ba88c8e32e8ceaf6b764132f7c96068f"]
+    ]],
+    ["compat:long", "é".repeat(900) + " fin", [
+      [0, 1600, "unit:254812483b96b9f2484158099fb55aca"],
+      [1600, 1804, "unit:c8134885b117328a8c8034bdf5a2ac56"]
+    ]],
+    ["compat:multiline", "  first line  \n    second line\t  \n\n  third  ", [
+      [2, 42, "unit:4e3a8dcbf467df509059c94e86881b57"]
+    ]]
+  ];
+  for (const [representationId, text, expected] of fixtures) {
+    const actual = splitQuoteUnits({ representationId, text })
+      .map(({ start_byte, end_byte, unit_id }) => [start_byte, end_byte, unit_id]);
+    assert.deepEqual(actual, expected, representationId);
+  }
+});
+
 test("wording cues are found mechanically, curly apostrophes included", () => {
   const kinds = (text) => [...new Set(quoteCues(text).map(({ kind }) => kind))].sort();
   assert.deepEqual(kinds("I dreamt that Mara left the house."), ["dream"]);
@@ -173,6 +206,28 @@ function writtenByText(built) {
 const page = (text, number, parseStatus = "readable") => ({ representation_id: `dates:${number}`, text, page_number: number, parse_status: parseStatus });
 const build = (pages, dateOptions = {}, unitOptions = {}) => buildQuoteGeneration({ caseId: "quote-case", corpusId: "quote-corpus:quotes",
   generation: "dates-generation", originalObjectId: "original:test", mediaType: "application/pdf", representations: pages, dateOptions, unitOptions });
+
+test("rebuilding a generation preserves every pre-upload quote ID, span and digest with trailing spaces, tabs and CRLF", () => {
+  const text = "2020-01-02 \t\r\n\r\n" + "Invented paragraph with sentence breaks. ".repeat(53)
+    + "The final sentence. \t\r\n\r\nA short invented ending.\t \r\n";
+  const rebuilt = build([page(text, 1)]);
+  const quotes = rebuilt.graph.nodes.filter((node) => node.kind === "passage")
+    .map(({ id, data }) => [id, data.unit_id, data.start_byte, data.end_byte, data.quote_sha256]);
+  // Generated from the same input and generation on f90d4900d, before stage 2.
+  assert.deepEqual(quotes, [
+    ["passage:b83cced0f87c7d0b67bc466655578f49", "unit:b71508af0ac4ce608667f5ba71104b18", 0, 10,
+      "a630116dc9ce5f0b426a7dba57dc95f2c69927ae16a54d895508e904fb341096"],
+    ["passage:fc5641dc8ee60f5338f5e40e3af0389f", "unit:de3ed84c58b0cedac6eaf35366cb3f43", 16, 1614,
+      "481c3ba25ea6d9f89409450e53eace97a684beca2272032d0bdb5d3ac43f7c3d"],
+    ["passage:9da9606a6384de29b0997557f118bd4d", "unit:410e1fc481d88a615c7eaa49b5e01127", 1615, 2208,
+      "8895a85b0ab04d36131477fa2b3630ba416f96720c1eeca0ec3b3231911dc4b5"],
+    ["passage:ab855319fac5c8aee30c9221d03e2b89", "unit:8d9b8c46c2b575a76c2ff5edd3312fdc", 2214, 2238,
+      "ee9a7da6d13b2b587cd7561009b59ac72d7f974675628eced3619433ee84ea89"]
+  ]);
+  for (const { data } of rebuilt.graph.nodes.filter((node) => node.kind === "passage")) {
+    assert.equal(data.quote, Buffer.from(text).subarray(data.start_byte, data.end_byte).toString("utf8"));
+  }
+});
 
 test("a date written without its year takes the year of the dates before it, into the next year after December", () => {
   const built = build([

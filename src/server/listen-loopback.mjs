@@ -3,6 +3,8 @@ import { createPrivateTherapyModelRuntime } from "../supervisor/private-therapy-
 import { createPrivateTherapyTurnController } from "../supervisor/private-therapy-turn-controller.mjs";
 import { createPrivateSupervisorDraftService } from "../supervisor/private-supervisor-draft.mjs";
 import { createRunnerTrialController } from "../runner-trial/trial-controller.mjs";
+import { createTrialFolderLockTracker } from "../runner-trial/folder-lock.mjs";
+import { withinRunnerShutdownDeadline } from "../runner-trial/journal-work-status.mjs";
 
 function listen(server, port, host) {
   return new Promise((resolve, reject) => {
@@ -22,7 +24,7 @@ function listen(server, port, host) {
 
 function closeServer(server) {
   if (!server?.listening) return Promise.resolve();
-  return new Promise((resolve) => server.close(() => resolve()));
+  return new Promise((resolve) => server.close(resolve));
 }
 
 /**
@@ -39,6 +41,7 @@ export async function listenInnerSignalLoopback({
   privateAuthContext = null,
   // The runner trial's clients: each client case's own token, for that case alone (src/storage/private-runtime-environment.mjs).
   privateCaseAuthContexts = new Map(),
+  createJournalStepAccess = null,
   privateTherapyController = null,
   privateSupervisorService = null,
   runnerTrialEvents = null,
@@ -52,7 +55,7 @@ export async function listenInnerSignalLoopback({
   // still taken one at a time and each page's stream hears its own turn whichever address it used. It stops startup when the
   // trial can't be built (no vault, or settings that don't pass their checks), before anything listens.
   const runnerTrial = config.runnerTrialEnabled === true && !privateTherapyController
-    ? createRunnerTrialController({ privateCaseSource, config, clientCaseIds: [...privateCaseAuthContexts.keys()] })
+    ? createRunnerTrialController({ privateCaseSource, config, clientCaseIds: [...privateCaseAuthContexts.keys()], createJournalStepAccess })
     : null;
   const sharedPrivateTherapyController = privateTherapyController ?? runnerTrial?.controller ?? (privateCaseSource
     ? createPrivateTherapyTurnController({
@@ -63,6 +66,7 @@ export async function listenInnerSignalLoopback({
       })
     : null);
   const sharedRunnerTrialEvents = runnerTrial?.events ?? runnerTrialEvents;
+  const runnerListFolderLocks = createTrialFolderLockTracker();
   // One supervisor draft service for both listeners, so one case's reviews are taken one at a time across them.
   const sharedPrivateSupervisorService = privateSupervisorService ?? (privateCaseSource
     ? createPrivateSupervisorDraftService({
@@ -83,7 +87,8 @@ export async function listenInnerSignalLoopback({
     runnerTrialEvents: sharedRunnerTrialEvents,
     // The trial's settings, so /health can show the page its arrangement.
     runnerTrialSettings: runnerTrial?.settings ?? null,
-    runnerLauncher
+    runnerLauncher,
+    runnerListFolderLocks
   };
   const ipv4 = createInnerSignalServer(serverOptions);
   await listen(ipv4, port, "127.0.0.1");
@@ -102,6 +107,7 @@ export async function listenInnerSignalLoopback({
     }
   }
 
+  let closing;
   return {
     port: actualPort,
     url: `http://localhost:${actualPort}`,
@@ -109,7 +115,20 @@ export async function listenInnerSignalLoopback({
     ipv6Available: Boolean(ipv6),
     servers: [ipv4, ...(ipv6 ? [ipv6] : [])],
     async close() {
-      await Promise.all([closeServer(ipv4), closeServer(ipv6)]);
+      if (config.runnerTrialEnabled !== true) {
+        await Promise.all([closeServer(ipv4), closeServer(ipv6)]);
+        return;
+      }
+      closing ??= withinRunnerShutdownDeadline((async () => {
+        // Stop accepting connections and let both listeners finish active HTTP
+        // requests, including ones the runner's work barriers don't own.
+        const barriers = await Promise.allSettled([
+          closeServer(ipv4), closeServer(ipv6),
+          sharedPrivateTherapyController?.shutdown?.(), runnerListFolderLocks.drain()
+        ]);
+        for (const result of barriers) if (result.status === "rejected") throw result.reason;
+      })());
+      return closing;
     }
   };
 }

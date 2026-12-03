@@ -112,7 +112,8 @@ export function adaptExtractionToGraph({ caseId, corpusId, generation, source, u
       original_object_id: source.original_object_id,
       media_type: source.media_type,
       byte_length: source.byte_length,
-      parse_status: source.parse_status
+      parse_status: source.parse_status,
+      ...(source.joins_previous === true ? { joins_previous: true } : {})
     }
   }];
   for (const passage of passageNodes.values()) nodes.push(passage);

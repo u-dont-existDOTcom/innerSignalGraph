@@ -102,6 +102,23 @@ export function createPrivateTherapyTurnController({
 
   const call = (method, args, authContext) => {
     requiredFunction(privateCaseSource[method], `privateCaseSource.${method}`);
+    modelRuntime.checkReplyDeletion?.(args[0]);
+    const commitReply = modelRuntime.commitReply;
+    if (commitReply && method === "recordPrivateRuntimeInvocationEvent") {
+      const [caseId, turnId, event] = args;
+      return commitReply(caseId, (revision) => privateCaseSource[method](caseId, turnId, revision
+        ? { ...event, details: { ...event.details, journal_consent_revision: revision } } : event, authContext));
+    }
+    if (commitReply && method === "freezeResponseEvidence") {
+      const [caseId, input] = args;
+      const usesJournal = input.journal?.source_items?.some(({ kind }) => kind === "journal_quotation");
+      return commitReply(caseId, (revision) => privateCaseSource[method](caseId,
+        revision ? { ...input, journalConsentRevision: revision } : input, authContext), usesJournal,
+        { binding: input.journalAccessBinding, authContext });
+    }
+    if (commitReply && ["commitPrivateRuntimeCandidate", "commitPrivateRuntimeAudit", "commitPrivateRuntimeEvidenceStale", "transitionPrivateRuntimeTurn"].includes(method)) {
+      return commitReply(args[0], () => privateCaseSource[method](...args, authContext));
+    }
     return privateCaseSource[method](...args, authContext);
   };
   const loadCase = (caseId, authContext) => typeof privateCaseSource.loadPrivateRuntimeCase === "function"
@@ -147,7 +164,8 @@ export function createPrivateTherapyTurnController({
   // shows none of them (a reload: the page keeps no transcript) gets every turn of the current conversation instead.
   async function reconcileCase({ caseId, afterExchangeId, currentConversation = false, authContext }) {
     let record = await loadExistingCase(caseId, authContext);
-    if (!record) return [];
+    if (!record) return { turns: [], recovered: [], record };
+    const unfinished = new Set(record.runtime_turns.filter((turn) => !isFinishedRuntimeTurn(turn)).map((turn) => turn.id));
     // The runner trial's kept plan: one past its 30 days is deleted when the page loads, whether or not its switch is on now.
     if (typeof modelRuntime.expireKeptPlans === "function") record = await modelRuntime.expireKeptPlans({ caseId, record, authContext });
     if (record.runtime_turns.some((turn) => !isFinishedRuntimeTurn(turn))) {
@@ -163,7 +181,8 @@ export function createPrivateTherapyTurnController({
       const shownAt = afterExchangeId == null ? -1 : finished.findIndex((turn) => turn.exchange_id === afterExchangeId);
       turns = finished.slice(shownAt + 1).slice(-RECONCILE_TURN_LIMIT);
     }
-    return turns.map((turn) => Object.freeze({
+    const recovered = turns.filter((turn) => unfinished.has(turn.id) && turn.delivery);
+    const visible = turns.map((turn) => Object.freeze({
       exchangeId: turn.exchange_id,
       userMessage: turn.inbound.exact_text,
       answer: turn.delivery?.exact_text ?? turn.closure?.exact_text ?? null,
@@ -172,6 +191,7 @@ export function createPrivateTherapyTurnController({
       provisional: turn.provisional?.exact_text ?? null,
       emergencyLineShown: Boolean(turn.emergency_line_shown_at)
     }));
+    return { turns: visible, recovered, record };
   }
 
   const freezeJournalEvidence = async ({ caseId, runtimeTurn, userInput, authContext }) => {
@@ -211,7 +231,8 @@ export function createPrivateTherapyTurnController({
     let timer;
     try {
       return await Promise.race([
-        Promise.resolve().then(() => journalEvidenceProvider.freezeResponseEvidenceJournal({ caseId, query, ...(expansion ?? {}), maximumTokens: 8000, maximumBytes: 64000, authContext })),
+        Promise.resolve().then(() => journalEvidenceProvider.freezeResponseEvidenceJournal({ caseId, query, ...(expansion ?? {}), maximumTokens: 8000, maximumBytes: 64000, authContext,
+          ...(modelRuntime.journalTicket ? { ticket: modelRuntime.journalTicket(caseId) } : {}) })),
         new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Journal retrieval timed out.")), journalTimeoutMs); })
       ]);
     } catch (error) {
@@ -235,14 +256,19 @@ export function createPrivateTherapyTurnController({
       journal = { availability: "unavailable", retrieval_status: "failed" };
     }
     if (!journal) {
-      const expansion = questions ? { questions, addsTo: responseEvidenceRefreshJournal(record, previous) } : null;
+      const expansion = questions ? { questions, addsTo: responseEvidenceRefreshJournal(record, previous), priorBinding: previous.journal_access_binding } : null;
       journal = reason === "dependency_refresh" ? responseEvidenceRefreshJournal(record, previous) : await journalPart({ caseId, query, expansion, authContext });
     }
+    const { binding, ...journalPartForStore } = journal;
+    // A repair can use an earlier draft even if this revision adds no quotation.
+    const journalAccessBinding = previous?.journal_access_binding
+      ?? (journalPartForStore.source_items?.length ? binding : undefined);
     return call("freezeResponseEvidence", [caseId, {
       snapshotId: `snapshot:runtime:${operationKey}:r${revision}`, owner: { kind: "runtime_turn", runtime_turn_id: runtimeTurn.id },
       revision, parentSnapshotId: previous?.id ?? null, revisionReason: reason, candidateOrigin: "backend_produced",
       inbound: { turn_id: runtimeTurn.user_turn_id, exact_text_sha256: runtimeTurn.inbound.sha256, audience: "client", source_kind: "exact_client_turn" },
-      historyRequirements: [], journal
+      historyRequirements: [], journal: journalPartForStore, journalAccessBinding,
+      runnerReplyBinding: modelRuntime.modelHistoryBinding?.(caseId, record, journalPartForStore)
     }], authContext);
   };
   const evidenceExhausted = () => new RuntimeError("InnerSignal could not safely complete this response. Nothing unaudited was delivered.", {
@@ -270,12 +296,15 @@ export function createPrivateTherapyTurnController({
     return { ...prepared, closes };
   };
 
-  async function invoke({ caseId, runtimeTurn, operationKey, stage, inputIdentity, authContext, execute }) {
+  async function invoke({ caseId, runtimeTurn, operationKey, stage, inputIdentity, authContext, record, execute }) {
     let lastError = null;
     const inputSha256 = jsonHash(inputIdentity);
     const events = runtimeTurn.events.filter((event) => event.stage === stage && event.input_sha256 === inputSha256);
     const completed = [...events].reverse().find((event) => event.event_type === "INVOCATION_COMPLETED");
-    if (completed) return normalizeInvocationOutput(completed.details.output);
+    if (completed) {
+      await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { record, completed, authContext });
+      return normalizeInvocationOutput(completed.details.output);
+    }
     if (events.some((event) => event.event_type === "INVOCATION_FAILED" && event.details?.error_code === "PRIVATE_DISCRIMINATOR_EVIDENCE_BLOCKED")) {
       throw new RuntimeError("The discriminating question could not pass response evidence review. Nothing was delivered.", { code: "PRIVATE_DISCRIMINATOR_EVIDENCE_BLOCKED" });
     }
@@ -358,7 +387,7 @@ export function createPrivateTherapyTurnController({
     });
   }
 
-  async function executeRun({ caseId, runtimeTurnId, exchangeId, userTurnId, assistantTurnId, userMessage, userInput = {}, authContext }) {
+  async function executeRun({ caseId, runtimeTurnId, exchangeId, userTurnId, assistantTurnId, userMessage, userInput = {}, authContext, publish, commitPublication }) {
     // A supervisor correction is not an inbound client therapy turn. Reject it before
     // private persistence or model inference; the explicit unsent edit path is separate.
     if (userInput && Object.hasOwn(userInput, "pendingReplyRevision")) {
@@ -377,6 +406,11 @@ export function createPrivateTherapyTurnController({
     const closeTurn = async (runtimeTurn, reasonCode) => {
       await modelRuntime.closeTurn({ caseId, runtimeTurn, reasonCode, assistantTurnId, eventId: `runtime-event:${operationKey}:closed`, authContext });
     };
+    const loadReplyInput = async (runtimeTurn) => {
+      const record = await loadCase(caseId, authContext);
+      await modelRuntime.checkStoredReplyConsent?.(caseId, runtimeTurn, { record, authContext });
+      return record;
+    };
     // One step of the turn's lifecycle, from its stored state. On the runner trial's path, a failed check with no time left for a
     // repair, and the end of the repairs, close the turn instead of producing a discriminator.
     const advance = async (runtimeTurn) => {
@@ -384,7 +418,7 @@ export function createPrivateTherapyTurnController({
         // A candidate that already completed keeps the evidence it was produced with. Freezing again
         // after a restart could pick up a newer snapshot, miss the completed call, produce a second
         // candidate, and leave the audit with a different packet from the one the producer saw.
-        const record = await loadCase(caseId, authContext);
+        const record = await loadReplyInput(runtimeTurn);
         const owned = snapshotsFor(record, runtimeTurn);
         const governed = evidenceEnforced || owned.length > 0;
         const candidateCompleted = [...runtimeTurn.events].reverse().find(event => {
@@ -417,6 +451,7 @@ export function createPrivateTherapyTurnController({
           stage: "candidate",
           inputIdentity: candidateInputIdentity(runtimeTurn, journalEvidence, snapshot),
           authContext,
+          record,
           execute: async (attemptContextId) => ({
             ...(await modelRuntime.produceCandidate({ caseId, runtimeTurn, userInput, journalEvidence, ...(evidence ? { responseEvidence: evidence } : {}), ...(readFirst ? { turnRead: true } : {}), authContext, attemptContextId })),
             journalEvidence
@@ -442,6 +477,7 @@ export function createPrivateTherapyTurnController({
       }
 
       if (runtimeTurn.state === "CANDIDATE_PENDING_AUDIT") {
+        if (modelRuntime.checkStoredReplyConsent) await loadReplyInput(runtimeTurn);
         await call("transitionPrivateRuntimeTurn", [caseId, runtimeTurnId, {
           eventId: `runtime-event:${operationKey}:audit:v${runtimeTurn.repair_cycle + 1}:started`,
           toState: "AUDITING",
@@ -451,7 +487,7 @@ export function createPrivateTherapyTurnController({
       }
 
       if (runtimeTurn.state === "AUDITING") {
-        const record = await loadCase(caseId, authContext);
+        const record = await loadReplyInput(runtimeTurn);
         const candidate = exactCandidate(record, runtimeTurn.current_candidate_id);
         let responseEvidenceInput = null;
         if (candidate.metadata.response_evidence) {
@@ -478,6 +514,7 @@ export function createPrivateTherapyTurnController({
           stage: "audit",
           inputIdentity: runtimeAuditInputIdentity(candidate, journalEvidence, responseEvidenceInput?.snapshot),
           authContext,
+          record,
           execute: (attemptContextId) => modelRuntime.auditCandidate({ caseId, candidateId: candidate.id, candidate, journalEvidence, ...(responseEvidenceInput ? { responseEvidence: responseEvidenceInput } : {}), authContext, attemptContextId })
         });
         if (audited.contextId === candidate.producer_context_id) throw new ValidationError("Candidate producer cannot audit the exact text it produced.");
@@ -499,6 +536,7 @@ export function createPrivateTherapyTurnController({
       }
 
       if (runtimeTurn.state === "REPAIR_REQUIRED") {
+        if (modelRuntime.checkStoredReplyConsent) await loadReplyInput(runtimeTurn);
         // The runner trial starts a repair only when a whole writer-and-checker round still fits in the turn's time.
         if (closesTurns && !(await modelRuntime.repairFits({ caseId, runtimeTurn }))) {
           await closeTurn(runtimeTurn, "checks_failed");
@@ -513,7 +551,7 @@ export function createPrivateTherapyTurnController({
       }
 
       if (runtimeTurn.state === "RECONSTRUCTING") {
-        const record = await loadCase(caseId, authContext);
+        const record = await loadReplyInput(runtimeTurn);
         const parent = exactCandidate(record, runtimeTurn.current_candidate_id);
         const sourceAudit = parent.audit_history.at(-1);
         const owned = snapshotsFor(record, runtimeTurn);
@@ -545,6 +583,7 @@ export function createPrivateTherapyTurnController({
           stage: "repair",
           inputIdentity: repairInputIdentity(parent, sourceAudit, journalEvidence, snapshot),
           authContext,
+          record,
           execute: (attemptContextId) => modelRuntime.repairCandidate({ caseId, candidate: parent, journalEvidence, ...(evidence ? { responseEvidence: evidence } : {}), authContext, attemptContextId })
         });
         await call("commitPrivateRuntimeCandidate", [caseId, {
@@ -667,7 +706,7 @@ export function createPrivateTherapyTurnController({
       const runtimeTurn = await call("getPrivateRuntimeTurn", [caseId, runtimeTurnId], authContext);
       if (runtimeTurn.state === "UNANSWERED") {
         const record = await loadCase(caseId, authContext);
-        return Object.freeze({
+        const result = Object.freeze({
           answer: runtimeTurn.closure.exact_text,
           deliveryKind: runtimeTurn.closure.kind,
           closing: Object.freeze({ kind: runtimeTurn.closure.kind, reason_code: runtimeTurn.closure.reason_code }),
@@ -676,11 +715,15 @@ export function createPrivateTherapyTurnController({
           durableCaseState: structuredClone(record.case_state),
           caseStateDiff: record.last_state_diff ? structuredClone(record.last_state_diff) : null
         });
+        if (!publish) return result;
+        return commitPublication(() => modelRuntime.publishReply({
+          caseId, record, runtimeTurn, authContext, result, publish: (project = result) => publish(project)
+        }));
       }
       if (runtimeTurn.state === "DELIVERED") {
         const record = await loadCase(caseId, authContext);
         const productionResult = runtimeTurn.events.find((event) => event.event_type === "INVOCATION_COMPLETED" && event.stage === "candidate")?.details?.output?.result ?? {};
-        return Object.freeze({
+        const result = Object.freeze({
           answer: runtimeTurn.delivery.exact_text,
           deliveryKind: runtimeTurn.delivery.kind,
           runtimeTurn: structuredClone(runtimeTurn),
@@ -688,6 +731,10 @@ export function createPrivateTherapyTurnController({
           durableCaseState: structuredClone(record.case_state),
           caseStateDiff: record.last_state_diff ? structuredClone(record.last_state_diff) : null
         });
+        if (!publish) return result;
+        return commitPublication(() => modelRuntime.publishReply({
+          caseId, record, runtimeTurn, authContext, result, publish: (project = result) => publish(project)
+        }));
       }
 
       try {
@@ -708,14 +755,32 @@ export function createPrivateTherapyTurnController({
 
   return Object.freeze({
     async run(input) {
-      return queued(input?.caseId, () => executeRun(input));
+      const caseId = input?.caseId;
+      const run = () => queued(caseId, () => {
+        input?.checkAdmission?.();
+        return executeRun(input);
+      });
+      return modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, run, input?.checkAdmission, input?.admittedJournalTicket) : run();
     },
     // Only the runner trial's controller offers these: the turn's authorization, for the page's stream before it listens (it needs
-    // no queue: it reads nothing of the case); its page's reconcile and "Delete this case", which wait for the case's queue.
+    // no queue: it reads nothing of the case); its page's reconcile and "Delete this case", which wait for the case's queue; and the
+    // case's queue itself, for the trial's journal steps that change a case's record (src/runner-trial/journal-steps.mjs).
     ...(closesTurns ? {
       authorizeTurn,
-      async reconcile({ caseId, afterExchangeId = null, currentConversation = false, authContext } = {}) {
-        return queued(caseId, () => reconcileCase({ caseId, afterExchangeId, currentConversation: currentConversation === true, authContext }));
+      inCaseQueue: (caseId, operation) => queued(caseId, operation),
+      async reconcile({ caseId, afterExchangeId = null, currentConversation = false, authContext, checkAdmission, admittedJournalTicket, includeResume = false, retryUnpublished = false, commitPublication, publish } = {}) {
+        const reconcile = () => queued(caseId, async () => {
+          checkAdmission?.();
+          const { turns, recovered, record } = await reconcileCase({ caseId, afterExchangeId, currentConversation: currentConversation === true, authContext });
+          const resume = publish && includeResume ? await modelRuntime.resumeStatus({ caseId, record: await loadExistingCase(caseId, authContext), authContext }) : null;
+          const respond = () => {
+            const send = publish && ((visible, options) => publish({ turns: visible, resume, ...options }));
+            if (modelRuntime.reconciledTurns) return modelRuntime.reconciledTurns({ caseId, turns, recovered, record, authContext, retryUnpublished, publish: send });
+            return send ? send(turns) : turns;
+          };
+          return publish ? commitPublication(respond) : respond();
+        });
+        return modelRuntime.withReplyConsent ? modelRuntime.withReplyConsent(caseId, reconcile, checkAdmission, admittedJournalTicket) : reconcile();
       },
       async deleteCase({ caseId, authContext } = {}) {
         return queued(caseId, () => call("deletePrivateCase", [caseId], authContext));

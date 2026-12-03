@@ -29,33 +29,51 @@ async function assertDirectory(directory) {
   await fs.chmod(directory, 0o700);
 }
 
-async function durableWrite(file, value) {
+async function durableWrite(file, value, { signal, stage, commit, verify }) {
   const body = Buffer.from(`${JSON.stringify(value)}\n`, "utf8");
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
   let handle;
-  try {
+  let staged = false;
+  const openTemporary = async () => {
+    signal?.throwIfAborted();
     handle = await fs.open(temporary, "wx", 0o600);
+    staged = true;
+  };
+  try {
+    await (stage ? stage(openTemporary) : openTemporary());
     await handle.writeFile(body);
     await handle.sync();
     await handle.close();
     handle = null;
-    await fs.rename(temporary, file);
-    const directory = await fs.open(path.dirname(file), "r");
-    try { await directory.sync(); } finally { await directory.close(); }
+    const publish = async () => {
+      signal?.throwIfAborted();
+      await fs.rename(temporary, file);
+      staged = false;
+      const directory = await fs.open(path.dirname(file), "r");
+      try { await directory.sync(); } finally { await directory.close(); }
+      // The same authorization covers publication and the one encrypted
+      // round-trip read. The next object takes its own publication guard.
+      await verify();
+    };
+    await (commit ? commit(publish) : publish());
   } finally {
     body.fill(0);
     await handle?.close().catch(() => {});
-    await fs.unlink(temporary).catch((error) => { if (error?.code !== "ENOENT") throw error; });
+    if (staged) await fs.unlink(temporary).catch((error) => { if (error?.code !== "ENOENT") throw error; });
   }
 }
 
-async function readRegularJson(file) {
-  const handle = await fs.open(file, "r");
+async function readRegularJson(file, { openWithin } = {}) {
+  let handle;
   try {
+    const openFile = async () => { handle = await fs.open(file, "r"); };
+    // Keep the handle even if releasing the open's lock fails. Read and
+    // verify that same inode after the ticket lock has been released.
+    await (openWithin ? openWithin(openFile) : openFile());
     const info = await handle.stat();
     if (!info.isFile()) throw new ValidationError("Journal object storage entry is not a regular file.");
     return JSON.parse(await handle.readFile("utf8"));
-  } finally { await handle.close(); }
+  } finally { await handle?.close(); }
 }
 
 // Where one case's journal corpus keeps its objects: a folder named from the case id and the corpus id together, so no other case
@@ -64,6 +82,51 @@ export function privateJournalCorpusDirectory({ rootDir, caseId, corpusId }) {
   if (typeof rootDir !== "string" || !path.isAbsolute(rootDir)) throw new ValidationError("rootDir must be an absolute private path.");
   const storageId = digest(Buffer.from(`${validId(caseId, "caseId")}\0${validId(corpusId, "corpusId")}`, "utf8")).slice(0, 48);
   return path.join(path.resolve(rootDir), ".journal-corpora", storageId);
+}
+
+async function listDirectory(directory) {
+  try { return await fs.readdir(directory, { withFileTypes: true }); }
+  catch (error) {
+    if (error?.code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+async function sweepTemporaryObjects(directory) {
+  let removed = 0;
+  let ignored = 0;
+  for (const entry of await listDirectory(directory)) {
+    if (!entry.name.endsWith(".tmp")) continue;
+    if (!ORPHAN_TEMPORARY.test(entry.name) || !entry.isFile()) {
+      ignored += 1;
+      continue;
+    }
+    try {
+      await fs.unlink(path.join(directory, entry.name));
+      removed += 1;
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+  }
+  if (removed) {
+    const handle = await fs.open(directory, "r");
+    try { await handle.sync(); } finally { await handle.close(); }
+  }
+  return Object.freeze({ removed, ignored });
+}
+
+// Call at runner startup with the private root's exclusive writer lock held.
+// Corpus directory names are opaque, so sweep staging names without opening a
+// case or envelope, even when the case record or client-list entry is gone.
+export async function sweepPrivateJournalTemporaryObjects(rootDir) {
+  const directory = path.join(rootDir, ".journal-corpora");
+  try { if (!(await fs.lstat(directory)).isDirectory()) return; }
+  catch (error) { if (error?.code === "ENOENT") return; throw error; }
+  for (const entry of await listDirectory(directory)) {
+    if (entry.isDirectory() && /^[a-f0-9]{48}$/u.test(entry.name)) {
+      await sweepTemporaryObjects(path.join(directory, entry.name));
+    }
+  }
 }
 
 export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, corpusKey, resumeMatchingObjects = false }) {
@@ -87,7 +150,7 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     chunkIndex
   });
 
-  const writeObject = async ({ objectId, objectVersion = 1, chunkIndex = 0, plaintextBytes }) => {
+  const writeObject = async ({ objectId, objectVersion = 1, chunkIndex = 0, plaintextBytes, signal, stage, commit }) => {
     ensureOpen();
     const plaintext = bytes(plaintextBytes, "plaintextBytes");
     if (plaintext.byteLength > JOURNAL_OBJECT_PAYLOAD_MAX_BYTES) {
@@ -114,13 +177,14 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     const expectedDigest = digest(plaintext);
     const envelope = encryptJournalObject({ plaintextBytes: plaintext, corpusKey: key, ...identity });
     try {
-      await durableWrite(file, envelope);
-      const reopened = decryptJournalObject({ envelope: await readRegularJson(file), corpusKey: key, expected: identity });
-      try {
-        if (reopened.byteLength !== plaintext.byteLength || !timingSafeEqual(createHash("sha256").update(reopened).digest(), createHash("sha256").update(plaintext).digest())) {
-          throw new ValidationError("Journal object encrypted round trip failed.");
-        }
-      } finally { reopened.fill(0); }
+      await durableWrite(file, envelope, { signal, stage, commit, async verify() {
+        const reopened = decryptJournalObject({ envelope: await readRegularJson(file), corpusKey: key, expected: identity });
+        try {
+          if (reopened.byteLength !== plaintext.byteLength || !timingSafeEqual(createHash("sha256").update(reopened).digest(), createHash("sha256").update(plaintext).digest())) {
+            throw new ValidationError("Journal object encrypted round trip failed.");
+          }
+        } finally { reopened.fill(0); }
+      } });
       return Object.freeze({
         object_id: identity.objectId,
         object_version: identity.objectVersion,
@@ -132,13 +196,13 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     } finally { plaintext.fill(0); }
   };
 
-  const readObject = async ({ objectId, objectVersion = 1, chunkIndex = 0 }) => {
+  const readObject = async ({ objectId, objectVersion = 1, chunkIndex = 0 }, options) => {
     ensureOpen();
     const identity = expected({ objectId, objectVersion, chunkIndex });
-    return decryptJournalObject({ envelope: await readRegularJson(objectFile(identity)), corpusKey: key, expected: identity });
+    return decryptJournalObject({ envelope: await readRegularJson(objectFile(identity), options), corpusKey: key, expected: identity });
   };
 
-  const writeChunkedOriginalStream = async ({ objectId, objectVersion = 1, chunks }) => {
+  const writeChunkedOriginalStream = async ({ objectId, objectVersion = 1, chunks, check = () => {}, signal, stage, commit }) => {
     ensureOpen();
     if (!chunks || (typeof chunks[Symbol.asyncIterator] !== "function" && typeof chunks[Symbol.iterator] !== "function")) {
       throw new ValidationError("chunks must be an iterable of bytes.");
@@ -154,7 +218,8 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
       pending.fill(0);
       pending = remainder;
       try {
-        refs.push(await writeObject({ objectId, objectVersion, chunkIndex, plaintextBytes: plaintext }));
+        await check();
+        refs.push(await writeObject({ objectId, objectVersion, chunkIndex, plaintextBytes: plaintext, signal, stage, commit }));
         chunkIndex += 1;
       } finally { plaintext.fill(0); }
     };
@@ -182,12 +247,12 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     } finally { pending.fill(0); }
   };
 
-  async function* iterateOriginal(manifest) {
+  async function* iterateOriginal(manifest, options) {
     ensureOpen();
     const sourceDigest = createHash("sha256");
     let byteLength = 0;
     for (const ref of manifest.chunks) {
-      const chunk = await readObject({ objectId: manifest.object_id, objectVersion: manifest.object_version, chunkIndex: ref.chunk_index });
+      const chunk = await readObject({ objectId: manifest.object_id, objectVersion: manifest.object_version, chunkIndex: ref.chunk_index }, options);
       try {
         if (chunk.byteLength !== ref.byte_length || digest(chunk) !== ref.sha256) throw new ValidationError("Journal original chunk integrity failed.");
         sourceDigest.update(chunk);
@@ -206,33 +271,33 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     corpusId: checkedCorpusId,
     writeObject,
     readObject,
-    async writeJsonObject({ objectId, objectVersion = 1, value }) {
+    async writeJsonObject({ objectId, objectVersion = 1, value, signal, stage, commit }) {
       let plaintext;
       try {
         plaintext = Buffer.from(JSON.stringify(value), "utf8");
-        return await writeObject({ objectId, objectVersion, plaintextBytes: plaintext });
+        return await writeObject({ objectId, objectVersion, plaintextBytes: plaintext, signal, stage, commit });
       } finally { plaintext?.fill(0); }
     },
-    async readJsonObject({ objectId, objectVersion = 1 }) {
-      const plaintext = await readObject({ objectId, objectVersion });
+    async readJsonObject({ objectId, objectVersion = 1 }, options) {
+      const plaintext = await readObject({ objectId, objectVersion }, options);
       try { return JSON.parse(plaintext.toString("utf8")); }
       catch { throw new ValidationError("Journal JSON object is unreadable.", { code: "JOURNAL_JSON_INVALID" }); }
       finally { plaintext.fill(0); }
     },
-    async writeChunkedOriginal({ objectId, objectVersion = 1, bytes: originalBytes }) {
+    async writeChunkedOriginal({ objectId, objectVersion = 1, bytes: originalBytes, check, signal, stage, commit }) {
       ensureOpen();
       const original = bytes(originalBytes, "bytes");
       try {
-        return await writeChunkedOriginalStream({ objectId, objectVersion, chunks: [original] });
+        return await writeChunkedOriginalStream({ objectId, objectVersion, chunks: [original], check, signal, stage, commit });
       } finally { original.fill(0); }
     },
     writeChunkedOriginalStream,
     iterateOriginal,
-    async reassembleOriginal(manifest) {
+    async reassembleOriginal(manifest, options) {
       ensureOpen();
       const chunks = [];
       try {
-        for await (const chunk of iterateOriginal(manifest)) chunks.push(Buffer.from(chunk));
+        for await (const chunk of iterateOriginal(manifest, options)) chunks.push(Buffer.from(chunk));
         const joined = Buffer.concat(chunks);
         if (joined.byteLength !== manifest.byte_length || digest(joined) !== manifest.sha256) {
           joined.fill(0);
@@ -243,26 +308,7 @@ export function createPrivateJournalCorpusStore({ rootDir, caseId, corpusId, cor
     },
     async recoverOrphanedTemporaryObjects() {
       ensureOpen();
-      let names;
-      try { names = await fs.readdir(corpusDirectory); }
-      catch (error) {
-        if (error?.code === "ENOENT") return Object.freeze({ removed: 0, ignored: 0 });
-        throw error;
-      }
-      let removed = 0;
-      let ignored = 0;
-      for (const name of names) {
-        if (!name.endsWith(".tmp")) continue;
-        const file = path.join(corpusDirectory, name);
-        const info = await fs.lstat(file);
-        if (!ORPHAN_TEMPORARY.test(name) || !info.isFile() || info.isSymbolicLink()) {
-          ignored += 1;
-          continue;
-        }
-        await fs.unlink(file);
-        removed += 1;
-      }
-      return Object.freeze({ removed, ignored });
+      return sweepTemporaryObjects(corpusDirectory);
     },
     close() { if (!closed) { key.fill(0); closed = true; } }
   });

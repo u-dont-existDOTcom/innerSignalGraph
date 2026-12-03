@@ -4,7 +4,7 @@ import { ValidationError } from "../core/errors.mjs";
 import { evidenceWordsShared } from "../journal-import/retrieval.mjs";
 import { validateColdTestReceipt } from "./clients.mjs";
 import { COLD_QUESTION_AUTHORS, COLD_TEST_RULE, PLANTED_KINDS } from "./cold-test-rule.mjs";
-import { JOURNAL_SEARCH_TIMEOUT_MS, openSessionUseReader } from "./journal-gate.mjs";
+import { JOURNAL_SEARCH_TIMEOUT_MS } from "./journal-gate.mjs";
 import { RETRYABLE_WORKER_FAILURES } from "./worker-failures.mjs";
 
 // The journal's cold test for a client's copy in the runner trial (design for clients, point 5c, and "As built, part 2"): whether a reply
@@ -263,7 +263,7 @@ const snapshotName = (reference) => createHash("sha256")
 
 // One question at a time: what a reply would get, the consumer's answer, the judge's verdicts. `port` is the consumer and the judge
 // (createSealedColdTestPort), `run` which of the tests started on this copy it is; `readerFor` and `searchTimeoutMs` are for tests.
-export async function runJournalColdTest({ service, auth, caseId, corpusId, questions, port, run = 1, now = () => new Date(), readerFor = openSessionUseReader, searchTimeoutMs = JOURNAL_SEARCH_TIMEOUT_MS }) {
+export async function runJournalColdTest({ service, auth, caseId, corpusId, questions, port, run = 1, now = () => new Date(), readerFor, searchTimeoutMs = JOURNAL_SEARCH_TIMEOUT_MS }) {
   validateColdQuestionsFile(questions);
   if (typeof port?.answer !== "function") invalid("COLD_CONSUMER_UNAVAILABLE");
   if (typeof port?.judge !== "function") invalid("COLD_JUDGE_UNAVAILABLE");
@@ -362,13 +362,13 @@ const isJudgeAnswer = ajv.compile({ ...COLD_JUDGE_SCHEMA, properties: { ...COLD_
 // comes back, never its reason.
 const MAX_CALL_ATTEMPTS = 3;
 export const MAX_COLD_RETRIES = 6;
-export function createSealedColdTestPort({ consumer, judge, timeoutMs = 10 * 60_000, beforeSend = null }) {
+export function createSealedColdTestPort({ consumer, judge, timeoutMs = 10 * 60_000, beforeSend = null, withSend = null }) {
   if ([consumer, judge].some((worker) => typeof worker?.call !== "function")) invalid("COLD_PORT_INVALID");
   const retries = { consumer: 0, judge: 0 };
   const ask = async (worker, { role, system, schema, isAnswer, stage, code }, packet) => {
     for (let attempt = 1; ; attempt += 1) {
       try {
-        const { value, receipt } = await worker.call({ system, user: JSON.stringify(packet), schema: structuredClone(schema), timeoutMs, stage, beforeSend });
+        const { value, receipt } = await worker.call({ system, user: JSON.stringify(packet), schema: structuredClone(schema), timeoutMs, stage, beforeSend, ...(withSend ? { withSend } : {}) });
         if (!isAnswer(value) || value.question_id !== packet.question_id) invalid(code);
         return { value, receipt: { provider: receipt?.provider ?? null, model: receipt?.model ?? null } };
       } catch (error) {

@@ -10,9 +10,10 @@ import { openPrivateJournalGraph } from "../src/journal-import/retrieval.mjs";
 import { SESSION_USE_READER_VERSION, createSessionUseJournalEvidenceProvider } from "../src/journal-import/response-evidence-journal.mjs";
 import { COLD_TEST_RECEIPT_FILE, clientJournalFolder, coldTestReceiptMatches, readColdTestReceipt, validateColdTestReceipt } from "../src/runner-trial/clients.mjs";
 import { COLD_QUESTION_AUTHORS, COLD_TEST_RULE, PLANTED_KINDS } from "../src/runner-trial/cold-test-rule.mjs";
-import { JOURNAL_SEARCH_TIMEOUT_MS, createRunnerJournalGate, openSessionUseReader } from "../src/runner-trial/journal-gate.mjs";
+import { JOURNAL_SEARCH_TIMEOUT_MS, createRunnerJournalGate } from "../src/runner-trial/journal-gate.mjs";
+import { openSessionUseReader } from "../src/runner-trial/journal-access.mjs";
 import { sha256Json } from "../src/supervisor/response-evidence-contract.mjs";
-import { COLD_CONSUMER_INSTRUCTION, COLD_CONSUMER_SCHEMA, COLD_JUDGE_INSTRUCTION, COLD_JUDGE_SCHEMA, MAX_COLD_QUESTIONS, MAX_COLD_RETRIES, createSealedColdTestPort, resolveColdKey, runJournalColdTest, validateColdQuestionsFile } from "../src/runner-trial/journal-cold-test.mjs";
+import { COLD_CONSUMER_INSTRUCTION, COLD_CONSUMER_SCHEMA, COLD_JUDGE_INSTRUCTION, COLD_JUDGE_SCHEMA, MAX_COLD_QUESTIONS, MAX_COLD_RETRIES, createSealedColdTestPort, resolveColdKey, runJournalColdTest as runTest, validateColdQuestionsFile } from "../src/runner-trial/journal-cold-test.mjs";
 import { ANSWER, JUDGE_REASON, PLANTED, RECEIPTS, coldWorkers, plantOn, questionsFile } from "./helpers/cold-workers.mjs";
 import { inventedPages, inventedParagraphs, persistInventedJournal } from "./helpers/invented-journal.mjs";
 
@@ -23,6 +24,7 @@ import { inventedPages, inventedParagraphs, persistInventedJournal } from "./hel
 
 const CASE = "case-12121212-1212-4121-8121-121212121212", CORPUS = "corpus:invented-copy", AUTH = Object.freeze({ bearerToken: "synthetic" });
 const ACCESS = Object.freeze({ requiredScope: "case:read", requiredPurpose: "session_use" });
+const runJournalColdTest = (options) => runTest({ readerFor: openSessionUseReader, ...options });
 
 // Things the invented journal tells of once each, and things it never does.
 const THINGS = Object.freeze("abacus anvil bassoon beehive bellows birdcage bobbin brazier cello chisel cogwheel crowbar dulcimer easel gargoyle goblet hammock hourglass jigsaw kiln lathe loom marionette monocle oboe parasol pendulum quill rosary sextant sundial tapestry telescope trellis ukulele violin weathervane xylophone zither trombone barometer bagpipe banjo candelabra clarinet corkscrew crossbow decanter foghorn gramophone".split(" "));

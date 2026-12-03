@@ -234,7 +234,7 @@ export async function buildReplyConnector(t, {
 
 // Builds two cases, each with one client message waiting for a reply, and the connector in front of them. `rootDir` reuses an
 // earlier environment's storage (a restart): nothing is seeded again. `withTools: false` leaves the reply-draft tools out, which is
-// how the connector ships unless the feature is turned on.
+// how the connector ships unless the feature is turned on. `startListener: false` builds just the access service and its store.
 export async function makeReplyEnvironment(t, {
   rootDir: existingRoot = null,
   accounts = ACCOUNTS,
