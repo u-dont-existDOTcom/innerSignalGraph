@@ -16,8 +16,9 @@ The backend package version remains 0.15.2. The release identity is
 The deployment enables reply-draft review on the hosted connector using
 the Venice transport and the priced `claude-opus-5-5` model. The default
 per-connector caps are USD 5 per UTC day and USD 150 per UTC month. The
-operator supplies the credential and retention acknowledgment through
-private deployment settings. The connector requires the
+operator supplies the Venice key through a private deployment setting, and
+the activation kit sets the provider-retention acknowledgment in the
+connector's deployment overlay. The connector requires the
 `case:supervisor_draft` scope both in the OAuth grant and in the case
 access list. Each authorized ChatGPT account must reconnect once to receive
 the scope. The five review tools are gated by that permission.
