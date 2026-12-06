@@ -24,9 +24,19 @@ the scope. The five review tools are gated by that permission.
 
 Promotion requires the exact development and stable package gates and
 review of the proposed release and activation procedure. Activation requires a
-retained predecessor image, then readback of the connector's readiness, the
-existing protocol and tools, and the five added tools. The operator disables
-review and recreates the connector or restores the retained image and previous
-connector configuration if verification fails. Stored data is preserved.
-Live review and cost verification follow the reconnect and are recorded
-separately.
+verified predecessor image archive and deployment inputs. Verification covers
+Venice readiness and spending caps, the persistent spend lock, the full OAuth
+protected-resource document, the existing protocol and tools, and the five
+new tool definitions. A single bounded Venice provider call checks the
+credential and records HTTP status and cost before reconnect. The first real
+review after reconnect is the end-to-end check.
+
+Rollback restores the retained predecessor image and original Compose inputs,
+read-only case mount and case grant. It removes the optional ChatGPT client
+binding and staged credential. The Keycloak scope definition, spend ledger
+and stored case records are retained.
+
+The draft tools need the existing case vault mounted writable in the hosted
+connector so they can persist drafts and review evidence. That mount grants
+the connector process filesystem write access wherever its vault ownership
+and permissions allow.
