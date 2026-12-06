@@ -160,13 +160,16 @@ export function createRunnerJournalSteps({ trialDir, ownCaseId = null, grantedCa
     entry.deleting += 1;
     entry.pendingDeletion = true;
     const count = ++entry.count;
-    previews.dropPreview(caseId);
     try {
       if (beforeDrain) await beforeDrain();
+      previews.dropPreview(caseId);
       await stopAndDrain([...entry.work], { caseId }, lockWaitMs + 3_000);
     } catch (error) {
       entry.deleting -= 1;
-      if (error?.code === "PRIVATE_CASE_ACCESS_DENIED" && entry.count === count) entry.pendingDeletion = wasPending;
+      if (["PRIVATE_CASE_ACCESS_DENIED", "RUNNER_CASE_EPOCH_CHANGED"].includes(error?.code) && entry.count === count) {
+        entry.pendingDeletion = wasPending;
+        if (error.code === "RUNNER_CASE_EPOCH_CHANGED") entry.count -= 1;
+      }
       throw error;
     }
     let released = false;

@@ -1,3 +1,5 @@
+import { projectRunnerEpoch, turnEpochBinding } from "../runner-trial/epoch-view.mjs";
+import { matchesRunnerReplyBinding } from "../runner-trial/reply-publication.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs/promises";
@@ -521,7 +523,7 @@ export function validatePrivateCaseRecord(value) {
   }
   if (keyCorpusIds.size !== corpusIds.size) throw new ValidationError("Every journal corpus requires exactly one key entry.");
   // The runner trial's plans kept for next time (src/runner-trial/kept-plan.mjs). A case that never kept one has no such field.
-  if (Object.hasOwn(value, "runner_kept_plans")) validateKeptPlans(value.runner_kept_plans, value);
+  if (Object.hasOwn(value, "runner_kept_plans")) validateKeptPlans(value.runner_kept_plans, new Set(value.runtime_turns.map(({ id }) => id)));
   return value;
 }
 
@@ -582,7 +584,7 @@ function assertAppendOnly(previous, next, discardedCorpusId) {
   for (let index = 0; index < previous.runtime_turns.length; index += 1) {
     const before = previous.runtime_turns[index];
     const after = next.runtime_turns[index];
-    for (const field of ["id", "exchange_id", "user_turn_id", "inbound", "created_at", "runner_config"]) {
+    for (const field of ["id", "exchange_id", "user_turn_id", "inbound", "created_at", "runner_config", "journal_reply_binding"]) {
       if (!after || JSON.stringify(before[field]) !== JSON.stringify(after[field])) throw new ValidationError("Private runtime turn identities are immutable.");
     }
     if (after.events.length < before.events.length || before.events.some((event, eventIndex) => JSON.stringify(event) !== JSON.stringify(after.events[eventIndex]))) {
@@ -1257,16 +1259,20 @@ export function createEncryptedPrivateCaseStore({
       });
       return structuredClone(completed);
     },
-    async beginPrivateRuntimeTurn(caseId, { runtimeTurnId, exchangeId, userTurnId, exactText, runnerConfig }) {
+    async beginPrivateRuntimeTurn(caseId, { runtimeTurnId, exchangeId, userTurnId, exactText, runnerConfig, journalReplyBinding }) {
       return mutate(caseId, (record) => {
         const existing = record.runtime_turns.find((entry) => entry.id === runtimeTurnId);
         if (existing) {
+          if (journalReplyBinding && !matchesRunnerReplyBinding(journalReplyBinding, { journal_reply_binding: turnEpochBinding(existing) })) {
+            throw new RuntimeError("This conversation changed: reload.", { code: "RUNNER_CASE_EPOCH_CHANGED" });
+          }
           if (!sameJson([existing.exchange_id, existing.user_turn_id, existing.inbound.exact_text], [exchangeId, userTurnId, exactText])) {
             throw new ValidationError(`Private runtime turn ${runtimeTurnId} conflicts with an existing immutable inbound record.`);
           }
           return null;
         }
-        const unfinished = record.runtime_turns.find((entry) => !isFinishedRuntimeTurn(entry));
+        const unfinished = record.runtime_turns.find((entry) => !isFinishedRuntimeTurn(entry)
+          && (!journalReplyBinding || matchesRunnerReplyBinding(journalReplyBinding, { journal_reply_binding: turnEpochBinding(entry) })));
         if (unfinished) throw new ValidationError(`Private case already has unfinished runtime turn ${unfinished.id}.`, { code: "PRIVATE_RUNTIME_CASE_BUSY" });
         if (record.runtime_turns.some((entry) => entry.exchange_id === exchangeId || entry.user_turn_id === userTurnId)
             || record.raw_transcript.some((entry) => entry.id === userTurnId)) {
@@ -1278,6 +1284,7 @@ export function createEncryptedPrivateCaseStore({
           userTurnId,
           exactText,
           runnerConfig,
+          journalReplyBinding,
           createdAt: now()
         }));
         return record;
@@ -1389,7 +1396,8 @@ export function createEncryptedPrivateCaseStore({
         if (parentCandidateId == null) {
           if (runtimeTurn.state !== "RECEIVED" || runtimeTurn.repair_cycle !== 0) throw new ValidationError("Original runtime candidate requires RECEIVED state.");
           if (typeof producerContextId !== "string" || !producerContextId.trim()) throw new ValidationError("A runtime candidate producer context is required.");
-          const state = validateCaseState(keepStoredRoadmap(caseState, record.case_state));
+          const state = validateCaseState(keepStoredRoadmap(caseState, runtimeTurn.journal_reply_binding
+            ? projectRunnerEpoch(caseId, record, runtimeTurn.journal_reply_binding).case_state : record.case_state));
           if (state.case_id !== caseId) throw new ValidationError("Case state identity mismatch.");
           if (record.raw_transcript.some((entry) => entry.id === runtimeTurn.user_turn_id)) throw new ValidationError("Runtime inbound transcript turn already exists outside its candidate commit.");
           record.raw_transcript.push({
@@ -1795,10 +1803,11 @@ export function createEncryptedPrivateCaseStore({
         const existing = plans.find((plan) => plan.runtime_turn_id === runtimeTurnId);
         if (existing) { stored = structuredClone(existing); return null; }
         if (isFinishedRuntimeTurn(runtimeTurn)) throw keptPlanRefusal("finished_turn");
-        const basis = keepPlanBasis(record, runtimeTurn);
+        const view = projectRunnerEpoch(caseId, record, turnEpochBinding(runtimeTurn));
+        const basis = keepPlanBasis(view, runtimeTurn);
         if (!basis.allowed) throw keptPlanRefusal(basis.reason);
         if (basis.needsConfirmation && !keepPlanYesConfirmed(runtimeTurn)) throw keptPlanRefusal("not_confirmed");
-        const found = keptPlanLinesFound(lines, earlierRepliesInConversation(record, runtimeTurn));
+        const found = keptPlanLinesFound(lines, earlierRepliesInConversation(view, runtimeTurn));
         if (found.length === 0) throw keptPlanRefusal("no_line_found");
         const timestamp = now();
         for (const plan of plans) if (plan.deleted_at == null) markKeptPlanDeleted(plan, "replaced", timestamp);
@@ -1862,7 +1871,8 @@ export function createEncryptedPrivateCaseStore({
         if (record.raw_transcript.some((entry) => entry.id === assistantTurnId)) throw new ValidationError("Runtime assistant turn identifier already exists.");
         const timestamp = now();
         if (caseState != null) {
-          const state = validateCaseState(keepStoredRoadmap(caseState, record.case_state));
+          const state = validateCaseState(keepStoredRoadmap(caseState, runtimeTurn.journal_reply_binding
+            ? projectRunnerEpoch(caseId, record, runtimeTurn.journal_reply_binding).case_state : record.case_state));
           if (state.case_id !== caseId) throw new ValidationError("Case state identity mismatch.");
           record.case_state = state;
         }

@@ -389,10 +389,10 @@ test("the store keeps a plan only by its own rules: the person's ask, the crisis
   assert.deepEqual((await runner.store.load(CASE_ID)).runner_kept_plans.map((entry) => [entry.runtime_turn_id, entry.deletion_reason]), [["runtime:exchange-z", "replaced"], ["runtime:exchange-c", null]], "one plan at a time");
 
   // The record's rules: at most one plan kept at a time, a deleted plan holds no lines, and the list is append-only.
-  const record = await runner.store.load(CASE_ID);
+  const turnIds = new Set((await runner.store.load(CASE_ID)).runtime_turns.map(({ id }) => id));
   const deleted = { ...plan, lines: [], deleted_at: "2026-11-22T00:00:00.000Z", deletion_reason: "deleted_on_page" };
-  assert.throws(() => validateKeptPlans([plan, { ...plan, id: "kept-plan:other" }], record), /listed twice|at most one/iu);
-  assert.throws(() => validateKeptPlans([{ ...deleted, lines: PLAN_LINES }], record), /keeps no lines/u);
+  assert.throws(() => validateKeptPlans([plan, { ...plan, id: "kept-plan:other" }], turnIds), /listed twice|at most one/iu);
+  assert.throws(() => validateKeptPlans([{ ...deleted, lines: PLAN_LINES }], turnIds), /keeps no lines/u);
   assert.throws(() => assertKeptPlansAppendOnly([plan], []), /append-only/u);
   assert.throws(() => assertKeptPlansAppendOnly([plan], [{ ...plan, lines: [PLAN_LINES[0]] }]), /only by its deletion/u);
   assert.throws(() => assertKeptPlansAppendOnly([deleted], [{ ...deleted, deletion_reason: "expired" }]), /immutable/u);
@@ -723,6 +723,9 @@ test("on the page: a new conversation asks Pick up where we left off? when an ea
     Date,
     document,
     state,
+    runnerCases: { current: state.caseId },
+    runnerEpoch: () => 0,
+    runnerBucket: () => ({ epoch: "synthetic-plan-epoch" }),
     $: (selector) => document.querySelector(selector),
     renderTherapy: () => {},
     setBusy: () => {},
@@ -773,7 +776,7 @@ test("on the page: a new conversation asks Pick up where we left off? when an ea
   answerConfirm = true;
   document.querySelector("#runner-delete-kept-plan").click();
   for (let round = 0; round < 10; round += 1) await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.deepEqual(fetched, [["/v1/runner/kept-plan/delete", { caseId: "case-synthetic-page", confirmed: true }]]);
+  assert.deepEqual(fetched, [["/v1/runner/kept-plan/delete", { caseId: "case-synthetic-page", confirmed: true, epoch: "synthetic-plan-epoch" }]]);
   assert.deepEqual([document.querySelector("#runner-kept-plan-status").textContent, hidden("#runner-kept-plan-status")], [KEPT_PLAN_GONE_LINE, false]);
   assert.match(app, /setRunnerKeptPlanStatus\(keptPlanStatusText\(result\.keptPlan\)\)/u, "a turn's answer sets the line");
   assert.match(app, /\.\.\.\(runnerTurn\?\.resume \?\? \{\}\)/u, "the answer goes with the message");

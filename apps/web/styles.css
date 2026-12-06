@@ -164,6 +164,8 @@ footer { color: var(--muted); font-size: .82rem; border-top: 1px solid var(--lin
 .tabs .tab[hidden] { display: none; }
 .runner-log-panel { margin: 1rem 0; padding: 1rem; border: 1px solid var(--line); border-radius: .5rem; }
 .runner-log-panel[hidden] { display: none; }
+#runner-history { margin: .5rem 0; }
+.runner-history-answers { max-height: 30vh; overflow-y: auto; }
 .runner-log-panel details { padding: .6rem 0; border-top: 1px solid var(--line); }
 .runner-log-panel summary { cursor: pointer; font-variant-numeric: tabular-nums; }
 .runner-log-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85rem; }

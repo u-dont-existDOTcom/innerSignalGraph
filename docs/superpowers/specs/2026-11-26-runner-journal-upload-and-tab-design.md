@@ -993,24 +993,25 @@ on 1 December 2026 (i93 2a).
   syncing the directory and verifying the new file share another checked lock hold. Runner startup takes the private vault's
   writer lock and removes leftover journal-object temporary envelopes, including from withdrawn and deleted cases, without
   opening their contents. An accepted Cancel stops the upload at its next protected action.
-- While consent is withdrawn, a case that has read its journal is paused. Reload and reconcile return no turns, even when
-  previous answers were published. The page says “This person's conversations are paused: their consent for the journal was
-  withdrawn.” A case that has never read its journal continues as in section 4.3.
-- After reconfirmation, the runner starts from the new consent. It discards readings, assessments, confirmations, provisionals,
-  and unpublished final answers from an older consent revision or Delete generation. They supply no words to the page or
-  a model, and an old assessment is never merged into case state. A kept plan needs a fresh Yes. Previously published final
-  answers are visible as history after reconfirmation, and stay out of new model packets when they are from an older consent.
-- Older safety readings can still impose a restriction. A crisis level can keep the journal out, and possible under-18 status or
-  an unsafe home can keep a plan out. A protective hold still applies, and an old reassessment cannot clear it. The checks for
-  a first crisis reply and an emergency number shown before use publication records. A stale provisional does not count.
-- The runner marks publication when the JSON response or final NDJSON line reaches Node's HTTP `finish` event after
-  `res.end()`. A connection that closes before finish does not mark publication. A failed marker write leaves the answer
-  unpublished on reload. The page can retry with current consent, the same Delete generation and the original evidence still
-  authorized. A delivery saved by an older build with no marker field counts as published.
-- HTTP `finish` means the response was handed to the operating system. The browser may never receive it. A marked answer
-  can therefore be shown after reconfirmation even if the browser missed the original. During withdrawal the transcript is
-  always withheld. An already-started response can finish arriving, and a local worker already handed a packet can continue
-  processing it.
+- Withdrawal pauses the case. The page clears its saved conversation, resume choice and drafts, disables Send and the input,
+  and keeps the paused notice visible. Switching cases waits for reconcile before showing conversation content.
+- A consent revision and Delete generation define an epoch. After reconfirmation, the first message starts a new conversation.
+  The runner's epoch view gives model and runtime readers only current turns, plans and evidence. A plan can be kept again
+  under the new consent. Earlier published final answers appear in read-only page history and never enter a model packet.
+- The epoch view carries the strictest crisis and checker levels, flags for a possible minor, an unsafe home, danger to the
+  person or danger to others, the strongest protective gate, and any human-review requirement. These values carry no text
+  or identifiers. An old assessment cannot clear a restriction. A current reassessment can clear a gate under the existing
+  rules, including the human-review requirement when it applies.
+- Case responses carry an opaque epoch token. A message, resume choice, explicit reply retry or Add journal request for an old
+  epoch receives the fixed reload response before it acts. The fixed emergency line can be sent live regardless of journal
+  consent. Reconcile releases model-written provisional text only with its original epoch and the same live gate as a final reply.
+- The server waits up to ten seconds for the JSON response or final NDJSON line to finish. On timeout it destroys the connection,
+  leaves the answer unpublished and releases the trial-folder lock so a waiting withdrawal or Delete can proceed. The page can
+  retry with the current token when the original evidence still holds.
+- HTTP `finish` means the operating system took the full response. The browser might never receive it. The marker is renamed
+  and then its directory is synced. If the sync fails after rename, the answer counts as published because the operating
+  system already took the response in full. During withdrawal the transcript and history remain hidden. A delivery with no
+  marker field is a published record in main's format. No intermediate version of this branch ran with client cases.
 - With the trial on, shutdown waits up to 15 seconds for its work and folder-lock barriers and for active HTTP requests on both
   listeners, including supervisor submissions. An incomplete shutdown exits nonzero. With the trial off, the listeners wait for
   active HTTP requests to finish without the runner deadline.
@@ -1028,8 +1029,8 @@ on 1 December 2026 (i93 2a).
 ### Pre-existing paths tracked in follow-up `p-turn-details-consent`
 
 - The supervisor draft route can send earlier journal wording to a model while journal consent is withdrawn.
-- Turn Details and generic case state can show stored journal wording after withdrawal.
-- Generic case-state and Run log reads, and the in-session journal append, run without the runner's consent and pending-Delete fences.
+- The generic case-state route can show stored journal wording after withdrawal.
+- Generic case-state reads and the in-session journal append run without the runner's consent and pending-Delete fences.
 - Terminal `--copy-key` can create or display a public recipient key without checking standing journal consent.
 
 ### Stage 3 and related later work

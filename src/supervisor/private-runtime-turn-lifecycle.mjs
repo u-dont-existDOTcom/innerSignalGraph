@@ -170,6 +170,13 @@ export function validatePrivateRuntimeTurn(value) {
   }
   if (derivedState !== value.state) throw new ValidationError("Private runtime turn state does not match its transition ledger.");
   if (!["RECEIVED", "UNANSWERED"].includes(value.state) && value.current_candidate_id == null) throw new ValidationError("Private runtime turn current candidate is required after RECEIVED.");
+  if (value.journal_reply_binding != null) {
+    const binding = value.journal_reply_binding;
+    if (typeof binding.revision !== "string" || binding.revision.length > 300
+        || (binding.generation !== null && typeof binding.generation !== "string")) {
+      throw new ValidationError("Private runtime turn epoch binding is invalid.");
+    }
+  }
   if (value.runner_reading != null) validateRunnerReading(value.runner_reading);
   if (Object.hasOwn(value, "runner_config")) validateRunnerConfig(value.runner_config);
   if (value.provisional != null) validateProvisional(value.provisional);
@@ -305,7 +312,7 @@ export function createRunnerClosure({ kind, reasonCode, assistantTurnId, closedA
   return validateClosure({ kind, reason_code: reasonCode, exact_text: exactText, sha256: sha256ExactText(exactText), assistant_turn_id: assistantTurnId, closed_at: closedAt });
 }
 
-export function createPrivateRuntimeTurn({ id, exchangeId, userTurnId, exactText, createdAt, runnerConfig }) {
+export function createPrivateRuntimeTurn({ id, exchangeId, userTurnId, exactText, createdAt, runnerConfig, journalReplyBinding }) {
   if (typeof exactText !== "string" || exactText.length === 0) throw new ValidationError("Private runtime inbound exact text is required.");
   const value = {
     schema_version: 1,
@@ -326,6 +333,7 @@ export function createPrivateRuntimeTurn({ id, exchangeId, userTurnId, exactText
     created_at: createdAt,
     updated_at: createdAt,
     ...(runnerConfig ? { runner_config: structuredClone(runnerConfig) } : {}),
+    ...(journalReplyBinding ? { journal_reply_binding: structuredClone(journalReplyBinding) } : {}),
     events: [{
       id: `${id}:received`,
       sequence: 1,

@@ -969,11 +969,13 @@ async function reconcilingPage(base, initialState) {
       return fetch(`${base}${url}`, { ...init, headers: { ...init.headers, origin: base } });
     },
     saveState: () => {},
-    renderTherapy: () => {}
+    renderTherapy: () => {},
+    renderRunnerHistory: () => {},
+    syncRunnerComposer: () => {}
   });
   const buckets = app.slice(app.indexOf("const runnerCases = {"), app.indexOf("let healthChecked"));
   assert.ok(buckets.includes("function runnerBucket("), "the page keeps a bucket per case");
-  const reconcileRunnerCase = vm.runInContext(`${block}\n${buckets}\n${app.slice(start, end)}\n;reconcileRunnerCase`, context);
+  const reconcileRunnerCase = vm.runInContext(`${block}\n${buckets}\n${app.slice(start, end)}\n;Object.assign(runnerBucket(state.caseId), { ready: true, inFlight: runnerTrial.inFlight }); reconcileRunnerCase`, context);
   return { state, requests, runnerTrial, reconcileRunnerCase };
 }
 
@@ -1122,7 +1124,7 @@ test("after a failed stream, the next turn shown whole moves the cursor only onc
   assert.match(app, /const inFlight = runnerTrial\.inFlight;/u);
   assert.match(app, /inFlight\.add\(exchangeId\);/u);
   assert.match(app, /inFlight\.delete\(exchangeId\);/u);
-  assert.match(app, /state\.runnerShownThrough = showRunnerTurns\(state\.therapy, payload\.turns, state\.runnerShownThrough, runnerTrial\.inFlight\);/u);
+  assert.match(app, /bucket\.runnerShownThrough = showRunnerTurns\(transcript, payload\.turns, cursor, bucket\.inFlight\);/u);
 });
 
 test("Delete this case removes the case through the route, and the next message starts an empty case", async (t) => {
@@ -1304,7 +1306,7 @@ test("with the trial on, the badge shows who reads, writes and checks, from /hea
 // The page's health check and its case choice (checkHealth, loadRunnerCases, chooseRunnerCase and the case buckets), run in the
 // page's own markup with the runner-trial block, the page's empty state and its turn (beginRunnerTurn and the message form), and
 // the rest of the page stood in for: what it shows on its badge, which case it takes, and where each case's answers go.
-async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingRestart: 0 }, initial = {}, holdStates = false }) {
+async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingRestart: 0 }, initial = {}, holdStates = false, reconcile = ({ caseId }) => ({ caseId, turns: [] }) }) {
   const { html, app } = await pageSource();
   const dom = new JSDOM(html, { url: "http://127.0.0.1/" });
   t.after(() => dom.window.close());
@@ -1328,19 +1330,23 @@ async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingR
     state: {},
     $: (selector) => document.querySelector(selector),
     fetch: async (url, init) => {
+      if (url === "/v1/runner/reconcile") {
+        calls.push(["reconcile", context.state.caseId, JSON.stringify(context.state.settings), context.state.therapy.length]);
+        const payload = await reconcile(JSON.parse(init.body));
+        return { ok: !payload.code, json: async () => structuredClone(payload) };
+      }
       calls.push(["fetch", url]);
       // A deletion's answer is held until the test lets it go.
-      if (url === "/v1/case/delete") return new Promise((resolve) => { deletions.push({ caseId: JSON.parse(init.body).caseId, answer: () => resolve({ ok: true, json: async () => ({ deleted: true, handoffsKept: 0 }) }) }); });
+      if (url === "/v1/case/delete") return new Promise((resolve) => { deletions.push({ ...JSON.parse(init.body), answer: () => resolve({ ok: true, json: async () => ({ deleted: true, handoffsKept: 0 }) }) }); });
       return { ok: true, json: async () => structuredClone(url === "/health" ? health : url === "/v1/runner/clients" ? view : {}) };
     },
     prompt: () => "DELETE",
     speechPlayback: { stop: () => {} },
     syncSpeechPlaybackControls: () => {},
     applyRunnerTrial: (on) => { context.runnerTrial.on = on; document.querySelector("#runner-client-choice").hidden = !on; },
-    applyRunnerKeptPlan: () => {},
+    applyRunnerKeptPlan: (on) => { context.runnerTrial.keptPlanOn = on; },
     applyRunnerFeedbackLink: () => {},
     applyRunnerLauncher: () => {},
-    reconcileRunnerCase: async () => { calls.push(["reconcile", context.state.caseId, JSON.stringify(context.state.settings), context.state.therapy.length]); },
     supervisorPanel: { clear: () => calls.push(["supervisorPanel.clear"]) },
     saveState: () => calls.push(["saveState", context.state.caseId]),
     renderTherapy: () => {},
@@ -1352,9 +1358,7 @@ async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingR
     },
     renderCaseState: () => {},
     renderHandoffStatus: () => {},
-    syncRunnerResume: () => {},
     syncRunnerNewConversation: () => {},
-    showRunnerResume: () => {},
     setRunnerKeptPlanStatus: () => {},
     hideRunnerDetails: () => {},
     setBusy: () => {},
@@ -1370,7 +1374,7 @@ async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingR
     confirm: (words) => { asked.push(["confirm", words]); return answerConfirm; },
     postJson: async () => { throw new Error("the trial posts through its stream"); },
     // The turn's answer is held until the test lets it go, with the turn's live events in between.
-    postRunnerTurn: (body, turn) => new Promise((resolve) => { posted.push({ body, turn, resolve }); })
+    postRunnerTurn: (body, turn) => new Promise((resolve, reject) => { posted.push({ body, turn, resolve, reject }); })
   });
   const runnerState = between("// `keptPlanOn`: the plan kept for next time is on", "let healthChecked").replace("const runnerTrial", "var runnerTrial");
   vm.runInContext([
@@ -1378,9 +1382,13 @@ async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingR
     between("// runner-people:start", "// runner-people:end"),
     runnerState,
     between("function emptyPageState()", "function loadState()"),
-    between("// One trial turn on the page", "async function postRunnerTurn"),
+    between("function syncRunnerResume()", "function setRunnerKeptPlanStatus"),
+    between("async function reconcileRunnerCase()", "async function postRunnerTurn"),
+    between("function runnerLine(", "function emptyPageState()"),
+    between("function renderRunnerHistory(", "function renderTherapy()"),
     between("// The menu of cases (design, point 3)", "for (const button of $$(\".tab\"))"),
     between('$("#therapy-form").addEventListener("submit"', "let runnerLogRequest"),
+    between('// "Pick up where we left off?": the answer', '// "Delete the kept plan" (design, section 9): after'),
     between("function clearDeletedCase()", '$("#clear-therapy").addEventListener')
   ].join("\n"), context);
   Object.assign(context.state, vm.runInContext("emptyPageState()", context), initial);
@@ -1532,6 +1540,88 @@ test("switching keeps what was typed with its case and empties the case's forms;
   assert.deepEqual(JSON.parse(JSON.stringify(page.context.state.therapy)), [], "client B's deleted conversation is gone from the page too");
 });
 
+test("a switched-to case stays blank until reconcile and stays disabled while paused", async (t) => {
+  let paused = false;
+  const held = Promise.withResolvers();
+  const notice = "This person's conversations are paused: their consent for the journal was withdrawn.";
+  const reply = { exchangeId: "exchange-before-pause", userMessage: "Synthetic old message.", answer: "Synthetic old reply." };
+  const page = await casePickingPage(t, { health: pickingHealth(), view: pickingView, reconcile: async ({ caseId }) => {
+    if (caseId !== PICKED_CLIENT_A) return { caseId, epoch: "case-b", turns: [] };
+    if (!paused) return { caseId, epoch: "before-pause", turns: [reply] };
+    await held.promise;
+    return { caseId, epoch: "withdrawn", turns: [], notice };
+  } });
+  const { document } = page;
+  const message = document.querySelector("#therapy-message");
+  const send = document.querySelector("#therapy-send");
+  await page.choose(PICKED_CLIENT_A);
+  assert.equal(page.context.state.therapy.at(-1).content, reply.answer);
+  message.value = "Synthetic unfinished draft.";
+  await page.choose(PICKED_CLIENT_B);
+  paused = true;
+  const selecting = page.choose(PICKED_CLIENT_A);
+  assert.equal(page.context.state.therapy.length, 0, "cached turns stay off the page while reconcile is pending");
+  assert.equal(message.value, "", "the draft waits too");
+  assert.equal(send.disabled, true);
+  held.resolve();
+  await selecting;
+  assert.equal(page.context.state.therapy.length, 0);
+  assert.equal(document.querySelector("#runner-progress").textContent, notice);
+  assert.equal(document.querySelector("#runner-progress").hidden, false);
+  assert.equal(message.disabled, true, "paused cases cannot type");
+  assert.equal(send.disabled, true, "paused cases cannot send");
+  await page.send("A synthetic programmatic submit.");
+  assert.equal(page.posted.length, 0, "submitting the form directly also does nothing");
+  document.querySelector("#runner-delete-case").click();
+  assert.equal(page.deletions[0].epoch, "withdrawn", "Delete carries the paused epoch");
+  paused = false;
+  page.deletions[0].answer();
+});
+
+test("a new epoch discards a cached Yes and draft, and keeps published history out of the message view", async (t) => {
+  let currentEpoch = "before";
+  const page = await casePickingPage(t, { health: pickingHealth({ runnerKeptPlan: "on" }), view: pickingView, reconcile: ({ caseId }) => {
+    if (caseId !== PICKED_CLIENT_A) return { caseId, epoch: "case-b", turns: [] };
+    return { caseId, epoch: currentEpoch, turns: [],
+      resume: { hasConversation: currentEpoch === "before", nextStartsNewConversation: currentEpoch === "before" },
+      ...(currentEpoch === "after" ? { history: [{ exchangeId: "earlier", answer: "Earlier published answer." }] } : {}) };
+  } });
+  const { document } = page;
+  await page.choose(PICKED_CLIENT_A);
+  assert.equal(document.querySelector("#runner-resume").hidden, false);
+  document.querySelector("#runner-resume-yes").click();
+  assert.equal(document.querySelector("#runner-resume-yes").getAttribute("aria-pressed"), "true");
+  document.querySelector("#therapy-message").value = "Synthetic stale draft.";
+  await page.choose(PICKED_CLIENT_B);
+  currentEpoch = "after";
+  await page.choose(PICKED_CLIENT_A);
+  assert.equal(document.querySelector("#runner-resume").hidden, true);
+  assert.equal(document.querySelector("#runner-resume-yes").getAttribute("aria-pressed"), "false");
+  assert.equal(document.querySelector("#therapy-message").value, "");
+  assert.equal(document.querySelector("#runner-history-answers").textContent, "Earlier published answer.");
+  assert.equal(page.context.state.therapy.length, 0, "display history is outside the conversation");
+  await page.send("A synthetic fresh message.");
+  assert.equal(page.posted[0].body.epoch, "after");
+  assert.equal(Object.hasOwn(page.posted[0].body, "resumeConfirmed"), false);
+  page.posted[0].resolve({ answer: "A synthetic new reply." });
+});
+
+test("a reconcile retry carries the epoch from the read that offered it", async (t) => {
+  const requests = [];
+  const page = await casePickingPage(t, { health: pickingHealth(), view: pickingView, reconcile: (body) => {
+    requests.push(body);
+    const pending = { exchangeId: "pending", userMessage: "Synthetic question.", answer: null };
+    return { caseId: body.caseId, epoch: "offered-epoch", retryUnpublished: !body.retryUnpublished,
+      turns: [{ ...pending, answer: body.retryUnpublished ? "Synthetic retried answer." : null }] };
+  } });
+  await page.choose(PICKED_CLIENT_A);
+  assert.deepEqual(requests, [
+    { caseId: PICKED_CLIENT_A, conversation: "current" },
+    { caseId: PICKED_CLIENT_A, conversation: "current", retryUnpublished: true, epoch: "offered-epoch" }
+  ]);
+  assert.equal(page.context.state.therapy.at(-1).content, "Synthetic retried answer.");
+});
+
 test("with the trial on, the page hides the usual app's pipeline sentences and its reasoning-depth menu, and keeps \"not emergency care\"", async (t) => {
   const { html, app } = await pageSource();
   const css = await fs.readFile(path.join(repositoryRoot, "apps/web/styles.css"), "utf8");
@@ -1640,7 +1730,9 @@ test("after Delete this case the page holds nothing of the case: not in its stat
     runnerChoiceFor: (caseId) => ({ caseId, kind: "own", number: null, label: null }),
     keepRunnerBucket: spy("keepRunnerBucket"),
     runnerCases: { buckets: new Map(), epochs: new Map() },
-    runnerEpoch: () => 0,
+    runnerBucket: () => ({}),
+    forgetRunnerCase: () => {},
+    reconcileRunnerCase: async () => {},
     // The plan kept for next time: the page's question and its kept-plan line are cleared with the case.
     showRunnerResume: spy("showRunnerResume"),
     setRunnerKeptPlanStatus: spy("setRunnerKeptPlanStatus"),

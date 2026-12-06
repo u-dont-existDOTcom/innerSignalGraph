@@ -181,17 +181,24 @@ function send(res, status, payload) {
 }
 
 
+const RUNNER_RESPONSE_FINISH_TIMEOUT_MS = 10_000;
+
 // The runner records publication only when Node finishes handing off the response.
 function finishRunnerResponse(res, payload) {
   if (res.destroyed || res.writableEnded) return Promise.resolve(false);
   return new Promise((resolve) => {
     const settle = (finished) => {
+      clearTimeout(deadline);
       res.off("finish", finishedResponse);
       res.off("close", closedResponse);
       resolve(finished);
     };
     const finishedResponse = () => settle(true);
     const closedResponse = () => settle(false);
+    const deadline = setTimeout(() => {
+      settle(false);
+      res.destroy();
+    }, RUNNER_RESPONSE_FINISH_TIMEOUT_MS);
     res.once("finish", finishedResponse);
     res.once("close", closedResponse);
     try { res.end(payload); }
@@ -283,6 +290,7 @@ const RUNNER_STATUS = Object.freeze({
   RUNNER_CLIENT_LABEL_TAKEN: 409,
   RUNNER_CONSENT_WORDS_OUTDATED: 409,
   RUNNER_CONSENT_CHANGED: 409,
+  RUNNER_CASE_EPOCH_CHANGED: 409,
   RUNNER_TAB_CONSENT_NEEDS_JOURNAL: 409,
   JOURNAL_GATE_CLOSED: 409
 });
@@ -386,6 +394,7 @@ function therapyAnswer(result, { runnerTrial = false, keptPlan = false } = {}) {
     },
     ...(result.closing ? { closing: { kind: result.closing.kind, reason_code: result.closing.reason_code } } : {}),
     ...(runnerTrial ? {
+      ...(result.epoch ? { epoch: result.epoch } : {}),
       provisional: typeof result.runtimeTurn?.provisional?.exact_text === "string" ? result.runtimeTurn.provisional.exact_text : null,
       emergencyLineShown: Boolean(result.runtimeTurn?.emergency_line_shown_at)
     } : {}),
@@ -401,7 +410,7 @@ const acceptsNdjson = (req) => /(?:^|,)\s*application\/x-ndjson\s*(?:[;,]|$)/iu.
 // request is authorized for its case first, with the check the turn itself makes (`authorize`): a request the turn would refuse
 // gets that refusal as its answer (thrown before anything is written) and never listens, so it hears no line of another
 // request's turn of the same case and turn id.
-async function streamRunnerTurn(res, { events, caseId, runtimeTurnId, authorize, run, keptPlan = false }) {
+async function streamRunnerTurn(res, { events, caseId, runtimeTurnId, authorize, run, keptPlan = false, deferredSubscription = false }) {
   await authorize();
   res.writeHead(200, securityHeaders({ "content-type": "application/x-ndjson" }));
   const write = (line) => {
@@ -411,17 +420,21 @@ async function streamRunnerTurn(res, { events, caseId, runtimeTurnId, authorize,
       return true;
     } catch { return false; } // A page that went away never stops the turn.
   };
-  const unsubscribe = events.subscribe(caseId, runtimeTurnId, (event) => {
-    const line = runnerEventLine(event);
-    if (line) write(line);
-  });
+  let unsubscribe = () => {};
+  const subscribe = () => {
+    unsubscribe = events.subscribe(caseId, runtimeTurnId, (event) => {
+      const line = runnerEventLine(event);
+      if (line) write(line);
+    });
+  };
+  if (!deferredSubscription) subscribe();
   let finalStarted = false;
   try {
     await run((result) => {
       const line = { type: "final", ...therapyAnswer(result, { runnerTrial: true, keptPlan }) };
       finalStarted = true;
       return finishRunnerResponse(res, `${JSON.stringify(line)}\n`);
-    });
+    }, deferredSubscription ? subscribe : undefined);
   } catch (error) {
     if (!finalStarted) {
       const { body } = failureResponse(error);
@@ -684,14 +697,16 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
             // The trial starts a new conversation only on exactly true (the page's "New conversation" button). With the kept plan on, the
             // answer to "Pick up where we left off?" is a Yes only on exactly true too.
             userInput: runnerEvents ? { ...input, newConversation: input.newConversation === true, ...(runnerKeptPlan ? { resumeConfirmed: input.resumeConfirmed === true } : {}) } : input,
-            authContext
+            authContext,
+            epoch: input.epoch,
+            requireEpoch: Boolean(automaticPrivateTherapy.caseEpoch)
           };
-          const run = async (publish) => runnerEvents && typeof automaticPrivateTherapy.runForPage === "function"
-            ? automaticPrivateTherapy.runForPage(turn, publish)
+          const run = async (publish, onAdmitted) => runnerEvents && typeof automaticPrivateTherapy.runForPage === "function"
+            ? automaticPrivateTherapy.runForPage({ ...turn, onAdmitted }, publish)
             : publish(await automaticPrivateTherapy.run(turn));
           if (runnerEvents && acceptsNdjson(req)) {
             const authorize = () => automaticPrivateTherapy.authorizeTurn({ caseId, authContext });
-            return await streamRunnerTurn(res, { events: runnerEvents, caseId, runtimeTurnId, authorize, run, keptPlan: runnerKeptPlan });
+            return await streamRunnerTurn(res, { events: runnerEvents, caseId, runtimeTurnId, authorize, run, keptPlan: runnerKeptPlan, deferredSubscription: Boolean(automaticPrivateTherapy.caseEpoch) });
           }
           const answer = (result) => therapyAnswer(result, { runnerTrial: Boolean(runnerEvents), keptPlan: runnerKeptPlan });
           if (runnerEvents && automaticPrivateTherapy.tracksPagePublication?.(caseId)) {
@@ -839,6 +854,7 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           };
           try {
             await steps.preview({ caseId, kind, uploadId: req.headers["x-runner-journal-upload"], signal: request.signal, publish,
+              requireEpoch: Boolean(automaticPrivateTherapy.caseEpoch), epoch: req.headers["x-runner-epoch"],
               readBytes: (signal) => readRunnerBytes(req, res, JOURNAL_UPLOAD_LIMIT, signal) });
           } catch (error) {
             cleanup();
@@ -862,7 +878,8 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
         }
         if (url.pathname === "/v1/runner/journal/copy-key") return send(res, 200, await steps.copyKey({ caseId }));
         const recorded = await steps.recordConsent({ caseId, action: input.action, parts: input.parts, words: input.words ?? null, revision: input.revision ?? null });
-        return send(res, 200, { caseId, changed: recorded.changed });
+        const epoch = (await automaticPrivateTherapy.caseEpoch?.(caseId))?.epoch;
+        return send(res, 200, { caseId, changed: recorded.changed, ...(epoch ? { epoch } : {}) });
       }
       // The runner trial page's own routes (docs/superpowers/specs/2026-11-21-runner-trial-design.md, sections 6, 8 and 9): its
       // reconcile when it loads, "Delete this case" and, with the kept plan on, "Delete the kept plan". Only with the trial on (the
@@ -907,6 +924,11 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           if (url.searchParams.getAll("caseId").length !== 1 || url.searchParams.getAll("turn").length !== 1 || !/^[1-9][0-9]{0,15}$/u.test(value ?? "") || !Number.isSafeInteger(Number(value))) return unavailable();
           let details;
           try {
+            if (automaticPrivateTherapy.caseEpoch && typeof automaticPrivateTherapy.turnDetails === "function") {
+              return await runnerJsonResponse(res, (publish) => automaticPrivateTherapy.turnDetails(
+                { caseId, turn: Number(value), authContext }, (payload) => payload ? publish(payload) : unavailable()
+              ));
+            }
             details = typeof automaticPrivateTherapy.turnDetails === "function"
               ? await automaticPrivateTherapy.turnDetails({ caseId, turn: Number(value), authContext })
               : runnerTurnDetailsFromRecord(await (typeof privateCaseSource?.loadPrivateRuntimeCase === "function" ? privateCaseSource.loadPrivateRuntimeCase(caseId, authContext) : privateCaseSource?.load(caseId)), Number(value));
@@ -914,6 +936,9 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           return details ? send(res, 200, details) : unavailable();
         }
         if (url.pathname === "/v1/runner/log") {
+          if (automaticPrivateTherapy.caseEpoch && typeof automaticPrivateTherapy.runLog === "function") {
+            return await runnerJsonResponse(res, (publish) => automaticPrivateTherapy.runLog({ caseId, authContext }, publish));
+          }
           const log = typeof automaticPrivateTherapy.runLog === "function"
             ? await automaticPrivateTherapy.runLog({ caseId, authContext })
             : runnerLogFromRecord(await loadPrivateRecord(caseId, authContext));
@@ -924,11 +949,13 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           // shows its earlier turns asks for those after the last one it shows.
           const currentConversation = input.conversation === "current";
           const afterExchangeId = currentConversation || input.afterExchangeId == null ? null : safeEntryId(input.afterExchangeId, null);
-          const options = { caseId, afterExchangeId, currentConversation, retryUnpublished: !currentConversation || input.retryUnpublished === true, authContext };
+          const options = { caseId, afterExchangeId, currentConversation, retryUnpublished: input.retryUnpublished === true, epoch: input.epoch, requireEpoch: input.retryUnpublished === true, authContext };
           // With the kept plan on, whether to ask "Pick up where we left off?": the case has a conversation and the next message opens
           // a new one. Nothing in it says whether a plan is kept.
-          const payload = ({ turns, resume, notice, retryUnpublished, durableCaseState, caseStateDiff }) => ({
+          const payload = ({ turns, resume, notice, retryUnpublished, durableCaseState, caseStateDiff, history, epoch }) => ({
             caseId, turns,
+            ...(epoch ? { epoch } : {}),
+            ...(history?.length ? { history } : {}),
             ...(notice ? { notice } : {}),
             ...(retryUnpublished ? { retryUnpublished: true } : {}),
             ...(resume ? { resume: { hasConversation: resume.hasConversation === true, nextStartsNewConversation: resume.nextStartsNewConversation === true } } : {}),
@@ -953,15 +980,19 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           // The page's "Delete the kept plan", after the person confirmed its plain words. The answer is the same whether or not a
           // plan was kept: none remains.
           if (input.confirmed !== true) return send(res, 400, { error: "Confirm to delete the kept plan.", code: "VALIDATION_ERROR" });
-          await automaticPrivateTherapy.deleteKeptPlan({ caseId, authContext });
-          return send(res, 200, { caseId, keptPlanRemains: false });
+          await automaticPrivateTherapy.deleteKeptPlan({ caseId, authContext, epoch: input.epoch, requireEpoch: Boolean(automaticPrivateTherapy.caseEpoch) });
+          return send(res, 200, { caseId, ...(input.epoch ? { epoch: input.epoch } : {}), keptPlanRemains: false });
         }
         if (input.confirmation !== "DELETE") return send(res, 400, { error: "Type DELETE to delete this case.", code: "VALIDATION_ERROR" });
-        const deleted = await automaticPrivateTherapy.deleteCase({ caseId, authContext });
+        const deleted = await automaticPrivateTherapy.deleteCase({ caseId, authContext, epoch: input.epoch });
         // The case is gone from the vault; what couldn't be cleared besides is named by fixed codes, and deleting again clears it.
         const cleanupLeft = Array.isArray(deleted.cleanup_left) ? deleted.cleanup_left.filter((code) => /^[A-Z_]{1,40}$/u.test(code)) : [];
+        const epoch = (await automaticPrivateTherapy.caseEpoch?.(caseId)?.catch((error) => {
+          if (error?.code !== "RUNNER_JOURNAL_CASE_DELETING") throw error;
+        }))?.epoch;
         return send(res, 200, {
           caseId,
+          ...(epoch ? { epoch } : {}),
           deleted: true,
           caseFileRemoved: deleted.case_file_removed === true,
           handoffsRemoved: deleted.handoffs_removed ?? 0,

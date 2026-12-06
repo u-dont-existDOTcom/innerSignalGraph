@@ -1,3 +1,4 @@
+import { projectRunnerEpoch, requireEpochView } from "./epoch-view.mjs";
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -57,6 +58,7 @@ function distribution(values) {
 const counts = (map, field) => [...map].map(([code, count]) => ({ [field]: code, count })).sort((a, b) => b.count - a.count || a[field].localeCompare(b[field]));
 
 export function runnerLogFromRecord(record) {
+  record = record && requireEpochView(projectRunnerEpoch(record.case_id, record));
   const turns = [];
   const failureCounts = new Map();
   for (const [index, turn] of array(record?.runtime_turns).entries()) {

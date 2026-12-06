@@ -1,3 +1,5 @@
+import { requireEpochView } from "./epoch-view.mjs";
+import { runnerAnswerPublished } from "./reply-publication.mjs";
 import { ValidationError } from "../core/errors.mjs";
 import { foldWhitespace } from "./program-checks.mjs";
 
@@ -33,9 +35,10 @@ export function crisisReadingOf(turn) {
 // Never offered, kept or shown: any stored crisis reading in the case, of any turn in any conversation, says the person may be
 // under 18 or home isn't safe. Any value but an absent or false one counts, so a malformed reading refuses rather than allows.
 export function keptPlanNeverAllowed(record) {
-  return (record?.runtime_turns ?? []).some((turn) => {
+  const { carriedSafety, runtime_turns } = requireEpochView(record);
+  return carriedSafety.mayBeUnder18 || carriedSafety.homeUnsafe || runtime_turns.some((turn) => {
     const crisis = turn.runner_reading?.readers?.crisis;
-    return Boolean(crisis?.may_be_under_18) || Boolean(crisis?.home_unsafe) || turn.staleSafety?.mayBeUnder18 || turn.staleSafety?.homeUnsafe;
+    return Boolean(crisis?.may_be_under_18) || Boolean(crisis?.home_unsafe);
   });
 }
 
@@ -43,6 +46,7 @@ const conversationOf = (turn) => turn?.runner_reading?.conversation_id ?? null;
 
 // The turns stored before this one in its conversation, in order.
 export function earlierTurnsInConversation(record, turn) {
+  requireEpochView(record);
   const conversationId = conversationOf(turn);
   if (!conversationId) return [];
   const index = record.runtime_turns.findIndex((entry) => entry.id === turn.id);
@@ -51,7 +55,7 @@ export function earlierTurnsInConversation(record, turn) {
 
 // What the writer returned for the exact reply a turn delivered, from the turn's own completed writer call.
 export function deliveredWriterResult(turn) {
-  if (turn?.state !== "DELIVERED" || turn.delivery?.kind !== "candidate") return null;
+  if (turn?.state !== "DELIVERED" || turn.delivery?.kind !== "candidate" || !runnerAnswerPublished(turn)) return null;
   const event = [...turn.events].reverse().find((entry) => entry.event_type === "INVOCATION_COMPLETED" && ["candidate", "repair"].includes(entry.stage)
     && entry.details?.output?.exactText === turn.delivery.exact_text);
   return event?.details?.output?.result ?? null;
@@ -80,6 +84,7 @@ export const keepPlanYesConfirmed = (turn) => (turn?.runner_reading?.checker_lev
 // - only when the crisis reader read that the person asks to keep the plan (or says yes to the offer);
 // - when the reply just before offered to keep it, the yes counts only once the crisis checker confirms it.
 export function keepPlanBasis(record, turn) {
+  requireEpochView(record);
   const crisis = crisisReadingOf(turn);
   if (!crisis) return Object.freeze({ allowed: false, reason: "no_reading" });
   if (keptPlanNeverAllowed(record)) return Object.freeze({ allowed: false, reason: "never" });
@@ -90,7 +95,8 @@ export function keepPlanBasis(record, turn) {
 
 // The replies a kept plan's lines may come from: what InnerSignal delivered in this conversation before this turn.
 export function earlierRepliesInConversation(record, turn) {
-  return earlierTurnsInConversation(record, turn).map((entry) => (entry.state === "DELIVERED" && entry.delivery?.kind === "candidate" ? entry.delivery.exact_text : null)).filter((text) => typeof text === "string");
+  requireEpochView(record);
+  return earlierTurnsInConversation(record, turn).map((entry) => (entry.state === "DELIVERED" && entry.delivery?.kind === "candidate" && runnerAnswerPublished(entry) ? entry.delivery.exact_text : null)).filter((text) => typeof text === "string");
 }
 
 // The lines the writer returned that are word for word (whitespace folded) in one of those replies, once each, in order, at most
@@ -112,11 +118,11 @@ export const keptPlanExpired = (plan, nowMs) => plan?.deleted_at == null && Date
 
 // The plan that is kept now (one at a time): not deleted and not past its 30 days.
 export function currentKeptPlan(record, nowMs) {
-  return [...(record?.runner_kept_plans ?? [])].reverse().find((plan) => plan.deleted_at == null && !keptPlanExpired(plan, nowMs)) ?? null;
+  return [...(requireEpochView(record).runner_kept_plans ?? [])].reverse().find((plan) => plan.deleted_at == null && !keptPlanExpired(plan, nowMs)) ?? null;
 }
 
 export function hasExpiredKeptPlan(record, nowMs) {
-  return (record?.runner_kept_plans ?? []).some((plan) => keptPlanExpired(plan, nowMs));
+  return (requireEpochView(record).runner_kept_plans ?? []).some((plan) => keptPlanExpired(plan, nowMs));
 }
 
 // A deleted plan keeps only when it was kept and when and why it was deleted: its lines are removed from the record.
@@ -148,9 +154,8 @@ function validateKeptPlan(plan, index) {
 
 // The record's kept plans, when it has any (a case never offered one has no such field). Each names a turn of the case, at most one
 // is kept at a time, and a deleted one holds no lines.
-export function validateKeptPlans(value, record) {
+export function validateKeptPlans(value, turnIds) {
   if (!Array.isArray(value) || value.length > KEPT_PLAN_LIMITS.plans) throw invalid("runner_kept_plans exceeds its limit or is invalid.");
-  const turnIds = new Set((record?.runtime_turns ?? []).map((turn) => turn.id));
   const ids = new Set();
   const turns = new Set();
   value.forEach((plan, index) => {

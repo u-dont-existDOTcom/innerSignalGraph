@@ -1,4 +1,4 @@
-import { runnerAnswersOutsideModelContext } from "../runner-trial/reply-publication.mjs";
+import { projectRunnerEpoch } from "../runner-trial/epoch-view.mjs";
 import { SELF_DIRECTED_RISK_AUDIT_CODES } from "../prompts/self-directed-risk-audit.mjs";
 import { ValidationError } from "../core/errors.mjs";
 import { compatibilityStateBinding } from "../case-formulation/protective-compatibility.mjs";
@@ -300,12 +300,12 @@ export function writtenFromConversationAlone(record, runtimeTurn, candidate) {
   return false;
 }
 export function buildResponseEvidenceSourceItems(record, { journalItems = [], inbound = null, lineageRootId = null, runnerReplyBinding } = {}) {
+  if (runnerReplyBinding !== undefined) record = projectRunnerEpoch(record.case_id, record, runnerReplyBinding);
   const projection = projectCommunicationState(record);
   // The normal context projection lists 25 entries. Source classification must also resolve older referenced turns.
   const sourceProjection = projectCommunicationState(record, { listedItemsLimit: Math.max(25, record.raw_transcript.length
     + record.candidate_responses.length + (record.communication_events ?? []).length + (record.runtime_turns ?? []).length) });
-  const excluded = runnerReplyBinding === undefined ? new Set() : runnerAnswersOutsideModelContext(record, runnerReplyBinding);
-  const turns = effectiveTurns(record).filter((turn) => !excluded.has(turn.id));
+  const turns = [...effectiveTurns(record)];
   // An inbound not committed yet is a transcript locator resolved from runtime_turns by the model-view builder.
   if (inbound && !turns.some((turn) => turn.id === inbound.turn_id)) {
     const runtime = (record.runtime_turns ?? []).find((entry) => entry.user_turn_id === inbound.turn_id);
@@ -357,7 +357,7 @@ export function buildResponseEvidenceSourceItems(record, { journalItems = [], in
   }
   // In a case that has read its journal, or whose snapshot gets quotations of it now, the conversation's own turns and those quotations are
   // the sources and the projection lists nothing: whatever else was collected above is left out, and counted. Any other case is as it was.
-  if (journalItems.length || caseHasReadJournal(record)) {
+  if (journalItems.length || record.journalWasRead || caseHasReadJournal(record)) {
     const others = items.filter((item) => !isConversationTurn(item));
     for (const item of others) items.splice(items.indexOf(item), 1);
     recordOmission(sourceOmissions, "journal_case_conversation_alone", others.length);
@@ -521,6 +521,11 @@ export function buildEvidenceModelView(record, snapshot, { historical = false } 
   if (snapshot.case_id !== record.case_id) invalid("foreign_snapshot");
   const turns = effectiveTurns(record);
   const sourceItems = snapshot.source_items.map((item) => {
+    if (record.epochScoped) {
+      const { locator } = item;
+      if (locator.kind === "candidate" && (record.journalWasRead || !record.candidate_responses.some(({ id }) => id === locator.candidate_id))) invalid("excerpt_mismatch");
+      if (locator.kind === "supervisor_input") invalid("excerpt_mismatch");
+    }
     const runtime = (record.runtime_turns ?? []).find((entry) => entry.user_turn_id === item.locator.turn_id);
     let exactText = item.locator.kind === "transcript_turn" ? turns.find((entry) => entry.id === item.locator.turn_id)?.text ?? runtime?.inbound.exact_text : item.exact_excerpt;
     // Admission verifies a past supervisor receipt even when a later amendment made export stale.
@@ -693,13 +698,13 @@ export function verifyRuntimeWriterInvocation(record, turn, { parentCandidateId 
 }
 
 // Shared by status routing and execution: a read-only status must not hide recoverable work from the runner.
-export function inspectGovernedModelCall({ record, snapshot, rootCandidate = null, completed = null }) {
+export function inspectGovernedModelCall({ record, snapshot, rootCandidate = null, completed = null, evidenceRecord = (record) => record }) {
   // Refresh retains the same inbound; a newer message requires a new response lineage, even with sealed older output.
   if (snapshot && !resolveCurrentResponseEvidenceInbound(record, snapshot.inbound)) return { snapshot, exhausted: true };
   if (completed) return { snapshot, completed, evidence: null, refreshed: false };
   try {
     if (snapshot && responseEvidenceSnapshotCurrent(record, { snapshot, rootCandidate })) {
-      const resolved = buildEvidenceModelView(record, snapshot);
+      const resolved = buildEvidenceModelView(evidenceRecord(record), snapshot);
       return { snapshot, evidence: { snapshot, view: resolved.view, viewSha256: resolved.view_sha256 } };
     }
   } catch { /* An unresolvable view is a dependency change, including amended exact source bytes. */ }
@@ -707,10 +712,10 @@ export function inspectGovernedModelCall({ record, snapshot, rootCandidate = nul
     exhausted: snapshot?.revision >= RESPONSE_EVIDENCE_BUDGETS.revisions };
 }
 // With the newest inbound, sealed output wins; otherwise refresh unusable dependencies within the lineage budget.
-export async function prepareGovernedModelCall({ record, snapshot, rootCandidate = null, completed = null, freeze, load }) {
+export async function prepareGovernedModelCall({ record, snapshot, rootCandidate = null, completed = null, freeze, load, evidenceRecord }) {
   let refreshed = false;
   for (;;) {
-    const inspected = inspectGovernedModelCall({ record, snapshot, rootCandidate, completed });
+    const inspected = inspectGovernedModelCall({ record, snapshot, rootCandidate, completed, evidenceRecord });
     if (!inspected.needsRefresh) return { ...inspected, refreshed };
     snapshot = await freeze(snapshot ? "dependency_refresh" : "initial", { record, snapshot });
     record = await load();
@@ -752,9 +757,10 @@ function journalRetrievalStatement(journal) {
 export function resolveCurrentResponseEvidenceInbound(record, inbound) {
   const turns = effectiveTurns(record);
   const committedIds = new Set(turns.map(turn => turn.id));
-  // Intake is append-only and permits only one unfinished runtime turn. Until its transcript commit, that inbound is the
-  // newest client message; afterwards the transcript's append order decides. Do not use timestamps, which can be equal.
-  const pending = (record.runtime_turns ?? []).filter(turn => !committedIds.has(turn.user_turn_id)).at(-1);
+  // Until the latest runtime intake reaches the transcript, it is the newest client message. Older interrupted intakes
+  // can remain in a retired runner epoch. Once the latest intake commits, transcript order decides.
+  const lastIntake = record.runtime_turns?.at(-1);
+  const pending = lastIntake && !committedIds.has(lastIntake.user_turn_id) ? lastIntake : null;
   const latest = pending ? { id: pending.user_turn_id, text: pending.inbound.exact_text }
     : turns.filter(turn => turn.role === "user").at(-1);
   // An amendment may refresh this same message's exact bytes. A different message requires a new lineage.

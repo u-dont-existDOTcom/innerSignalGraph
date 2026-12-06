@@ -1,3 +1,4 @@
+import { projectRunnerEpoch, requireEpochView } from "./epoch-view.mjs";
 import { isSubstantiveAuditFinding } from "../supervisor/private-candidate-lifecycle.mjs";
 
 const list = (value) => Array.isArray(value) ? value : [];
@@ -34,6 +35,7 @@ function callsFrom(receipts, legacyParts = []) {
 // call shows (a draft, a committed audit, a reading) gets a step of its own after the events, with its draft. A call started and
 // never ended is shown as such. The box reader's section is left out only for the runtime's exact placeholder.
 export function runnerTurnDetailsFromRecord(record, turnNumber) {
+  record = record && requireEpochView(projectRunnerEpoch(record.case_id, record));
   if (!Number.isSafeInteger(turnNumber) || turnNumber < 1) return null;
   const turn = record?.runtime_turns?.[turnNumber - 1];
   if (!turn || !["DELIVERED", "UNANSWERED"].includes(turn.state)) return null;

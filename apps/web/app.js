@@ -74,7 +74,7 @@ async function readRunnerStream(response, onEvent) {
   }
   take(buffer);
   if (last?.type === "final") return last;
-  throw new Error(last?.type === "error" && last.error ? last.error : "The reply stream ended before the reply.");
+  throw Object.assign(new Error(last?.type === "error" && last.error ? last.error : "The reply stream ended before the reply."), { code: last?.code });
 }
 
 // The conversation item an event of the turn adds, or null: the provisional reply, headed with its prefix and followed by the
@@ -253,14 +253,17 @@ function runnerLeftoversText(codes) {
 // label the owner gave. The page doesn't take a case from /health: the owner picks one for each conversation. Only ids of the start
 // script's form, which is also the page's own (scripts/runner-trial-start.mjs).
 const RUNNER_CASE_ID = /^case-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+const caseEpoch = (value) => typeof value === "string" && value.length > 0 ? value : null;
+const CASE_EPOCH_CHANGED = "RUNNER_CASE_EPOCH_CHANGED";
 function runnerCaseChoices(view) {
   if (!view || !Array.isArray(view.cases)) return [];
   const choices = [];
   for (const entry of view.cases) {
     if (!entry || typeof entry.caseId !== "string" || !RUNNER_CASE_ID.test(entry.caseId) || choices.some((choice) => choice.caseId === entry.caseId)) continue;
-    if (entry.kind === "own") choices.push(Object.freeze({ caseId: entry.caseId, kind: "own", number: null, label: null }));
+    const epoch = caseEpoch(entry.epoch) ? { epoch: entry.epoch } : {};
+    if (entry.kind === "own") choices.push(Object.freeze({ caseId: entry.caseId, kind: "own", number: null, label: null, ...epoch }));
     else if (entry.kind === "client" && Number.isSafeInteger(entry.number) && entry.number > 0 && typeof entry.label === "string" && entry.label.trim()) {
-      choices.push(Object.freeze({ caseId: entry.caseId, kind: "client", number: entry.number, label: entry.label.trim(), journalConsent: ["none", "confirmed", "withdrawn"].includes(entry.journal?.consent) ? entry.journal.consent : "none" }));
+      choices.push(Object.freeze({ caseId: entry.caseId, kind: "client", number: entry.number, label: entry.label.trim(), ...epoch, journalConsent: ["none", "confirmed", "withdrawn"].includes(entry.journal?.consent) ? entry.journal.consent : "none" }));
     }
   }
   return choices;
@@ -484,11 +487,14 @@ const RUNNER_RECONCILE_LABEL = "Looking for a reply that finished while this pag
 // as shown, its cursor and the trial's own page state (the new-conversation flag, the resume question, its turns in flight), so that
 // nothing that comes back for one case shows under another, also after switching away and back.
 const runnerCases = { choices: [], current: null, waiting: 0, buckets: new Map(), epochs: new Map() };
-// A case's deletion count: what was asked of a case before it was deleted never reaches the page afterwards (Codex's review 2).
+// The local count also invalidates responses still in flight when this page forgets a case.
 const runnerEpoch = (caseId) => runnerCases.epochs.get(caseId) ?? 0;
 function runnerBucket(caseId) {
   if (!runnerCases.buckets.has(caseId)) {
-    runnerCases.buckets.set(caseId, { therapy: [], runnerShownThrough: null, newConversation: false, resumeShown: false, resumeAnswer: null, hasConversation: false, inFlight: new Set(), confirmed: false, draft: "" });
+    runnerCases.buckets.set(caseId, {
+      therapy: [], runnerShownThrough: null, newConversation: false, resumeAnswer: null, inFlight: new Set(),
+      confirmed: false, draft: "", epoch: null, notice: "", ready: false, request: 0
+    });
   }
   return runnerCases.buckets.get(caseId);
 }
@@ -496,9 +502,11 @@ const runnerChoiceFor = (caseId) => runnerCases.choices.find((choice) => choice.
 // The current case's page state goes back into its bucket (before a switch, and after the page cleared or replaced its transcript).
 function keepRunnerBucket() {
   if (!runnerTrial.on || !runnerCases.current) return;
-  Object.assign(runnerBucket(runnerCases.current), {
+  const bucket = runnerBucket(runnerCases.current);
+  if (!bucket.ready || bucket.notice) return;
+  Object.assign(bucket, {
     therapy: state.therapy, runnerShownThrough: state.runnerShownThrough, newConversation: runnerTrial.newConversation,
-    resumeShown: runnerTrial.resumeShown, resumeAnswer: runnerTrial.resumeAnswer, hasConversation: runnerTrial.hasConversation, inFlight: runnerTrial.inFlight,
+    resumeAnswer: runnerTrial.resumeAnswer, inFlight: runnerTrial.inFlight,
     draft: globalThis.document?.querySelector("#therapy-message")?.value ?? ""
   });
 }
@@ -703,9 +711,10 @@ function runnerPeopleFrom(view) {
     const consent = RUNNER_CONSENT_STATES.includes(entry.journal?.consent) ? entry.journal.consent : "none";
     const words = [1, 2].includes(entry.journal?.words) ? entry.journal.words : null;
     // The consent revision the page shows, which a confirmation names (design, 5.1).
+    const epoch = caseEpoch(entry.epoch) ? { epoch: entry.epoch } : {};
     const revision = typeof entry.revision === "string" && /^[0-9a-f]{16}$/u.test(entry.revision) ? entry.revision : null;
     const tabConsent = RUNNER_CONSENT_STATES.includes(entry.journal?.tabConsent) ? entry.journal.tabConsent : "none";
-    people.push(Object.freeze({ caseId: entry.caseId, kind: "client", number: entry.number, label: entry.label.trim(), ready: entry.ready === true, consent, words, tabConsent, revision }));
+    people.push(Object.freeze({ caseId: entry.caseId, kind: "client", number: entry.number, label: entry.label.trim(), ready: entry.ready === true, consent, words, tabConsent, revision, ...epoch }));
   }
   return Object.freeze({ people, journalWords: view.words.journal.text, journalWordsVersion: view.words.journal.version, tabWords: view.words.tab.text });
 }
@@ -967,7 +976,8 @@ async function uploadRunnerJournal(file) {
   try {
     response = await fetch("/v1/runner/journal/preview", {
       method: "POST", cache: "no-store", headers: { "content-type": "application/octet-stream",
-        "x-runner-case": person.caseId, "x-runner-journal-kind": kind, "x-runner-journal-upload": upload.id }, body: file, signal: controller.signal
+        "x-runner-case": person.caseId, "x-runner-journal-kind": kind, "x-runner-journal-upload": upload.id,
+        ...(person.epoch ? { "x-runner-epoch": person.epoch } : {}) }, body: file, signal: controller.signal
     });
     result = await response.json();
   } catch { /* reported below */ }
@@ -977,6 +987,12 @@ async function uploadRunnerJournal(file) {
     return;
   }
   if (!response?.ok || !result) {
+    if (result?.code === CASE_EPOCH_CHANGED) {
+      forgetRunnerCase(person.caseId, result.error);
+      setRunnerPeopleStatus(result.error);
+      await loadRunnerPeople();
+      return;
+    }
     showRunnerJournalStatus(result?.error ?? (upload.cancelling ? "The runner couldn't report what happened to the upload." : "The runner couldn't preview the journal."));
     return;
   }
@@ -1079,10 +1095,17 @@ async function loadRunnerPeople() {
   } catch { /* shown as unreadable below */ }
   if (request !== runnerPeople.request) return;
   runnerPeople.view = view;
+  for (const person of view?.people ?? []) {
+    const cached = runnerCases.buckets.get(person.caseId);
+    if (cached?.epoch && person.epoch && cached.epoch !== person.epoch) {
+      forgetRunnerCase(person.caseId);
+      if (runnerCases.current === person.caseId) void reconcileRunnerCase();
+    }
+  }
   if (!view) setRunnerPeopleStatus(RUNNER_PEOPLE_WORDS.unreadable);
   else if ($("#runner-people-status").textContent === RUNNER_PEOPLE_WORDS.unreadable) setRunnerPeopleStatus("");
   if (runnerPeople.form && !view?.people.some((person) => person.caseId === runnerPeople.form.person.caseId)) closeRunnerConsentForm();
-  if (runnerJournal.person && !view?.people.some((person) => person.caseId === runnerJournal.person.caseId && canAddRunnerJournal(person))) {
+  if (runnerJournal.person && !view?.people.some((person) => person.caseId === runnerJournal.person.caseId && canAddRunnerJournal(person) && person.epoch === runnerJournal.person.epoch)) {
     void clearRunnerJournal();
   }
   renderRunnerPeople();
@@ -1153,21 +1176,22 @@ async function recordRunnerConsent() {
   if (!confirm(runnerConsentConfirmText(form.person, parts, view))) return;
   const sent = await sendRunnerPeopleChange("/v1/runner/consent", { caseId: form.person.caseId, action: "confirm", parts, words: view.journalWordsVersion, revision: form.person.revision });
   if (!sent.ok) { await tellRunnerPeopleFailure("Not recorded", sent); return; }
+  if (sent.payload?.changed !== false) forgetRunnerCase(form.person.caseId);
   closeRunnerConsentForm();
   setRunnerPeopleStatus(sent.payload?.changed === false ? RUNNER_PEOPLE_WORDS.alreadyRecorded : parts.includes("journal") ? RUNNER_PEOPLE_WORDS.recorded : RUNNER_PEOPLE_WORDS.recordedTab);
   await loadRunnerPeople();
-  await runnerPeople.afterChange(parts.includes("journal") ? form.person.caseId : null);
+  await runnerPeople.afterChange(form.person.caseId);
 }
 
 async function withdrawRunnerConsent(person, part) {
   if (!confirm(runnerWithdrawConfirmText(person, part))) return;
   const sent = await sendRunnerPeopleChange("/v1/runner/consent", { caseId: person.caseId, action: "withdraw", parts: [part] });
   if (!sent.ok) { await tellRunnerPeopleFailure("Not withdrawn", sent); return; }
-  if (part === "journal") clearRunnerJournalForCase(person.caseId);
+  if (sent.payload?.changed !== false) forgetRunnerCase(person.caseId);
   if (runnerPeople.form?.person.caseId === person.caseId) closeRunnerConsentForm();
   setRunnerPeopleStatus(sent.payload?.changed === false ? RUNNER_PEOPLE_WORDS.alreadyWithdrawn : RUNNER_PEOPLE_WORDS.withdrawn);
   await loadRunnerPeople();
-  await runnerPeople.afterChange(part === "journal" ? person.caseId : null);
+  await runnerPeople.afterChange(person.caseId);
 }
 
 async function addRunnerClient() {
@@ -1182,7 +1206,7 @@ async function addRunnerClient() {
   await runnerPeople.afterChange();
 }
 
-// `afterChange` refreshes the case list and receives the case ID when its journal consent was updated.
+// `afterChange` refreshes the case list and reconciles a visible case after its consent changes.
 function initRunnerPeople({ afterChange = () => {} } = {}) {
   runnerPeople.afterChange = afterChange;
   document.defaultView.addEventListener("focus", checkRunnerJournalPreview);
@@ -1251,76 +1275,117 @@ function setRunnerKeptPlanStatus(words) {
 // bucket, and nothing of it shows until the owner switches back.
 async function reconcileRunnerCase() {
   const caseId = state.caseId;
-  const transcript = state.therapy;
   const bucket = runnerBucket(caseId);
   const epoch = runnerEpoch(caseId);
-  const current = () => caseId === state.caseId && transcript === state.therapy && runnerEpoch(caseId) === epoch;
+  const attempt = ++bucket.request;
+  const valid = () => runnerEpoch(caseId) === epoch && attempt === bucket.request;
+  const current = () => valid() && caseId === state.caseId;
   const progress = $("#runner-progress");
   progress.hidden = false;
-  progress.textContent = RUNNER_RECONCILE_LABEL;
-  let paused = false;
+  progress.textContent = bucket.notice || RUNNER_RECONCILE_LABEL;
   try {
-    const request = (body) => fetch("/v1/runner/reconcile", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body)
-    });
     const reconcile = async (body) => {
-      const response = await request(body);
+      const response = await fetch("/v1/runner/reconcile", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body)
+      });
       const payload = await response.json().catch(() => null);
-      return response.ok && Array.isArray(payload?.turns) && payload.caseId === caseId && runnerEpoch(caseId) === epoch ? payload : null;
+      if (valid() && payload?.code === CASE_EPOCH_CHANGED) throw Object.assign(new Error(payload.error), { code: payload.code });
+      return response.ok && Array.isArray(payload?.turns) && payload.caseId === caseId && valid() ? payload : null;
     };
-    const options = runnerReconcileRequest(caseId, transcript, state.runnerShownThrough);
-    let payload = await reconcile(options);
-    if (payload?.retryUnpublished) payload = await reconcile({ ...options, retryUnpublished: true }) ?? payload;
-    if (!payload) return false;
-    if (payload.notice) {
-      transcript.splice(0);
+    const restoring = !bucket.ready;
+    const transcript = restoring ? bucket.therapy : state.therapy;
+    const cursor = restoring ? bucket.runnerShownThrough : state.runnerShownThrough;
+    const initial = runnerReconcileRequest(caseId, transcript, cursor);
+    const options = bucket.epoch ? { ...initial, epoch: bucket.epoch } : initial;
+    let payload;
+    try {
+      payload = await reconcile(options);
+    } catch (error) {
+      if (error.code !== CASE_EPOCH_CHANGED || !bucket.epoch) throw error;
+      forgetRunnerCase(caseId, error.message);
+      return caseId === state.caseId ? reconcileRunnerCase() : false;
+    }
+    if (!payload || !valid()) return false;
+    const nextEpoch = caseEpoch(payload.epoch);
+    if (bucket.epoch && bucket.epoch !== nextEpoch) {
+      // Give late events nowhere to write to this view, even when they arrive after a later pick.
+      forgetRunnerCase(caseId);
+      if (caseId === state.caseId) return reconcileRunnerCase();
+      return false;
+    }
+    if (payload.retryUnpublished && nextEpoch) {
+      payload = await reconcile({ ...options, epoch: nextEpoch, retryUnpublished: true }) ?? payload;
+    }
+    if (!valid()) return false;
+    bucket.epoch = nextEpoch;
+    bucket.notice = payload.notice || "";
+    bucket.ready = true;
+    if (bucket.notice) {
+      bucket.therapy = [];
       bucket.runnerShownThrough = null;
-      if (current()) {
-        paused = true;
-        state.runnerShownThrough = null;
-        runnerTrial.hasConversation = false;
-        if (runnerTrial.keptPlanOn) showRunnerResume(false);
-        progress.textContent = payload.notice;
-        state.durableCaseState = null;
-        state.caseStateView = null;
-        state.lastStateDiff = null;
-        saveState();
-        renderTherapy();
-        renderCaseState();
+      bucket.inFlight = new Set();
+      bucket.draft = "";
+      bucket.newConversation = false;
+      bucket.resumeAnswer = null;
+    } else {
+      bucket.therapy = transcript;
+      bucket.runnerShownThrough = showRunnerTurns(transcript, payload.turns, cursor, bucket.inFlight);
+    }
+    if (!current()) return false;
+    state.therapy = bucket.therapy;
+    state.runnerShownThrough = bucket.runnerShownThrough;
+    runnerTrial.inFlight = bucket.inFlight;
+    if (bucket.notice) {
+      $("#therapy-message").value = "";
+      runnerTrial.newConversation = false;
+      runnerTrial.hasConversation = false;
+      showRunnerResume(false);
+      syncRunnerNewConversation();
+      state.durableCaseState = null;
+      state.caseStateView = null;
+      state.lastStateDiff = null;
+    } else {
+      if (restoring) {
+        $("#therapy-message").value = bucket.draft;
+        runnerTrial.newConversation = bucket.newConversation;
+        syncRunnerNewConversation();
       }
-      return true;
+      if (runnerTrial.keptPlanOn && payload.resume) {
+        runnerTrial.hasConversation = payload.resume.hasConversation === true;
+        if (runnerTrial.hasConversation && (runnerAsksResumeOnLoad(payload.resume) || bucket.newConversation)) {
+          showRunnerResume(true);
+          if (restoring) {
+            runnerTrial.resumeAnswer = bucket.resumeAnswer;
+            syncRunnerResume();
+          }
+        } else {
+          showRunnerResume(false);
+        }
+      }
+      if (payload.durableCaseState) {
+        state.durableCaseState = payload.durableCaseState;
+        state.caseStateView = payload.caseState;
+        state.lastStateDiff = payload.caseStateDiff ?? null;
+      }
     }
-    if (!current()) {
-      bucket.runnerShownThrough = showRunnerTurns(transcript, payload.turns, bucket.runnerShownThrough, bucket.inFlight);
-      return;
-    }
-    // With the kept plan on: a new conversation opens with "Pick up where we left off?" whenever an earlier one exists.
-    if (runnerTrial.keptPlanOn && payload.resume) {
-      runnerTrial.hasConversation = payload.resume.hasConversation === true;
-      if (runnerAsksResumeOnLoad(payload.resume)) showRunnerResume(true);
-    }
-    state.runnerShownThrough = showRunnerTurns(state.therapy, payload.turns, state.runnerShownThrough, runnerTrial.inFlight);
-    if (payload.durableCaseState) {
-      state.durableCaseState = payload.durableCaseState;
-      state.caseStateView = payload.caseState;
-      state.lastStateDiff = payload.caseStateDiff ?? null;
-      saveState();
+    syncRunnerComposer();
+    saveState();
+    renderTherapy();
+    renderRunnerHistory(!bucket.notice && Array.isArray(payload.history) ? payload.history : []);
+    if (bucket.notice || payload.durableCaseState) {
       renderCaseState();
       renderHandoffStatus();
     }
-    if (payload.turns.length) {
-      saveState();
-      renderTherapy();
-    }
-    return Boolean(payload.durableCaseState);
-  } catch {
-    // The page works without it: the next message closes what a restart left unfinished.
+    return Boolean(bucket.notice || payload.durableCaseState);
+  } catch (error) {
+    if (valid() && error.code === CASE_EPOCH_CHANGED) forgetRunnerCase(caseId, error.message);
+    return false;
   } finally {
-    if (current() && !paused) {
-      progress.hidden = true;
-      progress.textContent = "";
+    if (current()) {
+      progress.hidden = !bucket.notice;
+      progress.textContent = bucket.notice;
     }
   }
 }
@@ -1337,8 +1402,10 @@ function beginRunnerTurn(exchangeId) {
   runnerTrial.hasConversation = true;
   // Everything of this turn goes into the transcript of the case it was sent in, and shows only while that case is on the page.
   const transcript = state.therapy;
+  const epoch = runnerEpoch(state.caseId);
+  const caseId = state.caseId;
   const inFlight = runnerTrial.inFlight;
-  const current = () => transcript === state.therapy;
+  const current = () => transcript === state.therapy && runnerCases.current === caseId && runnerEpoch(caseId) === epoch;
   const progress = $("#runner-progress");
   const startedAt = Date.now();
   let step = "";
@@ -1356,7 +1423,7 @@ function beginRunnerTurn(exchangeId) {
     newConversation,
     resume,
     onEvent(event) {
-      if (finished) return;
+      if (finished || runnerEpoch(caseId) !== epoch) return;
       if (event?.type === "status") {
         if (typeof event.step === "string") step = event.step;
         showProgress();
@@ -1376,6 +1443,7 @@ function beginRunnerTurn(exchangeId) {
       finished = true;
       inFlight.delete(exchangeId);
       clearInterval(timer);
+      if (runnerEpoch(caseId) !== epoch) return;
       if (current()) {
         progress.hidden = true;
         progress.textContent = "";
@@ -1397,7 +1465,7 @@ async function postRunnerTurn(body, turn) {
     return readRunnerStream(response, (event) => turn.onEvent(event));
   }
   const payload = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
-  if (!response.ok) throw new Error(payload.error || `Request failed with status ${response.status}.`);
+  if (!response.ok) throw Object.assign(new Error(payload.error || `Request failed with status ${response.status}.`), { code: payload.code });
   return payload;
 }
 
@@ -1557,6 +1625,14 @@ function appendFeedbackControls(block, entry) {
     row.append(note);
   }
   block.append(row);
+}
+
+function renderRunnerHistory(history = []) {
+  const section = $("#runner-history");
+  const answers = $("#runner-history-answers");
+  answers.replaceChildren(...history.filter((entry) => typeof entry?.answer === "string").map((entry) => runnerLine("message assistant", entry.answer)));
+  section.hidden = !answers.childElementCount;
+  if (section.hidden) section.open = false;
 }
 
 function renderTherapy() {
@@ -2098,8 +2174,50 @@ function showRunnerCaseChoice() {
   const waiting = $("#runner-client-waiting");
   waiting.textContent = [runnerTrial.on ? runnerWaitingText(runnerCases.waiting, runnerTrial.launcher) : "", runnerTrial.on ? runnerJournalNote(choice) : ""].filter(Boolean).join(" ");
   waiting.hidden = !waiting.textContent;
-  // Nothing is sent while the runner restarts or stops (its server refuses it).
-  $("#therapy-send").disabled = runnerTrial.on && (!choice || ["restarting", "stopping"].includes(runnerTrial.launcher));
+  syncRunnerComposer();
+}
+
+function syncRunnerComposer() {
+  if (!runnerTrial.on) return;
+  const caseId = runnerCases.current;
+  const bucket = caseId ? runnerBucket(caseId) : null;
+  const disabled = Boolean(bucket && (!bucket.ready || bucket.notice)) || ["restarting", "stopping"].includes(runnerTrial.launcher);
+  $("#therapy-message").disabled = disabled;
+  $("#therapy-send").disabled = !bucket || disabled || runnerTrial.inFlight.size > 0;
+  $("#runner-new-conversation").disabled = !bucket || disabled;
+}
+
+function resetRunnerCaseView(caseId, bucket) {
+  adoptRunnerCase(state, emptyPageState(), caseId);
+  Object.assign(runnerTrial, { newConversation: false, hasConversation: false, inFlight: bucket.inFlight });
+  syncRunnerNewConversation();
+  showRunnerResume(false);
+  $("#therapy-message").value = "";
+  for (const id of ["#tracker-form", "#journal-form"]) $(id)?.reset();
+  setRunnerKeptPlanStatus("");
+  supervisorPanel?.clear();
+  hideRunnerDetails();
+  $("#runner-log-panel").replaceChildren();
+  $("#runner-log-panel").hidden = true;
+  $("#runner-run-log").setAttribute("aria-expanded", "false");
+  $("#runner-progress").textContent = bucket.notice;
+  $("#runner-progress").hidden = !bucket.notice;
+  syncRunnerComposer();
+  saveState();
+  renderTherapy();
+  renderRunnerHistory();
+  renderCaseState();
+  renderHandoffStatus();
+}
+
+function forgetRunnerCase(caseId, notice = runnerCases.buckets.get(caseId)?.notice ?? "") {
+  runnerCases.epochs.set(caseId, runnerEpoch(caseId) + 1);
+  runnerCases.buckets.delete(caseId);
+  clearRunnerJournalForCase(caseId);
+  if (caseId !== runnerCases.current) return;
+  const bucket = runnerBucket(caseId);
+  bucket.notice = notice;
+  resetRunnerCaseView(caseId, bucket);
 }
 
 async function loadRunnerCaseState(caseId) {
@@ -2127,53 +2245,44 @@ async function chooseRunnerCase(caseId) {
   const typedBeforePick = runnerCases.current === null ? $("#therapy-message").value : null;
   keepRunnerBucket();
   const bucket = runnerBucket(caseId);
-  adoptRunnerCase(state, emptyPageState(), caseId);
-  state.therapy = bucket.therapy;
-  state.runnerShownThrough = bucket.runnerShownThrough;
-  Object.assign(runnerTrial, { newConversation: bucket.newConversation, hasConversation: bucket.hasConversation, inFlight: bucket.inFlight });
-  runnerTrial.resumeShown = bucket.resumeShown && runnerTrial.keptPlanOn;
-  runnerTrial.resumeAnswer = runnerTrial.resumeShown ? bucket.resumeAnswer : null;
-  $("#runner-resume").hidden = !runnerTrial.resumeShown;
-  syncRunnerResume();
-  syncRunnerNewConversation();
+  bucket.ready = false;
   bucket.confirmed = false;
   runnerCases.current = caseId;
-  // What was typed for the case left stays with it, and the chosen case's comes back; the State & tracker forms are emptied, so
-  // nothing typed for one case can be saved under another (Codex's review 1, finding 6).
-  $("#therapy-message").value = typedBeforePick ?? bucket.draft;
-  for (const id of ["#tracker-form", "#journal-form"]) $(id)?.reset();
-  setRunnerKeptPlanStatus("");
-  supervisorPanel?.clear();
-  hideRunnerDetails();
-  $("#runner-log-panel").replaceChildren();
-  $("#runner-log-panel").hidden = true;
-  $("#runner-run-log").setAttribute("aria-expanded", "false");
-  $("#runner-progress").hidden = true;
-  $("#runner-progress").textContent = "";
+  if (typedBeforePick !== null) bucket.draft = typedBeforePick;
+  resetRunnerCaseView(caseId, bucket);
   showRunnerCaseChoice();
-  saveState();
-  renderTherapy();
-  renderCaseState();
-  renderHandoffStatus();
   const caseStateHandled = await reconcileRunnerCase();
-  if (!caseStateHandled) await loadRunnerCaseState(caseId);
+  if (runnerCases.current !== caseId) return;
+  if (!caseStateHandled && runnerBucket(caseId).ready && !runnerBucket(caseId).epoch) await loadRunnerCaseState(caseId);
 }
 
 // The cases the trial's page may use, asked of the server when the page loads; with only the owner's own case, the page takes it.
 async function loadRunnerCases() {
+  let activeChanged = false;
   try {
     const response = await fetch("/v1/runner/clients", { headers: { accept: "application/json" }, referrerPolicy: "same-origin", cache: "no-store" });
     const view = response.ok ? await response.json() : null;
     runnerCases.choices = runnerCaseChoices(view);
+    for (const choice of runnerCases.choices) {
+      const cached = runnerCases.buckets.get(choice.caseId);
+      if (cached?.epoch && choice.epoch && cached.epoch !== choice.epoch) {
+        forgetRunnerCase(choice.caseId);
+        if (choice.caseId === runnerCases.current) activeChanged = true;
+      }
+    }
     runnerCases.waiting = Number.isSafeInteger(view?.clientsAwaitingRestart) && view.clientsAwaitingRestart > 0 ? view.clientsAwaitingRestart : 0;
   } catch {
     runnerCases.choices = [];
     runnerCases.waiting = 0;
   }
-  if (runnerCases.current && !runnerChoiceFor(runnerCases.current)) runnerCases.current = null;
+  if (runnerCases.current && !runnerChoiceFor(runnerCases.current)) {
+    forgetRunnerCase(runnerCases.current);
+    runnerCases.current = null;
+  }
   showRunnerCaseChoice();
   const only = runnerCases.current ? null : runnerDefaultCaseId(runnerCases.choices);
   if (only) await chooseRunnerCase(only);
+  else if (activeChanged && runnerCases.current) await reconcileRunnerCase();
 }
 
 async function checkHealth() {
@@ -2222,10 +2331,10 @@ const supervisorPanel = initSupervisorPanel({ getCaseId: () => state.caseId });
 
 $("#therapy-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  // Read the selected case and its draft after startup has finished.
+  await healthChecked;
   const message = $("#therapy-message").value.trim();
   if (!message) return;
-  // The page knows whether the runner trial is on before it sends anything, so its line and stream are there from the first message.
-  await healthChecked;
   // With the trial on, a message goes only into a case the owner picked, and after a pick the page asks once more before the first
   // message, since a transcript can't be edited (the design for clients, point 3).
   if (runnerTrial.on) {
@@ -2236,6 +2345,7 @@ $("#therapy-form").addEventListener("submit", async (event) => {
       return;
     }
     const picked = runnerBucket(choice.caseId);
+    if (!picked.ready || picked.notice || $("#therapy-send").disabled) return;
     if (runnerAsksBeforeFirstMessage(runnerCases.choices) && !picked.confirmed) {
       if (!confirm(runnerConfirmWords(choice))) return;
       picked.confirmed = true;
@@ -2246,6 +2356,8 @@ $("#therapy-form").addEventListener("submit", async (event) => {
   if (runnerTrial.on) runnerBucket(turnCase).draft = "";
   const transcript = state.therapy;
   const turnBucket = runnerTrial.on ? runnerBucket(turnCase) : null;
+  const turnEpoch = runnerEpoch(turnCase);
+  const validTurn = () => !turnBucket || runnerEpoch(turnCase) === turnEpoch;
   const shownNow = () => transcript === state.therapy && turnCase === state.caseId;
   const button = $("#therapy-send");
   const priorTranscript = recentTranscript();
@@ -2275,11 +2387,13 @@ $("#therapy-form").addEventListener("submit", async (event) => {
       priorCaseSnapshot: state.caseSnapshot,
       priorInterventionContract: state.interventionContract,
       priorProcessingTier: state.priorProcessingTier,
+      ...(turnBucket?.epoch ? { epoch: turnBucket.epoch } : {}),
       ...(runnerTurn?.newConversation ? { newConversation: true } : {}),
       ...(runnerTurn?.resume ?? {})
     };
     const result = runnerTurn ? await postRunnerTurn(request, runnerTurn) : await postJson("/v1/therapy/respond", request);
     runnerTurn?.finish(result);
+    if (!validTurn()) return;
     // What happened to the kept plan in this turn, said outside the reply in fixed words (the writer can't know what was kept).
     if (runnerTurn && runnerTrial.keptPlanOn && shownNow()) setRunnerKeptPlanStatus(keptPlanStatusText(result.keptPlan));
     const answer = text(result.answer) || text(result.decision_summary) || "The runtime returned no answer text.";
@@ -2319,6 +2433,11 @@ $("#therapy-form").addEventListener("submit", async (event) => {
     }
   } catch (error) {
     runnerTurn?.finish();
+    if (!validTurn()) return;
+    if (runnerTurn && error.code === CASE_EPOCH_CHANGED) {
+      forgetRunnerCase(turnCase, error.message);
+      return;
+    }
     // The line belongs to its exchange, so a reply a reconcile brings back later goes after it, in the same turn.
     transcript.push({ role: "assistant", exchangeId, content: `Runtime error: ${error.message}`, at: new Date().toISOString(), error: true });
     if (shownNow()) {
@@ -2327,6 +2446,7 @@ $("#therapy-form").addEventListener("submit", async (event) => {
     }
   } finally {
     setBusy(button, false);
+    syncRunnerComposer();
   }
 });
 
@@ -2369,7 +2489,7 @@ $("#runner-client").addEventListener("change", (event) => { void chooseRunnerCas
 // The runner trial's "New conversation": the next message starts a new conversation on the server, which lifts the crisis
 // rules' "in this conversation" limits; the risk record and the protection gate carry over.
 $("#runner-new-conversation").addEventListener("click", () => {
-  if (!runnerTrial.on || runnerTrial.newConversation) return;
+  if (!runnerTrial.on || runnerTrial.newConversation || $("#runner-new-conversation").disabled) return;
   runnerTrial.newConversation = true;
   state.therapy.push({ role: "notice", kind: "divider", content: "New conversation", at: new Date().toISOString() });
   renderTherapy();
@@ -2381,7 +2501,7 @@ $("#runner-new-conversation").addEventListener("click", () => {
 // "Pick up where we left off?": the answer goes to the server with the next message.
 for (const [selector, answer] of [["#runner-resume-yes", true], ["#runner-resume-fresh", false]]) {
   $(selector).addEventListener("click", () => {
-    if (!runnerTrial.resumeShown) return;
+    if (!runnerTrial.resumeShown || $("#runner-new-conversation").disabled) return;
     runnerTrial.resumeAnswer = answer;
     syncRunnerResume();
   });
@@ -2396,12 +2516,14 @@ $("#runner-delete-kept-plan").addEventListener("click", async () => {
   setBusy(button, true, "Deleting…");
   try {
     const deleting = state.caseId;
+    const epoch = runnerBucket(deleting).epoch ?? runnerChoiceFor(deleting)?.epoch;
     const response = await fetch("/v1/runner/kept-plan/delete", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ caseId: deleting, confirmed: true })
+      body: JSON.stringify({ caseId: deleting, confirmed: true, ...(epoch ? { epoch } : {}) })
     });
     const payload = await response.json().catch(() => ({}));
+    if (payload.code === CASE_EPOCH_CHANGED) return forgetRunnerCase(deleting, payload.error);
     if (!response.ok) throw new Error(payload.error || `Request failed with status ${response.status}.`);
     if (deleting === state.caseId) setRunnerKeptPlanStatus(KEPT_PLAN_GONE_LINE);
   } catch (error) {
@@ -2419,6 +2541,7 @@ $("#runner-delete-kept-plan").addEventListener("click", async () => {
 function clearDeletedCase() {
   forgetDeletedCase(state, emptyPageState());
   state.therapy.push({ role: "notice", kind: "divider", content: "This case was deleted", at: new Date().toISOString() });
+  runnerBucket(state.caseId).therapy = state.therapy;
   speechPlayback.stop();
   currentPlan = null;
   selectedRouteText = "";
@@ -2461,17 +2584,20 @@ $("#runner-delete-case").addEventListener("click", async () => {
     // The answer belongs to the case it was asked for: when the owner switched meanwhile, that case's bucket goes, and the case on
     // the page stays as it is (Codex's review 1, finding 5).
     const deleting = state.caseId;
+    const epoch = runnerBucket(deleting).epoch ?? choice.epoch;
     const response = await fetch("/v1/case/delete", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ caseId: deleting, confirmation: "DELETE" })
+      body: JSON.stringify({ caseId: deleting, confirmation: "DELETE", ...(epoch ? { epoch } : {}) })
     });
     const payload = await response.json().catch(() => ({}));
+    if (payload.code === CASE_EPOCH_CHANGED) return forgetRunnerCase(deleting, payload.error);
     if (!response.ok) throw new Error(payload.error || `Request failed with status ${response.status}.`);
-    runnerCases.epochs.set(deleting, runnerEpoch(deleting) + 1);
-    clearRunnerJournalForCase(deleting);
-    if (deleting === state.caseId) clearDeletedCase();
-    else runnerCases.buckets.delete(deleting);
+    forgetRunnerCase(deleting, "");
+    if (deleting === state.caseId) {
+      clearDeletedCase();
+      await reconcileRunnerCase();
+    }
     if (payload.handoffsKept) alert(`${payload.handoffsKept} handoff file(s) couldn't be confirmed as this case's and were kept.`);
     const leftovers = runnerLeftoversText(payload.cleanupLeft);
     if (leftovers) alert(`${runnerConversationWords(choice)}. ${leftovers}`);
@@ -2540,6 +2666,9 @@ document.addEventListener("visibilitychange", () => {
   speechPlayback.handleVisibilityChange(document.visibilityState);
 });
 window.addEventListener("pagehide", () => speechPlayback.stop());
+window.addEventListener("focus", () => {
+  if (runnerTrial.on) void loadRunnerCases();
+});
 
 $("#export-diagnostic").addEventListener("click", (event) => exportDiagnosticZip(event.currentTarget));
 $("#export-diagnostic-data").addEventListener("click", (event) => exportDiagnosticZip(event.currentTarget));
@@ -2734,9 +2863,9 @@ $("#guide-packet-rollback").addEventListener("click", async () => {
 $("#guide-packet-export").addEventListener("click", () => downloadResponse("/v1/guides/export", "inner-signal-guide-packet-installed.zip").catch((error) => alert(error.message)));
 
 initRunnerLauncherControls();
-initRunnerPeople({ afterChange: async (journalCaseId) => {
+initRunnerPeople({ afterChange: async (caseId) => {
   await loadRunnerCases();
-  if (journalCaseId && runnerCases.current === journalCaseId) await reconcileRunnerCase();
+  if (caseId && runnerCases.current === caseId) await reconcileRunnerCase();
 } });
 $("#dev-approve").addEventListener("click", () => submitDevelopmentDecision("approve").catch((error) => alert(error.message)));
 $("#dev-reject").addEventListener("click", () => submitDevelopmentDecision("reject").catch((error) => alert(error.message)));

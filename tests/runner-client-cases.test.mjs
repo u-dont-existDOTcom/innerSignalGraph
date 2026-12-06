@@ -108,7 +108,9 @@ async function ownerPost(base, route, body) {
   return { status: response.status, json: await response.json().catch(() => null) };
 }
 async function respond(base, caseId, exchangeId, userMessage) {
-  const response = await fetch(`${base}/v1/therapy/respond`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ caseId, exchangeId, userMessage }) });
+  const list = await fetch(`${base}/v1/runner/clients`, { headers: page(base) });
+  const epoch = (await list.json()).cases.find((row) => row.caseId === caseId)?.epoch;
+  const response = await fetch(`${base}/v1/therapy/respond`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ caseId, exchangeId, userMessage, epoch }) });
   return { status: response.status, json: await response.json().catch(() => null) };
 }
 
@@ -261,7 +263,9 @@ test("the page's case list: the owner's own case and each granted client's, with
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
   const view = await response.json();
-  assert.deepEqual(view, {
+  assert.equal(new Set(view.cases.map(({ epoch }) => epoch)).size, 3);
+  assert.ok(view.cases.every(({ epoch }) => /^[A-Za-z0-9_-]{43}$/u.test(epoch)));
+  assert.deepEqual({ ...view, cases: view.cases.map(({ epoch, ...row }) => row) }, {
     cases: [
       { caseId: s.ownCase, kind: "own", number: null, label: null, journal: null },
       { caseId: s.clientCases[0], kind: "client", number: 1, label: "Synthetic client one", journal: { consent: "none", copied: false, coldTestPassed: false } },

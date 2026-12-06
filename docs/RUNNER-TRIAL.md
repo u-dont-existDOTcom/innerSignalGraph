@@ -399,18 +399,20 @@ quotes. The consent check, worker launch and stdin handoff use a single hold of 
 before handoff stops that packet. A withdrawal after handoff takes effect at the next check. The same lock orders withdrawal
 and sending a reply. A command waits up to ten seconds for that lock.
 
-- While consent is withdrawn, reload and reconcile return no turns for a case that has read its journal. The page shows a
-  paused notice. A case that has never read its journal can continue.
-- After reconfirmation, earlier published final replies return as history. Readings, assessments, confirmations, provisionals
-  and unpublished answers from an earlier consent revision or Delete generation are void. Those old artifacts supply no
-  words to a model. The kept plan needs a fresh Yes. Earlier crisis readings, possible under-18 status, an unsafe home and
-  protective holds can still restrict what happens. An old reassessment cannot clear a hold.
-- Only marked publications count toward whether a crisis reply or emergency number was already shown. The server writes
-  the marker after the HTTP response finishes for JSON or NDJSON. A failed send or failed marker write leaves the final answer
-  out of reload until it is sent again under the same consent and Delete generation. The page can retry. A legacy delivery with
-  no marker field counts as published.
-- HTTP finish means the operating system took the response. The browser might have missed it. A marked answer can appear
-  after reconfirmation even in that case. It stays hidden during withdrawal.
+- Withdrawal pauses the case, hides its conversation and history, and disables Send and the input. The page drops cached
+  transcripts, resume choices and drafts when consent changes or the case is deleted. It waits for reconcile before showing
+  conversation content for a different case.
+- The consent revision and Delete generation define the current epoch. Reconfirming starts a new conversation with no old kept
+  plan. The runner reads only the current epoch's turns and evidence. Earlier published final answers appear in a read-only
+  history panel. Only safety restrictions carry forward, including the strictest crisis levels, any under-18 or danger flag, and
+  the strongest protective gate with any human-review requirement. Fresh assessments follow the existing rules for clearing gates.
+- The page sends its case's current epoch token with messages, resume choices, reply retries and journal uploads. A stale
+  request gets “This conversation changed: reload.” The fixed emergency line can go out while the journal gate is closed.
+  A provisional reply needs its original epoch and the same live gate as a final reply.
+- The server waits up to ten seconds for the response to finish. On timeout it closes the connection, leaves the delivery
+  unpublished and releases the trial-folder lock. The page can retry with the current token. HTTP finish means the operating
+  system took the response in full. The browser might never receive it. If the marker was renamed and its directory sync
+  fails, the delivery counts as published. A delivery without the marker field is a published record in main's format.
 
 A missing receipt, changed publication, reader or rule, or a grant without journal access can close the gate even while consent
 stands. The case then makes no model calls or new publications of final replies. A turn that needs the gate to complete closes

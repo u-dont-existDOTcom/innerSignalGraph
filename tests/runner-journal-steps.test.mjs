@@ -58,6 +58,7 @@ const CASE_B = "case-22222222-2222-4222-8222-222222222222";
 const OWN = "case-33333333-3333-4333-8333-333333333333";
 
 const trialsOf = new WeakMap();
+const journalEpochsByBase = new Map();
 async function tempDir(t, label, { expectedShutdownError } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), `inner-signal-${label}-`));
   trialsOf.set(t, trialsOf.get(t) ?? []);
@@ -109,6 +110,9 @@ async function trialServer(t, { labels = [LABEL, "Synthetic client two"], launch
   const server = createInnerSignalServer({ config, providers: createProviders(config), privateCaseAccessService: service, privateAuthContext: Object.freeze({ bearerToken: prepared.token }), privateCaseAuthContexts: caseAuthContexts,
     privateTherapyController: controller, runnerTrialEvents: trial.events, ...(launcher ? { runnerLauncher: launcher } : {}) });
   const base = localServer(t, server);
+  // Read the same epoch as the page without acquiring the lock under test.
+  journalEpochsByBase.set(base, createJournalAccess({ trialDir: home, underLock: (operation) => operation() }));
+  t.after(() => journalEpochsByBase.delete(base));
   return { home, prepared, trial, service, base, order, refuseNextDelete: () => { refuseNextDelete = true; }, ownCase: prepared.caseId, clientCases: Object.keys(prepared.clientTokens),
     authFor: (caseId) => caseAuthContexts.get(caseId) ?? { bearerToken: prepared.token } };
 }
@@ -267,7 +271,8 @@ test("consent versions: a confirmation records version 2's words over a standing
 test("the owner row offers no journal work in this build, including direct route requests", async (t) => {
   const s = await trialServer(t, { labels: [LABEL] });
   const owner = (await people(s.base)).json.people.find(({ caseId }) => caseId === s.ownCase);
-  assert.deepEqual(owner, { caseId: s.ownCase, kind: "own", number: null, label: null, ready: true, journal: null });
+  assert.match(owner.epoch, /^[A-Za-z0-9_-]{43}$/u);
+  assert.deepEqual(owner, { caseId: s.ownCase, kind: "own", number: null, label: null, ready: true, journal: null, epoch: owner.epoch });
   const recorded = await post(s.base, "/v1/runner/consent", { caseId: s.ownCase, action: "confirm", parts: ["journal"], words: 2,
     revision: await revisionOf(s.base, s.clientCases[0]) });
   assert.equal(recorded.status, 404);
@@ -334,7 +339,8 @@ test("Add a client from the page shares the command's function: the keys first, 
   assert.deepEqual([listed.label, listed.journal], [LABEL, { corpus_id: null, consent: null, tab_consent: null }]);
   assert.ok(JSON.parse(await fs.readFile(path.join(s.home, "credentials.json"), "utf8")).case_keys[listed.case_id], "the keys are there");
   const view = await people(s.base);
-  assert.deepEqual([view.status, view.cacheControl, view.json.people.slice(1)], [200, "no-store",
+  assert.ok(view.json.people.every(({ epoch }) => /^[A-Za-z0-9_-]{43}$/u.test(epoch)));
+  assert.deepEqual([view.status, view.cacheControl, view.json.people.slice(1).map(({ epoch, ...person }) => person)], [200, "no-store",
     [{ caseId: listed.case_id, kind: "client", number: 1, label: LABEL, ready: false, revision: consentRevision(listed), journal: { consent: "none", words: null, tabConsent: "none" } }]]);
   assert.deepEqual(view.json.words, { journal: { version: 2, text: JOURNAL_CONSENT_WORDS }, tab: { text: TAB_CONSENT_WORDS } });
   const clients = await (await request(`${s.base}/v1/runner/clients`, { headers: { origin: s.base } })).json();
@@ -536,6 +542,7 @@ async function peoplePage(t, { view, launcher = "on", answers = {} }) {
   const fetched = [];
   const asked = [];
   const page = { confirm: true, view };
+  const forgottenCases = [];
   const queues = Object.fromEntries(Object.entries(answers).map(([url, list]) => [url, [...list]]));
   const context = vm.createContext({
     document,
@@ -544,6 +551,13 @@ async function peoplePage(t, { view, launcher = "on", answers = {} }) {
     setTimeout,
     $: (selector) => document.querySelector(selector),
     runnerTrial: { launcher },
+    runnerCases: { buckets: new Map() },
+    caseEpoch: (epoch) => typeof epoch === "string" && epoch.length > 0 ? epoch : null,
+    CASE_EPOCH_CHANGED: "RUNNER_CASE_EPOCH_CHANGED",
+    forgetRunnerCase: (caseId) => {
+      forgottenCases.push(caseId);
+      vm.runInContext(`clearRunnerJournalForCase(${JSON.stringify(caseId)})`, context);
+    },
     fetch: async (url, init = {}) => {
       fetched.push({ url, method: init.method ?? "GET", body: init.body ?? null, ...(init.body && typeof init.body !== "string" ? { headers: init.headers } : {}) });
       if (url === "/v1/runner/people") return page.view ? { ok: true, status: 200, json: async () => structuredClone(page.view) } : { ok: false, status: 503, json: async () => ({}) };
@@ -563,14 +577,14 @@ async function peoplePage(t, { view, launcher = "on", answers = {} }) {
   const button = (rowIndex, words) => [...document.querySelectorAll("#runner-people li")[rowIndex].querySelectorAll("button")].find((node) => node.textContent === words);
   const settle = () => new Promise((resolve) => { setTimeout(resolve, 10); });
   const stored = () => JSON.stringify({ local: { ...dom.window.localStorage }, session: { ...dom.window.sessionStorage }, href: dom.window.location.href });
-  return { document, context, fetched, asked, page, rows, button, settle, stored, changes: () => changedCases.length, changedCases };
+  return { document, context, fetched, asked, page, rows, button, settle, stored, changes: () => changedCases.length, changedCases, forgottenCases };
 }
 
 const wordsView = { journal: { version: 2, text: JOURNAL_CONSENT_WORDS }, tab: { text: TAB_CONSENT_WORDS } };
 const viewOf = (entries) => ({ people: entries, words: wordsView });
 const REVISION = "0123456789abcdef";
 const ownEntry = (consent = "none") => ({ caseId: OWN, kind: "own", number: null, label: null, ready: true, revision: REVISION, journal: { consent, words: consent === "none" ? null : 2 } });
-const clientEntry = (journal, { ready = true, label = LABEL, caseId = CASE_A, number = 1 } = {}) => ({ caseId, kind: "client", number, label, ready, revision: REVISION, journal: { consent: "none", words: null, tabConsent: "none", ...journal } });
+const clientEntry = (journal, { ready = true, label = LABEL, caseId = CASE_A, number = 1, epoch = "synthetic-case-epoch" } = {}) => ({ caseId, epoch, kind: "client", number, label, ready, revision: REVISION, journal: { consent: "none", words: null, tabConsent: "none", ...journal } });
 
 test("the People tab lists You and each client by number and label as text, says who is ready only after a restart, and offers each consent in the words the server gives", async (t) => {
   const markup = `<b>${PLANTED}</b>`;
@@ -598,6 +612,7 @@ test("the People tab lists You and each client by number and label as text, says
   assert.equal(p.document.querySelector("#runner-people-status").textContent, "Recorded, with the time. It holds at once if it already stood when the runner last started, otherwise from its next start; a journal is used only once it has a copy that passed its cold test.");
   assert.equal(p.changes(), 1);
   assert.deepEqual(p.changedCases, [CASE_B], "reconcile the client's conversations after recording journal consent");
+  assert.deepEqual(p.forgottenCases, [CASE_B], "forget all cached state of the affected case");
   // Record consent for a client with none: the tab alone is refused on the page too.
   p.button(1, "Record consent").click();
   const ticks = [...p.document.querySelectorAll("#runner-consent-questions input")];
@@ -635,6 +650,7 @@ test("each consent is withdrawn from the same place after the page asks once; a 
   ]);
   assert.equal(p.document.querySelector("#runner-people-status").textContent, "Withdrawn, with the time: it holds at once.");
   assert.deepEqual(p.changedCases, [CASE_B], "reconcile the client's conversations after withdrawing journal consent");
+  assert.deepEqual(p.forgottenCases, [CASE_B], "forget all cached state of the affected case");
   p.page.confirm = false;
   p.button(2, "Withdraw Journal-tab consent").click();
   await p.settle();
@@ -706,10 +722,18 @@ const cancelRoute = "/v1/runner/journal/cancel";
 const keyRoute = "/v1/runner/journal/copy-key";
 const stampConsent = (words) => ({ confirmed_at: T0, withdrawn_at: null, words });
 const inventedText = Buffer.from("﻿Quillabrandt prologue.\n\nDate: March 20, 2020\n\nFirst invented line.\n\n## 3/4/2020\n\nSecond invented line.\n\nMonday\n\nThird invented line.");
-const upload = (base, caseId, kind, bytes, extra = {}, requestOptions = {}) => request(`${base}${previewRoute}`, {
-  method: "POST", headers: { "content-type": "application/octet-stream", "x-runner-case": caseId,
-    "x-runner-journal-kind": kind, origin: base, ...extra }, body: bytes, ...requestOptions
-});
+async function upload(base, caseId, kind, bytes, extra = {}, requestOptions = {}) {
+  let epoch;
+  if (!Object.hasOwn(extra, "x-runner-epoch")) {
+    try { epoch = (await journalEpochsByBase.get(base)?.caseEpoch(caseId))?.epoch; }
+    catch (error) { if (error.code !== "RUNNER_JOURNAL_CASE_DELETING") throw error; }
+  }
+  return request(`${base}${previewRoute}`, {
+    method: "POST", headers: { "content-type": "application/octet-stream", "x-runner-case": caseId,
+      "x-runner-journal-kind": kind, origin: base, ...(epoch ? { "x-runner-epoch": epoch } : {}), ...extra },
+    body: bytes, ...requestOptions
+  });
+}
 async function setWords(home, ...words) {
   const list = await readRunnerClients(home);
   list.clients.forEach((person, index) => { person.journal.consent = words[index] ?? null; });
@@ -1192,6 +1216,24 @@ test("a BOM-prefixed text preview writes no journal material, shows only counts,
   assert.equal((await readRunnerClients(s.home)).clients[0].journal.corpus_id, null);
   await s.trial.flushLogs();
   assert.doesNotMatch(JSON.stringify([result, consoleLines, await fs.readdir(s.home, { recursive: true })]), new RegExp(PLANTED, "u"));
+});
+
+test("Add journal refuses an earlier epoch before reading a request body", async (t) => {
+  const trial = await trialServer(t);
+  const [caseId] = trial.clientCases;
+  await setWords(trial.home, stampConsent(2));
+  const fromPeople = async () => (await people(trial.base)).json.people.find((person) => person.caseId === caseId);
+  const before = await fromPeople();
+  assert.equal((await post(trial.base, "/v1/runner/consent", { caseId, action: "withdraw", parts: ["journal"] })).status, 200);
+  const withdrawn = await fromPeople();
+  assert.equal((await post(trial.base, "/v1/runner/consent", { caseId, action: "confirm", parts: ["journal"], words: 2, revision: withdrawn.revision })).status, 200);
+  assert.notEqual((await fromPeople()).epoch, before.epoch);
+  let reads = 0;
+  const stale = await upload(trial.base, caseId, "text", inventedText, { "x-runner-epoch": before.epoch }, { onBodyRead() { reads += 1; } });
+  assert.equal(reads, 0, "a stale upload leaves the request body unread");
+  assert.equal(stale.status, 409);
+  assert.deepEqual(await stale.json(), { code: "RUNNER_CASE_EPOCH_CHANGED", error: "This conversation changed: reload." });
+  assert.equal((await upload(trial.base, caseId, "text", inventedText)).status, 200, "the confirmed epoch can preview");
 });
 
 test("preview slot and HTTP response publication hold the withdrawal lock", async (t) => {
@@ -1684,6 +1726,7 @@ test("People uploads bytes without a filename, shows both date orders and the ne
   assert.equal(request.headers["content-type"], "application/octet-stream");
   assert.equal(request.headers["x-runner-case"], CASE_A);
   assert.equal(request.headers["x-runner-journal-kind"], "text");
+  assert.equal(request.headers["x-runner-epoch"], "synthetic-case-epoch");
   assert.doesNotMatch(JSON.stringify([request.url, request.headers]), new RegExp(filename, "u"));
   assert.equal(p.stored(), initialStorage);
   const counts = p.document.querySelector("#runner-journal-counts");

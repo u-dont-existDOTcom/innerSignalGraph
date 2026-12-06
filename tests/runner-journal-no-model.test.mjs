@@ -208,8 +208,10 @@ async function runnerFixture(t, { closePage = () => {}, beforeListen = async () 
 
   const request = (route, options) => guard.pageFetch(base, route, options);
   const post = (route, json) => request(route, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(json) });
-  const uploadSealed = (sealed) => request("/v1/runner/journal/preview", { method: "POST", headers: {
-    "content-type": "application/octet-stream", "x-runner-case": clientCaseId, "x-runner-journal-kind": "sealed"
+  const epochAccess = createJournalAccess({ trialDir: home, underLock: (operation) => operation() });
+  const uploadSealed = async (sealed) => request("/v1/runner/journal/preview", { method: "POST", headers: {
+    "content-type": "application/octet-stream", "x-runner-case": clientCaseId, "x-runner-journal-kind": "sealed",
+    "x-runner-epoch": (await epochAccess.caseEpoch(clientCaseId)).epoch
   }, body: JSON.stringify(sealed) });
   const makeSealed = async (recipientPublicKey) => {
     const grant = journalStepGrant(prepared.caseId, "copy");
@@ -282,7 +284,7 @@ test("Production People, Add journal and all four file previews never call a mod
   $("#runner-client").value = clientCaseId;
   $("#runner-client").dispatchEvent(new Event("change"));
   await waitFor(() => assert.ok(guard.pageRequests.includes("POST /v1/runner/reconcile")));
-  await waitFor(() => assert.ok(guard.pageRequests.includes("GET /v1/case/state")));
+  await waitFor(() => assert.equal($("#therapy-send").disabled, false, "the real reconcile has finished"));
   document.querySelector('[data-tab="people"]').click();
   await waitFor(() => assert.match($("#runner-people").textContent, /Invented journal client/u));
   const action = (words) => {

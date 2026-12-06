@@ -1,11 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { RuntimeError } from "../core/errors.mjs";
 import { withPrivateCaseReadGuard } from "../storage/private-case-store.mjs";
 import { withOpenedRegularFile } from "../core/opened-regular-file.mjs";
 import {
-  journalConsentCurrent, journalConsentRevision, journalConsentWords, readColdTestAttempt, readColdTestMarker, readColdTestReceipt, readQuestionsHeldBack,
+  consentRevision, journalConsentCurrent, journalConsentRevision, journalConsentWords, readColdTestAttempt, readColdTestMarker, readColdTestReceipt, readQuestionsHeldBack,
   readReadingHeldBack, readRunnerClients, removeColdTestReceipts, runnerCasesView, runnerListEntry, runnerPeopleView, updateRunnerJournal,
   addQuestionsHeldBack, clientJournalFolder as journalFolder, readPrivateFile
 } from "./clients.mjs";
@@ -19,6 +19,7 @@ import { RUNNER_TRIAL_CASE_ID_PATTERN } from "./switch.mjs";
 const DELETION_GENERATIONS_FILE = "case-deletion-generations.json";
 const DELETION_GENERATION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const isGeneration = (value) => typeof value === "string" && DELETION_GENERATION.test(value);
+export const epochChanged = () => new RuntimeError("This conversation changed: reload.", { code: "RUNNER_CASE_EPOCH_CHANGED" });
 
 const refusal = (reason) => {
   const [message, code] = {
@@ -59,23 +60,31 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
     try { generations = JSON.parse(contents); } catch { throw invalid(); }
     if (!generations || Object.getPrototypeOf(generations) !== Object.prototype || Object.entries(generations).some(([id, value]) =>
       !RUNNER_TRIAL_CASE_ID_PATTERN.test(id) || (!isGeneration(value) &&
-        !(value && Object.keys(value).length === 2 && value.pending === true && isGeneration(value.generation))))) throw invalid();
+        !(value && Object.keys(value).length === 2 && isGeneration(value.generation)
+          && (value.pending === true || (typeof value.cleared_withdrawal === "string" && value.cleared_withdrawal.length <= 300)))))) throw invalid();
     return generations;
   }
 
   async function deletionState(caseId) {
     const value = (await deletionGenerations())[caseId];
-    return { generation: typeof value === "string" ? value : value?.generation ?? null, pending: value?.pending === true };
+    return {
+      generation: typeof value === "string" ? value : value?.generation ?? null,
+      pending: value?.pending === true,
+      clearedWithdrawal: value?.cleared_withdrawal
+    };
   }
 
   const writeDeletionGenerations = (generations) => writePrivateTrialFile(generationFile, `${JSON.stringify(generations, null, 2)}\n`);
 
   // Publish both parts of the deletion fence in one replacement before draining. A later failure
   // leaves the durable mark in place, even if this runner exits before the owner retries Delete.
-  function beginDeletion(caseId, options) {
+  function beginDeletion(caseId, { expectedEpoch, ...options } = {}) {
     return lock(async () => {
       if (!RUNNER_TRIAL_CASE_ID_PATTERN.test(caseId)) throw refusal("unknown");
       const generations = await deletionGenerations();
+      if (expectedEpoch !== undefined && generations[caseId]?.pending !== true) {
+        if (expectedEpoch !== (await caseEpoch(caseId)).epoch) throw epochChanged();
+      }
       const generation = randomUUID();
       generations[caseId] = { generation, pending: true };
       await writeDeletionGenerations(generations);
@@ -88,10 +97,43 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
       const generations = await deletionGenerations();
       if (generations[caseId]?.generation !== generation || generations[caseId]?.pending !== true) throw refusal("deleted");
       return operation(async () => {
-        generations[caseId] = generation;
+        const entry = runnerListEntry(await readList(), caseId)?.entry;
+        generations[caseId] = entry?.journal?.consent?.withdrawn_at
+          ? { generation, cleared_withdrawal: journalConsentRevision(entry) } : generation;
         await writeDeletionGenerations(generations);
       });
     }, options);
+  }
+
+  function caseEpoch(caseId, { checkDeletion = () => {}, list } = {}) {
+    return lock(async () => {
+      checkDeletion();
+      const { generation, pending, clearedWithdrawal } = await deletionState(caseId);
+      if (pending) throw refusal("pending");
+      const found = runnerListEntry(list ?? await readList(), caseId);
+      const entry = found?.kind === "client" ? found.entry : null;
+      return {
+        epoch: createHash("sha256").update(JSON.stringify([caseId, consentRevision(entry), generation])).digest("base64url"),
+        binding: entry ? { revision: journalConsentRevision(entry), generation } : undefined,
+        withdrawn: Boolean(entry?.journal?.consent?.withdrawn_at) && clearedWithdrawal !== journalConsentRevision(entry)
+      };
+    });
+  }
+
+  async function withCaseEpoch(caseId, expected, operation) {
+    return lock(async () => {
+      const current = await caseEpoch(caseId);
+      if (expected !== current.epoch) throw epochChanged();
+      return operation(current);
+    });
+  }
+
+  async function caseListWithEpoch(view, key, list) {
+    const rows = await Promise.all(view[key].map(async (row) => {
+      try { return { ...row, epoch: (await caseEpoch(row.caseId, { list })).epoch }; }
+      catch (error) { if (error?.code === "RUNNER_JOURNAL_CASE_DELETING") return row; throw error; }
+    }));
+    return { ...view, [key]: rows };
   }
 
   async function requireNoPendingDeletion(caseId) {
@@ -363,17 +405,21 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
   }
 
   return Object.freeze({
-    lock, admit, admitDeletionFence, beginDeletion, finishDeletion, requireNoPendingDeletion, rollbackSealedCopy,
+    lock, admit, caseEpoch, withCaseEpoch, admitDeletionFence, beginDeletion, finishDeletion, requireNoPendingDeletion, rollbackSealedCopy,
     clientList: () => readList(),
     cleanupColdTestAttempt: (caseId, attempt, cleanup) => lock(async () => {
       const marked = await readColdTestAttempt(trialDir, caseId);
       if (marked === attempt) await cleanup();
       return marked !== null && marked !== attempt;
     }),
-    people: (input) => lock(async () => runnerPeopleView({ ...input, list: await readList() })),
+    people: (input) => lock(async () => {
+      const list = await readList();
+      return caseListWithEpoch(runnerPeopleView({ ...input, list }), "people", list);
+    }),
     conversationCases({ ownCaseId, grantedCaseIds }, publish) {
       return lock(async () => {
-        const { clients } = await readList();
+        const list = await readList();
+        const { clients } = list;
         const passed = new Set();
         for (const client of clients) {
           if (!grantedCaseIds.includes(client.case_id) || client.journal.corpus_id === null) continue;
@@ -381,7 +427,7 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
           const receipt = await ticket?.readColdTestReceipt().catch(() => null);
           if (receipt?.rule === COLD_TEST_RULE.version && receipt.corpus_id === client.journal.corpus_id) passed.add(client.case_id);
         }
-        return publish(runnerCasesView({ ownCaseId, clients, grantedCaseIds, receiptsFor: (caseId) => passed.has(caseId) }));
+        return publish(await caseListWithEpoch(runnerCasesView({ ownCaseId, clients, grantedCaseIds, receiptsFor: (caseId) => passed.has(caseId) }), "cases", list));
       });
     },
     addClient: (input) => lock(() => addRunnerClientLocked({ ...input, trialDir })),

@@ -1,3 +1,4 @@
+import { epochChanged } from "./journal-access.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createSubprocessRegistry } from "../core/subprocess.mjs";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
@@ -7,6 +8,7 @@ import { RUNNER_LOG_FILE, createRunnerLogWriter, runnerClientLogFile, runnerLogF
 import { forgetClientCopy, removeClientJournalFolder } from "./clients.mjs";
 import { createTrialFolderLockTracker } from "./folder-lock.mjs";
 import { runnerTurnDetailsFromRecord } from "./turn-details.mjs";
+import { projectRunnerEpoch } from "./epoch-view.mjs";
 import { createPrivateTherapyTurnController } from "../supervisor/private-therapy-turn-controller.mjs";
 import { cutRuleParts } from "./rule-parts.mjs";
 import { DEFAULT_RUNNER_SETTINGS, createRunnerTrialRuntime } from "./runtime.mjs";
@@ -167,7 +169,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   // has the vault's part alone.
   const deletionScope = new AsyncLocalStorage();
   const deletingSource = Object.create(privateCaseSource, { deletePrivateCase: { value: async (caseId, ...rest) => {
-    if (!clientCases.has(caseId) || !trialDirectory) return deleteFromVault(caseId, ...rest);
+    if (!trialDirectory) return deleteFromVault(caseId, ...rest);
     const attempt = deletionScope.getStore();
     let deleted;
     const left = [];
@@ -175,8 +177,10 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
       await journalAccess.finishDeletion(caseId, attempt.generation, async (retire) => {
         deleted = await deleteFromVault(caseId, ...rest);
         const keepSource = deleted?.cleanup_left?.includes("VAULT_CLEANUP") === true;
-        await clearOrName(left, "JOURNAL_LIST", () => forgetClientCopy(trialDirectory, caseId, { keepSource }));
-        await clearOrName(left, "JOURNAL_FOLDER", () => removeClientJournalFolder(trialDirectory, caseId));
+        if (clientCases.has(caseId)) {
+          await clearOrName(left, "JOURNAL_LIST", () => forgetClientCopy(trialDirectory, caseId, { keepSource }));
+          await clearOrName(left, "JOURNAL_FOLDER", () => removeClientJournalFolder(trialDirectory, caseId));
+        }
         if (!keepSource && left.length === 0) await clearOrName(left, "JOURNAL_DELETE_FENCE", async () => {
           await retire();
           attempt.completed = true;
@@ -213,6 +217,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     const checkAdmission = admission ? () => journalSteps.check(admission) : undefined;
     return subprocesses.run({ caseId: input.caseId, kind: "reply" }, async () => {
       let logScheduled = false;
+      let epochRefused = false;
       // Register the deferred log before a page can read the response and
       // flush it. Keep its deferred read outside the page's case-open guard.
       const scheduleLog = AsyncLocalStorage.bind(() => {
@@ -222,34 +227,57 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
       });
       try {
         const request = { ...input, checkAdmission };
-        if (publish) {
+        if (journalAccess || publish) {
           // A withdrawal and reconfirmation cannot interleave between the
           // deletion generation and the page's original consent ticket.
-          const { fence, admittedJournalTicket } = journalAccess && clientCases.has(input.caseId)
-            ? await journalAccess.lock(async () => ({
-              fence: await journalAccess.admitDeletionFence(input.caseId, checkAdmission),
-              admittedJournalTicket: await runtime.admitReplyConsent(input.caseId, checkAdmission)
-            })) : {};
-          const commitPublication = fence?.commit ?? ((send) => {
-            const publish = () => { checkAdmission?.(); return send(); };
-            return journalAccess ? journalAccess.lock(publish) : publish();
+          const requireEpoch = Boolean(journalAccess && input.requireEpoch);
+          const { fence, admittedJournalTicket, caseEpoch } = journalAccess
+            ? await journalAccess.lock(async () => {
+              const caseEpoch = await journalAccess.caseEpoch(input.caseId, { checkDeletion: checkAdmission });
+              if (requireEpoch && input.epoch !== caseEpoch.epoch) {
+                epochRefused = true;
+                throw epochChanged();
+              }
+              return {
+                caseEpoch,
+                fence: await journalAccess.admitDeletionFence(input.caseId, checkAdmission),
+                admittedJournalTicket: await runtime.admitReplyConsent(input.caseId, checkAdmission)
+              };
+            }) : {};
+          const withEpoch = (work) => journalAccess
+            ? journalAccess.withCaseEpoch(input.caseId, caseEpoch.epoch, work)
+            : work();
+          const commitPublication = (send) => withEpoch(() => {
+            checkAdmission?.();
+            return send();
           });
           const publishWithLog = (payload) => {
             checkAdmission?.();
             scheduleLog();
-            return publish(payload);
+            return publish({ ...payload, ...(caseEpoch ? { epoch: caseEpoch.epoch } : {}) });
           };
-          const run = () => operation({ ...request, admittedJournalTicket, commitPublication, publish: publishWithLog });
+          const run = () => operation({ ...request, admittedJournalTicket, caseEpoch,
+            ...(publish ? { commitPublication, publish: publishWithLog } : {}),
+            beginInEpoch: withEpoch });
           return await (fence ? fence.readCase(run) : run());
         }
-        if (!journalGate && clientCases.has(input.caseId)) await journalAccess?.requireNoPendingDeletion(input.caseId);
         const result = await operation(request);
         checkAdmission?.();
         return result;
       }
-      finally { scheduleLog(); }
+      finally { if (!epochRefused) scheduleLog(); }
     });
   });
+  const readForPage = async ({ caseId, authContext }, project, publish) => {
+    const read = async () => {
+      const current = await journalAccess?.caseEpoch(caseId);
+      const record = current?.withdrawn ? null : await loadExisting(caseId, authContext);
+      const result = project(projectRunnerEpoch(caseId, record, current?.binding));
+      if (!publish) return result;
+      return publish(result && current ? { ...result, epoch: current.epoch } : result);
+    };
+    return journalAccess ? journalAccess.lock(read) : read();
+  };
   const loggedController = Object.freeze({
     ...controller,
     workGate,
@@ -268,11 +296,11 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     // the case's queue is taken, and none is admitted until the deletion is over.
     async deleteCase(input) {
       return workGate.run("deletion", async () => {
-        const forClient = Boolean(journalAccess && clientCases.has(input?.caseId));
-        const attempt = { generation: null, completed: !forClient };
-        const mark = forClient ? async () => {
+        const fenced = Boolean(journalAccess);
+        const attempt = { generation: null, completed: !fenced };
+        const mark = fenced ? async () => {
           await privateCaseSource.authorizeCase?.(input.caseId, input.authContext, PRIVATE_CASE_SCOPES.WRITE);
-          attempt.generation = await journalAccess.beginDeletion(input.caseId, { waitMs: DELETE_LOCK_WAIT_MS });
+          attempt.generation = await journalAccess.beginDeletion(input.caseId, { waitMs: DELETE_LOCK_WAIT_MS, expectedEpoch: input.epoch });
         } : undefined;
         const release = journalSteps ? await journalSteps.stopForDeletion(input?.caseId, mark) : () => {};
         try {
@@ -286,10 +314,18 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
       });
     },
     journalSteps,
+    caseEpoch: journalAccess?.caseEpoch,
+    withCaseEpoch: journalAccess?.withCaseEpoch,
     // Only with the kept plan on, as the server asks of a controller (src/server/create-server.mjs).
-    ...(typeof controller.deleteKeptPlan === "function" ? { deleteKeptPlan: (input) => workGate.run("deletion", () => controller.deleteKeptPlan(input)) } : {}),
-    async runLog({ caseId, authContext }) { return runnerLogFromRecord(await loadExisting(caseId, authContext)); },
-    async turnDetails({ caseId, turn, authContext }) { return runnerTurnDetailsFromRecord(await loadExisting(caseId, authContext), turn); },
+    ...(typeof controller.deleteKeptPlan === "function" ? {
+      deleteKeptPlan: (input) => workGate.run("deletion", () => {
+        if (!input.requireEpoch || !journalAccess) return controller.deleteKeptPlan(input);
+        return controller.inCaseQueue(input.caseId, () => journalAccess.withCaseEpoch(input.caseId, input.epoch,
+          () => runtime.deleteKeptPlans(input)));
+      })
+    } : {}),
+    runLog: (input, publish) => readForPage(input, runnerLogFromRecord, publish),
+    turnDetails: (input, publish) => readForPage(input, (record) => runnerTurnDetailsFromRecord(record, input.turn), publish),
     // At start, each case's log is rewritten from its stored turns: the owner's with the owner's token, each client's with its own.
     startRunLog(authContext, caseAuthContexts = new Map()) {
       if (config.runnerTrialCaseId) logWriter.schedule(config.runnerTrialCaseId, authContext);

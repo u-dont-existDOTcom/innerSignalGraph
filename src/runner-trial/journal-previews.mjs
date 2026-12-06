@@ -31,6 +31,7 @@ export const JOURNAL_UPLOAD_STATUS = Object.freeze({
   RUNNER_JOURNAL_KIND: 400,
   RUNNER_JOURNAL_MISMATCH: 400,
   RUNNER_JOURNAL_FILE_INVALID: 400,
+  RUNNER_CASE_EPOCH_CHANGED: 409,
   RUNNER_JOURNAL_PREVIEW_GONE: 404,
   RUNNER_JOURNAL_NOT_READY: 409,
   RUNNER_JOURNAL_CASE_DELETING: 409,
@@ -223,7 +224,7 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
     return kept;
   }
 
-  async function preview({ caseId, kind, uploadId, readBytes, signal, publish = () => {} }) {
+  async function preview({ caseId, kind, uploadId, readBytes, signal, requireEpoch = false, epoch, publish = () => {} }) {
     checkKind(kind);
     if (uploadId !== undefined && (typeof uploadId !== "string" || !UPLOAD_ID.test(uploadId) || requests.has(uploadId))) {
       throw error("VALIDATION_ERROR", "The journal upload ID is invalid or already in use.");
@@ -237,9 +238,10 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
     if (uploadId !== undefined) requests.set(uploadId, { caseId, controller });
     try {
       const result = await track(ticket, async () => {
-        const consent = await journalAccess.admit(caseId, {
+        const admitConsent = () => journalAccess.admit(caseId, {
           minimumWords: kind === "sealed" ? 1 : 2, signal: uploadSignal, checkDeletion: () => check(ticket)
         });
+        const consent = await (requireEpoch ? journalAccess.withCaseEpoch(caseId, epoch, admitConsent) : admitConsent());
         requireReady(ticket);
         slot.consent = consent;
         const rereadConsent = async () => {
