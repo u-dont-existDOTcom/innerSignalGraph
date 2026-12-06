@@ -49,7 +49,7 @@ import { RESPONSE_EVIDENCE_SETTING } from "../src/core/on-off-setting.mjs";
 import { isOutside } from "../src/core/private-path.mjs";
 import { RUNNER_ROLES, validateRunnerTrialSettings } from "../src/runner-trial/settings.mjs";
 import { JOURNAL_CONSENT_WORDS, JOURNAL_CONSENT_WORDS_VERSION, journalConsentCurrent, journalConsentState, readRunnerClients } from "../src/runner-trial/clients.mjs";
-import { CREDENTIALS_FILE, RUNNER_TRIAL_PRINCIPAL as PRINCIPAL, addRunnerClientLocked, newCaseKeys, readTrialCredentials, recordRunnerConsentLocked, validCaseKeys, writePrivateFile } from "../src/runner-trial/people.mjs";
+import { CREDENTIALS_FILE, RUNNER_TRIAL_PRINCIPAL as PRINCIPAL, addRunnerClientLocked, newCaseKeys, readTrialCredentials, recordRunnerConsent, validCaseKeys, writePrivateFile } from "../src/runner-trial/people.mjs";
 import { TrialFolderLockError, acquireTrialFolderLock as acquireFolderLock, folderLockLeftNotice, releaseAfterFailure, withTrialFolderLock as withFolderLock } from "../src/runner-trial/folder-lock.mjs";
 import {
   RUNNER_RULES_ROOT,
@@ -357,18 +357,21 @@ export async function addClient({ home, label, now = () => new Date(), lockWaitM
 }
 
 // Start and the running page record consent through the same list writer and lock.
-export async function setJournalConsent({ home, number, action, now = () => new Date(), lockWaitMs = COMMAND_LOCK_WAIT_MS }) {
+export async function setJournalConsent(options) {
+  const { wordsChanged, ...result } = await changeTerminalJournalConsent(options);
+  return result;
+}
+
+async function changeTerminalJournalConsent({ home, number, action, now = () => new Date(), lockWaitMs = COMMAND_LOCK_WAIT_MS }) {
   const resolved = checkTrialHome(home);
   if (!["confirm", "withdraw"].includes(action)) throw new StartError("--journal-consent must be confirm or withdraw.");
-  return withTrialFolderLock(resolved, async () => {
-    if (!Number.isSafeInteger(number) || number < 1) throw new StartError("There's no client with that number.");
-    try {
-      const { changed, state } = await recordRunnerConsentLocked({
-        trialDir: resolved, number, part: "journal", action, words: JOURNAL_CONSENT_WORDS_VERSION, now
-      });
-      return { changed, state };
-    } catch (error) { throw new StartError(error.message); }
-  }, { waitMs: lockWaitMs });
+  if (!Number.isSafeInteger(number) || number < 1) throw new StartError("There's no client with that number.");
+  try {
+    return await recordRunnerConsent({
+      trialDir: resolved, number, part: "journal", action, words: JOURNAL_CONSENT_WORDS_VERSION, now,
+      lockOptions: { waitMs: lockWaitMs }
+    });
+  } catch (error) { throw new StartError(error.message); }
 }
 
 const CONSENT_WORDS = Object.freeze({ none: "no journal consent", confirmed: "journal consent confirmed", withdrawn: "journal consent withdrawn" });
@@ -539,10 +542,11 @@ async function runListCommand(options, home) {
     ? `${JOURNAL_CONSENT_WORDS}\nNumber of the client who agreed to these words: `
     : "Number of the client who withdrew their journal consent: ")).trim();
   if (!/^[1-9][0-9]{0,2}$/u.test(answer)) throw new StartError("That isn't a client's number; nothing was changed.");
-  const result = await setJournalConsent({ home, number: Number(answer), action: options.journalConsent });
-  if (!result.changed) console.log(`Nothing changed: client ${answer} has ${CONSENT_WORDS[result.state]}.`);
-  else if (options.journalConsent === "confirm") console.log(`Recorded: client ${answer}'s journal consent. It holds from the trial's next start; their journal is used only once it has a copy here that passed its cold test.`);
+  const result = await changeTerminalJournalConsent({ home, number: Number(answer), action: options.journalConsent });
+  if (!result.changed && !result.wordsChanged) console.log(`Nothing changed: client ${answer} has ${CONSENT_WORDS[result.state]}.`);
+  else if (options.journalConsent === "confirm") console.log(`Recorded: client ${answer}'s journal consent. If the consent stood when the runner last started, it can take effect at once; otherwise at the next start. Their journal is used only once it has a copy here that passed its cold test.`);
   else console.log(`Recorded: client ${answer} withdrew their journal consent. From now on no retrieval or delivery uses their journal, also while the trial runs.`);
+  if (result.wordsNotSavedAt) console.log("The journal consent words version couldn't be saved.");
   return 0;
 }
 

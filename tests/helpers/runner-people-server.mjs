@@ -25,11 +25,12 @@ export async function leaveEndedProcessLock(home) {
   return { file, text };
 }
 
-export async function runnerPeopleServer(t, { labels = [], evidence = false, reader, beforeStart, enabled = true } = {}) {
+export async function runnerPeopleServer(t, { labels = [], evidence = false, reader, beforeStart, enabled = true, launcher = null } = {}) {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-people-"));
-  let server, credentials, trial;
+  let credentials, trial;
+  const servers = [];
   t.after(async () => {
-    if (server?.listening) await new Promise((resolve) => server.close(resolve));
+    await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
     await trial?.flushLogs();
     await credentials?.close();
     await fs.rm(home, { recursive: true, force: true });
@@ -66,16 +67,20 @@ export async function runnerPeopleServer(t, { labels = [], evidence = false, rea
       })
     });
   }
-  server = createInnerSignalServer({
-    config, providers: createProviders(config), privateCaseAccessService: service,
-    privateAuthContext, privateCaseAuthContexts, privateTherapyController: trial?.controller,
-    runnerTrialEvents: trial?.events
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const base = `http://127.0.0.1:${server.address().port}`;
-  const request = (route, body) => fetch(`${base}${route}`, body === undefined ? { headers: { origin: base } } : {
-    method: "POST", headers: { origin: base, "content-type": "application/json" }, body: JSON.stringify(body)
-  });
-  return { home, caseId, base, request, loadOwner };
+  async function addListener() {
+    const server = createInnerSignalServer({
+      config, providers: createProviders(config), privateCaseAccessService: service,
+      privateAuthContext, privateCaseAuthContexts, privateTherapyController: trial?.controller,
+      runnerTrialEvents: trial?.events, runnerLauncher: launcher
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    servers.push(server);
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const request = (route, body, signal) => fetch(`${base}${route}`, body === undefined ? { headers: { origin: base }, signal } : {
+      method: "POST", headers: { origin: base, "content-type": "application/json" }, body: JSON.stringify(body), signal
+    });
+    return { base, request };
+  }
+  return { home, caseId, ...(await addListener()), addListener, loadOwner };
 }

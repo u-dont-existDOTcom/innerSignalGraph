@@ -112,7 +112,8 @@ list. Opening it, adding a client, changing a consent or encountering a folder l
 People changes no reply code. Its list reads both files without taking the trial folder lock.
 
 `clients.json` keeps the same version 1 format as main so a rollback or an already running server can still read it. The journal
-consent itself remains in `clients.json`. The wording version and Journal-tab consent are kept separately in `consents.json`.
+consent itself remains in `clients.json`. The wording version and Journal-tab consent use `people/consents.json` and a separate
+People lock. Journal withdrawal uses only `clients.json`. Restart and Stop wait while a People change is being saved.
 
 To record consent, choose **Record**, read the exact words shown to the client, and record their answer only if they agree. A
 standing journal consent recorded in the earlier words offers **Ask again in the new words**. Record the Journal-tab consent

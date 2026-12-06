@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { JSDOM } from "jsdom";
 import { addClient, prepareTrialFolder, setJournalConsent } from "../scripts/runner-trial-start.mjs";
 import { readRunnerClients, validateRunnerClients, writeRunnerClients } from "../src/runner-trial/clients.mjs";
+import { acquireTrialFolderLock, TRIAL_FOLDER_LOCK_FILE } from "../src/runner-trial/folder-lock.mjs";
+import { createRunnerTrialRuntime } from "../src/runner-trial/runtime.mjs";
 import { createRunnerJournalGate } from "../src/runner-trial/journal-gate.mjs";
 import { leaveEndedProcessLock, runnerPeopleServer } from "./helpers/runner-people-server.mjs";
 
@@ -32,9 +37,27 @@ const statesOf = (people) => people.filter(({ kind }) => kind === "client").map(
 const writeConsent = (s, caseId, part, action, expected = null, words = 2) =>
   s.request(CONSENT, { caseId, part, action, expected, ...(action === "confirm" ? { words } : {}) });
 const peopleClient = async (s) => (await body(s.request(PEOPLE))).people[1];
-const consentFile = (s) => path.join(s.home, "consents.json");
+const peopleDir = (s) => path.join(s.home, "people");
+const consentFile = (s) => path.join(peopleDir(s), "consents.json");
 const clientFile = (s) => path.join(s.home, "clients.json");
 const snapshot = (s) => Promise.all([fs.readFile(clientFile(s), "utf8"), fs.readFile(consentFile(s), "utf8")]);
+
+async function terminal(s, args, answer) {
+  // Exercise the real terminal entry point with a stand-in TTY, without depending on a platform's PTY utility.
+  const entry = fileURLToPath(new URL("../scripts/runner-trial-start.mjs", import.meta.url));
+  const child = spawn(process.execPath, [
+    "--input-type=module", "--eval",
+    'import { pathToFileURL } from "node:url"; Object.defineProperty(process.stdin, "isTTY", { value: true }); await import(pathToFileURL(process.argv[1]));',
+    "--", entry, ...args, "--dir", s.home
+  ], { stdio: ["pipe", "pipe", "pipe"] });
+  let output = "";
+  child.stdout.on("data", (chunk) => { output += chunk; });
+  child.stderr.on("data", (chunk) => { output += chunk; });
+  const done = once(child, "close");
+  child.stdin.end(`${answer}\r`);
+  assert.deepEqual(await done, [0, null], output);
+  return output;
+}
 
 test("People and the terminal share client keys, numbers, grants, and the two consent records", async (t) => {
   const s = await runnerPeopleServer(t, { labels: ["Existing client"] });
@@ -117,6 +140,7 @@ test("People and the terminal share client keys, numbers, grants, and the two co
   assert.deepEqual((await readJson(consentFile(s))).records[caseId].journal, { confirmed_at: final.clients[1].journal.consent.confirmed_at, words: 2 });
   assert.ok(final.clients[1].journal.consent.withdrawn_at);
   for (const privateFile of [file, consentFile(s)]) assert.equal((await fs.stat(privateFile)).mode & 0o777, 0o600);
+  assert.equal((await fs.stat(peopleDir(s))).mode & 0o777, 0o700);
 });
 
 test("a rollback can read and change the version 1 list, and People ignores mismatched or orphaned records", async (t) => {
@@ -148,41 +172,120 @@ test("a rollback can read and change the version 1 list, and People ignores mism
   assert.deepEqual(await readJson(consentFile(s)), records, "the read doesn't rewrite either file");
   assert.deepEqual(await readJson(clientFile(s)), list);
   await body(s.request(ADD, { label: "Another client" }), 201);
-  assert.equal(Object.hasOwn((await readJson(consentFile(s))).records, orphan), false, "the next write drops stray records");
-
-  // If the metadata rename lands but the client-list write fails, the earlier journal record still controls the gate.
-  const { rename } = fs;
-  const mock = t.mock.method(fs, "rename", (from, to) => {
-    if (to === clientFile(s)) throw Object.assign(new Error("Synthetic list write failure."), { code: "EIO" });
-    return rename(from, to);
-  });
-  assert.equal((await body(writeConsent(s, first.caseId, "journal", "confirm", earlierBuildConsent), 500)).code, "RUNNER_CLIENTS_UNWRITTEN");
-  mock.mock.restore();
-  const after = await peopleClient(s);
-  assert.deepEqual(after.journalRecord, earlierBuildConsent);
-  assert.equal(after.journalConsentWords, 1);
-  assert.equal((await readJson(clientFile(s))).schema_version, 1);
+  assert.deepEqual(await readJson(consentFile(s)), records, "adding a client touches only main's files");
+  await body(writeConsent(s, first.caseId, "tab", "confirm"));
+  const pruned = await readJson(consentFile(s));
+  assert.equal(Object.hasOwn(pruned.records, orphan), false);
+  assert.equal(pruned.records[first.caseId].journal, null, "mismatched wording is dropped on a People write");
 });
 
-test("the consent records file rejects loose permissions, links and invalid records without changing the client list", async (t) => {
+test("failed writes preserve the old words or leave the newly saved journal consent in the earlier words", async (t) => {
   const s = await runnerPeopleServer(t, { labels: ["Client"] });
-  const client = await peopleClient(s);
-  await body(writeConsent(s, client.caseId, "journal", "confirm"));
-  const [clients, saved] = await snapshot(s);
-  const file = consentFile(s);
-  await fs.chmod(file, 0o644);
-  assert.equal((await body(s.request(PEOPLE), 500)).code, "RUNNER_CONSENT_RECORDS_INVALID");
-  await fs.chmod(file, 0o600);
-  await fs.rename(file, file + ".saved");
-  await fs.symlink(file + ".saved", file);
-  assert.equal((await body(s.request(PEOPLE), 500)).code, "RUNNER_CONSENT_RECORDS_INVALID");
-  await fs.unlink(file);
-  await fs.rename(file + ".saved", file);
-  const malformed = JSON.parse(saved);
-  malformed.records[client.caseId].journal.words = 99;
-  await fs.writeFile(file, JSON.stringify(malformed));
-  assert.equal((await body(s.request(PEOPLE), 500)).code, "RUNNER_CONSENT_RECORDS_INVALID");
-  assert.equal(await fs.readFile(clientFile(s), "utf8"), clients);
+  const first = await peopleClient(s);
+  await body(writeConsent(s, first.caseId, "journal", "confirm"));
+  const confirmed = await peopleClient(s);
+  await body(writeConsent(s, first.caseId, "journal", "withdraw", confirmed.journalRecord));
+  const withdrawn = await peopleClient(s);
+  const before = await snapshot(s);
+  const { rename } = fs;
+  let failPath = clientFile(s);
+  const mock = t.mock.method(fs, "rename", (from, to) => {
+    if (to === failPath) throw Object.assign(new Error("Synthetic write failure."), { code: "EIO" });
+    return rename(from, to);
+  });
+  try {
+    const failed = await body(writeConsent(s, first.caseId, "journal", "confirm", withdrawn.journalRecord), 500);
+    assert.equal(failed.code, "RUNNER_CLIENTS_UNWRITTEN");
+    assert.deepEqual(await snapshot(s), before, "a failed main write leaves the old words record intact");
+    assert.equal((await peopleClient(s)).journalConsentWords, 2);
+
+    failPath = consentFile(s);
+    const saved = await body(writeConsent(s, first.caseId, "journal", "confirm", withdrawn.journalRecord));
+    const current = await peopleClient(s);
+    assert.deepEqual(saved, { changed: true, state: "confirmed", wordsNotSavedAt: current.journalRecord.confirmed_at });
+    assert.equal(current.journalConsent, "confirmed");
+    assert.equal(current.journalConsentWords, 1);
+    assert.notEqual(current.journalRecord.confirmed_at, withdrawn.journalRecord.confirmed_at);
+    assert.equal((await fs.readFile(consentFile(s), "utf8")), before[1]);
+    assert.equal((await readJson(clientFile(s))).clients[0].journal.consent.withdrawn_at, null);
+  } finally { mock.mock.restore(); }
+});
+
+test("damaged People records refuse only tab changes and leave all main operations working", async (t) => {
+  for (const damage of ["invalid JSON", "mode 0644", "symlink", "hard link", "directory symlink"]) {
+    await t.test(damage, async (t) => {
+      const s = await runnerPeopleServer(t, { labels: ["Client"] });
+      const { caseId } = await peopleClient(s);
+      await body(writeConsent(s, caseId, "journal", "confirm"));
+      const file = consentFile(s);
+      let preserved = file;
+      if (damage === "invalid JSON") await fs.writeFile(file, "{");
+      if (damage === "mode 0644") await fs.chmod(file, 0o644);
+      if (damage === "symlink" || damage === "hard link") {
+        preserved = path.join(s.home, "original-consents.json");
+        await fs.rename(file, preserved);
+        if (damage === "symlink") await fs.symlink(preserved, file);
+        else await fs.link(preserved, file);
+      }
+      if (damage === "directory symlink") {
+        const other = path.join(s.home, "other-people-directory");
+        await fs.rename(peopleDir(s), other);
+        await fs.symlink(other, peopleDir(s));
+        preserved = path.join(other, "consents.json");
+      }
+      const bytes = await fs.readFile(preserved, "utf8");
+      const current = await peopleClient(s);
+      assert.equal(current.journalConsent, "confirmed");
+      assert.equal(current.journalConsentWords, null);
+      assert.equal(current.tabConsent, "unreadable");
+      for (const action of ["confirm", "withdraw"]) {
+        const refused = await body(writeConsent(s, caseId, "tab", action), 500);
+        assert.equal(refused.code, "RUNNER_CONSENT_RECORDS_INVALID");
+        assert.equal(refused.error.includes(s.home), false);
+      }
+
+      for (const action of ["withdraw", "confirm"]) {
+        const { journalRecord } = await peopleClient(s);
+        const result = await body(writeConsent(s, caseId, "journal", action, journalRecord));
+        assert.equal(result.state, action === "confirm" ? "confirmed" : "withdrawn");
+        assert.equal(Object.hasOwn(result, "wordsNotSavedAt"), action === "confirm");
+        assert.equal(validateRunnerClients(await readJson(clientFile(s))).schema_version, 1);
+      }
+
+      for (const action of ["withdraw", "confirm"]) {
+        const said = await terminal(s, ["--journal-consent", action], "1");
+        assert.match(said, /Recorded: client 1/u);
+        const { clients } = validateRunnerClients(await readJson(clientFile(s)));
+        assert.deepEqual(Object.keys(clients[0].journal.consent).sort(), ["confirmed_at", "withdrawn_at"]);
+        assert.equal(clients[0].journal.consent.withdrawn_at === null, action === "confirm");
+      }
+      await terminal(s, ["--add-client"], "Terminal client");
+      assert.deepEqual(await body(s.request(ADD, { label: "Page client" }), 201), { number: 3 });
+      const started = await prepareTrialFolder({ home: s.home, provider: "codex" });
+      assert.equal(started.caseId, s.caseId);
+      assert.equal(started.clientCount, 3);
+      const credentials = await readJson(started.credentialsPath);
+      assert.deepEqual(credentials.grants[0].case_ids, [s.caseId]);
+      assert.deepEqual(credentials.grants[1].purposes, ["session_use"]);
+      assert.equal(await fs.readFile(preserved, "utf8"), bytes);
+    });
+  }
+});
+
+test("the terminal re-confirms standing earlier words, and says Nothing changed when the words are already recorded", async (t) => {
+  const s = await runnerPeopleServer(t, { labels: ["Client"] });
+  const list = await readRunnerClients(s.home);
+  const record = { confirmed_at: "2026-11-24T08:00:00.000Z", withdrawn_at: null };
+  list.clients[0].journal.consent = record;
+  await writeRunnerClients(s.home, list);
+  const said = await terminal(s, ["--journal-consent", "confirm"], "1");
+  assert.match(said, /Recorded: client 1's journal consent\. If the consent stood when the runner last started, it can take effect at once; otherwise at the next start\./u);
+  const confirmed = await peopleClient(s);
+  assert.deepEqual(confirmed.journalRecord, record, "main leaves the standing consent in place");
+  assert.equal(confirmed.journalConsentWords, 2);
+  const before = await snapshot(s);
+  assert.match(await terminal(s, ["--journal-consent", "confirm"], "1"), /Nothing changed/u);
+  assert.deepEqual(await snapshot(s), before);
 });
 
 for (const part of ["journal", "tab"]) {
@@ -213,6 +316,7 @@ for (const part of ["journal", "tab"]) {
 test("a stalled People read holds no folder lock and a client Delete completes before that read resumes", { timeout: 10000 }, async (t) => {
   const s = await runnerPeopleServer(t, { labels: ["Client"] });
   const { caseId } = await peopleClient(s);
+  await fs.mkdir(peopleDir(s), { mode: 0o700 });
   const sent = await s.request("/v1/therapy/respond", { caseId, exchangeId: "delete-during-people-read", userMessage: "Synthetic text to delete." });
   assert.equal(sent.status, 200);
   await sent.json();
@@ -241,6 +345,156 @@ test("a stalled People read holds no folder lock and a client Delete completes b
     syncBuiltinESMExports();
     await body(reading);
   }
+});
+
+test("Journal-tab changes and conversation operations use different locks", { timeout: 15000 }, async (t) => {
+  const s = await runnerPeopleServer(t, { labels: ["Client"] });
+  const { caseId } = await peopleClient(s);
+  await body(writeConsent(s, caseId, "journal", "confirm"));
+  const holder = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+  const holderDone = once(holder, "close");
+  const lock = await acquireTrialFolderLock(s.home, { pid: holder.pid });
+  try {
+    await body(writeConsent(s, caseId, "tab", "confirm"));
+    const confirmed = await peopleClient(s);
+    await body(writeConsent(s, caseId, "tab", "withdraw", confirmed.tabRecord));
+    assert.equal((await peopleClient(s)).tabConsent, "withdrawn");
+  } finally {
+    await lock.release();
+    holder.stdin.end();
+    await holderDone;
+  }
+
+  const left = await leaveEndedProcessLock(peopleDir(s));
+  assert.equal((await body(writeConsent(s, caseId, "tab", "confirm", (await peopleClient(s)).tabRecord), 409)).code, "RUNNER_PEOPLE_LOCK_LEFT");
+  // Exercise the real approved-reply publication path with a synthetic case known to have read its journal.
+  const turn = { id: "synthetic-approved", state: "APPROVED", current_candidate_id: "synthetic-candidate" };
+  let delivered = false;
+  const gatedRuntime = createRunnerTrialRuntime({
+    privateCaseSource: {
+      loadOrCreate: async () => ({ runtime_turns: [turn], response_evidence_snapshots: [{ source_items: [{ kind: "journal_quotation" }] }] }),
+      async deliverPrivateRuntimeCandidate(client, turnId) {
+        assert.deepEqual([client, turnId], [caseId, turn.id]);
+        assert.ok((await fs.stat(path.join(s.home, TRIAL_FOLDER_LOCK_FILE))).isFile());
+        delivered = true;
+      }
+    },
+    parts: {}, workerFor: () => assert.fail("publication calls no model"), trialDir: s.home,
+    journalGate: { openNow: async () => (await readRunnerClients(s.home)).clients[0].journal.consent.withdrawn_at === null }
+  });
+  await gatedRuntime.deliverApproved({ caseId, runtimeTurn: turn });
+  assert.equal(delivered, true);
+  const sent = await s.request("/v1/therapy/respond", { caseId, exchangeId: "with-people-lock-left", userMessage: "Synthetic turn." });
+  assert.equal(sent.status, 200);
+  await sent.json();
+  const reconciled = await s.request("/v1/runner/reconcile", { caseId, conversation: "current" });
+  assert.equal(reconciled.status, 200);
+  assert.equal((await reconciled.json()).turns.length, 1);
+  const deleted = await s.request("/v1/case/delete", { caseId, confirmation: "DELETE" });
+  assert.equal(deleted.status, 200);
+  assert.equal((await deleted.json()).deleted, true);
+  assert.equal((await prepareTrialFolder({ home: s.home, provider: "codex" })).caseId, s.caseId);
+  assert.equal(await fs.readFile(left.file, "utf8"), left.text);
+});
+
+test("while words are being saved, main can withdraw and re-confirm without inheriting those words", { timeout: 10000 }, async (t) => {
+  const s = await runnerPeopleServer(t, { labels: ["Client"] });
+  const { caseId } = await peopleClient(s);
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const { rename } = fs;
+  const mock = t.mock.method(fs, "rename", async (from, to) => {
+    if (to === consentFile(s)) {
+      entered.resolve();
+      await finish.promise;
+    }
+    return rename(from, to);
+  });
+  const first = writeConsent(s, caseId, "journal", "confirm");
+  try {
+    await Promise.race([entered.promise, first.then(() => assert.fail("confirmation ended before saving the words"))]);
+    assert.ok((await fs.stat(path.join(peopleDir(s), TRIAL_FOLDER_LOCK_FILE))).isFile());
+    await assert.rejects(fs.stat(path.join(s.home, TRIAL_FOLDER_LOCK_FILE)), { code: "ENOENT" });
+    const original = (await peopleClient(s)).journalRecord;
+    const touched = [];
+    const { open } = fs;
+    const observed = t.mock.method(fs, "open", async (file, ...options) => {
+      if (typeof file === "string" && file.startsWith(peopleDir(s) + path.sep)) touched.push(file);
+      return open(file, ...options);
+    });
+    syncBuiltinESMExports();
+    try {
+      await body(writeConsent(s, caseId, "journal", "withdraw", original));
+      await body(s.request(ADD, { label: "Client added while the words write waits" }), 201);
+      assert.deepEqual(touched, [], "journal withdrawal and Add Client never open People files");
+    } finally {
+      observed.mock.restore();
+      syncBuiltinESMExports();
+    }
+    const withdrawn = (await peopleClient(s)).journalRecord;
+    const second = await body(writeConsent(s, caseId, "journal", "confirm", withdrawn));
+    const actual = (await peopleClient(s)).journalRecord;
+    assert.deepEqual(second, { state: "confirmed", changed: true, wordsNotSavedAt: actual.confirmed_at });
+    assert.notEqual(actual.confirmed_at, original.confirmed_at);
+  } finally {
+    finish.resolve();
+    mock.mock.restore();
+    await body(first);
+  }
+  const current = await peopleClient(s);
+  assert.equal(current.journalConsent, "confirmed");
+  assert.equal(current.journalConsentWords, 1, "the slow write cannot mark the new confirmation as version 2");
+});
+
+test("Restart and Stop wait for a People POST across listeners, including after its browser disconnects", { timeout: 10000 }, async (t) => {
+  const asked = [];
+  const s = await runnerPeopleServer(t, { launcher: { ask: async (action) => { asked.push(action); } } });
+  const other = await s.addListener();
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const { rename } = fs;
+  const mock = t.mock.method(fs, "rename", async (from, to) => {
+    if (to === clientFile(s)) {
+      started.resolve();
+      await resume.promise;
+    }
+    return rename(from, to);
+  });
+  const controller = new AbortController();
+  const pending = s.request(ADD, { label: "Save across disconnect" }, controller.signal);
+  const ended = pending.catch((error) => error);
+  const control = (action) => other.request(`/v1/runner/${action}`, { confirmed: true });
+  const busy = async (action) => {
+    const response = await control(action);
+    assert.equal(response.status, 409);
+    assert.deepEqual(await response.json(), {
+      error: "A People change is being saved: try again in a moment.", code: "RUNNER_BUSY", running: ["people"]
+    });
+  };
+  try {
+    await Promise.race([started.promise, ended.then(() => assert.fail("the POST ended before the write was stalled"))]);
+    await busy("restart");
+    await busy("stop");
+    controller.abort();
+    assert.equal((await ended).name, "AbortError");
+    await busy("restart");
+    assert.deepEqual(asked, []);
+  } finally {
+    resume.resolve();
+    mock.mock.restore();
+  }
+  await until(async () => {
+    const response = await control("restart");
+    const json = await response.json();
+    assert.ok([202, 409].includes(response.status));
+    if (response.status === 409) assert.deepEqual(json.running, ["people"]);
+    return response.status === 202;
+  }, "restart admitted once the People write ends");
+  assert.deepEqual(asked, ["restart"]);
+  assert.deepEqual((await readRunnerClients(s.home)).clients.map((entry) => entry.label), ["Save across disconnect"]);
+  assert.deepEqual(await body(s.request(ADD, { label: "Refused after close" }), 503), {
+    error: "The runner is restarting: send it again once the page is back.", code: "RUNNER_CLOSING"
+  });
 });
 
 test("People routes enforce the owner channel, JSON limit, labels, and the same folder lock", async (t) => {
@@ -282,7 +536,7 @@ test("People routes enforce the owner channel, JSON limit, labels, and the same 
 
 async function until(check, description) {
   for (let i = 0; i < 300; i += 1) {
-    if (check()) return;
+    if (await check()) return;
     await delay(10);
   }
   assert.fail(description);
@@ -400,12 +654,25 @@ test("People keeps both emergency lines and the conversation visible during acti
     if (part === "tab" && action === "confirm") assert.match(status.textContent, /only while the journal consent stands/u);
     unchanged();
   }
+  const { rename } = fs;
+  const failWords = t.mock.method(fs, "rename", (from, to) => {
+    if (to === consentFile(s)) throw Object.assign(new Error("Synthetic words write failure."), { code: "EIO" });
+    return rename(from, to);
+  });
+  try {
+    $('button[aria-label="Record Journal consent for client 1"]').click();
+    $("#runner-consent-record").click();
+    await waitForStatus("The words version couldn't be saved");
+    assert.match($("#runner-people-list").textContent, /Journal consent: confirmed \(recorded in the earlier words, version 1/u);
+    unchanged();
+  } finally { failWords.mock.restore(); }
+
   label.value = "Added from the browser";
   $("#runner-add-client-button").click();
   await waitForStatus("already has that label");
   unchanged();
 
-  await leaveEndedProcessLock(s.home);
+  const left = await leaveEndedProcessLock(s.home);
   label.value = "Locked browser add";
   $("#runner-add-client-button").click();
   await waitForStatus("ended and left");
@@ -423,8 +690,30 @@ test("People keeps both emergency lines and the conversation visible during acti
 
   const peopleRequests = requests.slice(requestStart);
   assert.deepEqual(peopleRequests.map(({ route }) => route),
-    [PEOPLE, ADD, PEOPLE, CONSENT, PEOPLE, CONSENT, PEOPLE, CONSENT, PEOPLE, CONSENT, PEOPLE, ADD, ADD, PEOPLE],
+    [PEOPLE, ADD, PEOPLE, CONSENT, PEOPLE, CONSENT, PEOPLE, CONSENT, PEOPLE, CONSENT, PEOPLE, CONSENT, PEOPLE, ADD, ADD, PEOPLE],
     "People never requests the conversation case list or reconcile");
   assert.ok(peopleRequests.every(({ referrerPolicy }) => referrerPolicy === "same-origin"));
   assert.ok(peopleRequests.filter(({ route }) => route === CONSENT).every(({ body }) => Object.hasOwn(JSON.parse(body), "expected")));
+
+  // A full list and open form render after the conversation, even when all fifty client labels have been loaded.
+  await fs.unlink(left.file);
+  const list = await readRunnerClients(s.home);
+  for (let n = list.clients.length + 1; n <= 50; n += 1) {
+    list.clients.push({ case_id: `case-${String(n).padStart(8, "0")}-0000-4000-8000-000000000000`,
+      label: `Synthetic client ${n}`, added_at: list.clients[0].added_at, journal: { corpus_id: null, consent: null } });
+  }
+  await writeRunnerClients(s.home, list);
+  failNetwork = false;
+  $("#runner-people-tab").click();
+  const listNode = $("#runner-people-list");
+  await until(() => listNode.children.length === 51, "People shows all fifty clients and the owner");
+  $('button[aria-label="Ask again in the new words Journal consent for client 1"]').click();
+  assert.equal($("#runner-consent-form").hidden, false);
+  for (const node of [transcript, $("#therapy-form"), fixedLine]) {
+    assert.ok(node.compareDocumentPosition($("#runner-people")) & window.Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+  const maxHeight = Number.parseFloat(window.getComputedStyle(listNode).maxHeight);
+  assert.ok(maxHeight > 0 && maxHeight < window.innerHeight, "the list is bounded by the viewport");
+  assert.equal(window.getComputedStyle(listNode).overflowY, "auto");
+  unchanged();
 });

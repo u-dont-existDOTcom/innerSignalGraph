@@ -460,6 +460,7 @@ const RUNNER_NOT_STOPPED_LINE = "The runner hasn't stopped yet. Reload this page
 const RUNNER_BUSY_WORDS = Object.freeze({ reply: "a reply is being written", deletion: "a case is being deleted" });
 // What the page says when the server refused a Restart or a Stop while work runs, from the kinds it named.
 function runnerBusyText(action, running) {
+  if (Array.isArray(running) && running.includes("people")) return "A People change is being saved: try again in a moment.";
   const what = (Array.isArray(running) ? running : []).filter((kind) => typeof kind === "string" && Object.hasOwn(RUNNER_BUSY_WORDS, kind)).map((kind) => RUNNER_BUSY_WORDS[kind]);
   return `${action === "stop" ? "Stop" : "Restart"} waits while ${what.length ? what.join(" and ") : "the runner is busy"}: try again when it has finished.`;
 }
@@ -1504,17 +1505,24 @@ function renderRunnerPeople() {
       const row = document.createElement("div");
       row.className = "runner-consent-row";
       const label = document.createElement("span");
-      const legacy = part === "journal" && state !== "none" && person.journalConsentWords < peopleListing.words.version;
+      const wordsUnknown = part === "journal" && state !== "none" && person.journalConsentWords === null;
+      const legacy = part === "journal" && person.journalConsentWords === 1;
       const dormant = part === "tab" && state === "confirmed" && person.journalConsent !== "confirmed";
       label.textContent = `${peopleConsentNames[part]}: ${state}`;
-      if (legacy) label.textContent += " (recorded by an earlier build in version 1's words)";
+      if (legacy) label.textContent += " (recorded in the earlier words, version 1)";
+      if (wordsUnknown) label.textContent += " (words version unknown)";
       if (dormant) label.textContent += " (recorded and out of force until journal consent is confirmed again)";
       row.append(label);
-      for (const action of (state === "confirmed" ? (legacy ? ["confirm", "withdraw"] : ["withdraw"]) : ["confirm"])) {
+      if (state === "unreadable") {
+        item.append(row);
+        continue;
+      }
+      const askAgain = legacy || wordsUnknown;
+      for (const action of (state === "confirmed" ? (askAgain ? ["confirm", "withdraw"] : ["withdraw"]) : ["confirm"])) {
         const button = document.createElement("button");
         button.type = "button";
         button.className = "secondary";
-        button.textContent = action === "withdraw" ? "Withdraw" : legacy ? "Ask again in the new words" : "Record";
+        button.textContent = action === "withdraw" ? "Withdraw" : askAgain ? "Ask again in the new words" : "Record";
         button.setAttribute("aria-label", `${button.textContent} ${peopleConsentNames[part]} for client ${person.number}`);
         button.disabled = peopleBusy || (part === "tab" && action === "confirm" && person.journalConsent !== "confirmed");
         button.addEventListener("click", () => showRunnerConsent(person, part, action, button));
@@ -1536,7 +1544,7 @@ function renderRunnerPeople() {
 }
 
 function closeRunnerConsent({ restoreFocus = false } = {}) {
-  if (restoreFocus) peopleConsent?.button.focus();
+  if (restoreFocus) peopleConsent?.button.focus({ preventScroll: true });
   peopleConsent = null;
   $("#runner-consent-form").hidden = true;
 }
@@ -1552,7 +1560,7 @@ function showRunnerConsent(person, part, action, button) {
   $("#runner-consent-effect").textContent = confirming ? confirmationEffect : "A withdrawal holds at once.";
   $("#runner-consent-record").textContent = confirming ? "Record consent" : "Withdraw consent";
   $("#runner-consent-form").hidden = false;
-  $("#runner-consent-heading").focus();
+  $("#runner-consent-heading").focus({ preventScroll: true });
 }
 
 async function requestRunnerPeople(url, body) {
@@ -1575,15 +1583,21 @@ async function updateRunnerPeople(change = null) {
   renderRunnerPeople();
   const status = $("#runner-people-status");
   status.textContent = change ? "Saving…" : "Loading people…";
-  let saved = "";
+  let saved;
   try {
     if (change) saved = await change();
     try {
       peopleListing = await requestRunnerPeople("/v1/runner/people");
-      status.textContent = saved;
+      if (saved?.wordsNotSavedAt) {
+        const person = peopleListing.people.find(({ caseId }) => caseId === saved.caseId);
+        if (person?.journalRecord?.confirmed_at === saved.wordsNotSavedAt) {
+          person.journalConsentWords = 1;
+        }
+      }
+      status.textContent = saved?.message ?? "";
     } catch (error) {
       peopleListing = null;
-      status.textContent = [saved, error.message].filter(Boolean).join(" ");
+      status.textContent = [saved?.message, error.message].filter(Boolean).join(" ");
     }
   } catch (error) {
     status.textContent = error.message;
@@ -1614,7 +1628,7 @@ $("#runner-add-client").addEventListener("submit", (event) => {
   void updateRunnerPeople(async () => {
     await requestRunnerPeople("/v1/runner/people/add", { label: input.value });
     input.value = "";
-    return "Client added. You can choose them after the next Restart.";
+    return { message: "Client added. You can choose them after the next Restart." };
   });
 });
 $("#runner-consent-cancel").addEventListener("click", () => closeRunnerConsent({ restoreFocus: true }));
@@ -1622,10 +1636,13 @@ $("#runner-consent-record").addEventListener("click", () => {
   if (!peopleConsent) return;
   const { caseId, part, action, words, expected } = peopleConsent;
   void updateRunnerPeople(async () => {
-    const { changed } = await requestRunnerPeople("/v1/runner/consent", { caseId, part, action, expected, ...(action === "confirm" ? { words } : {}) });
-    if (!changed) return "The consent was already in this state.";
-    if (action === "withdraw") return "Consent withdrawn. The withdrawal holds at once.";
-    return `Consent recorded. ${part === "journal" ? journalConfirmationEffect : tabConfirmationEffect}`;
+    const { changed, wordsNotSavedAt } = await requestRunnerPeople("/v1/runner/consent", { caseId, part, action, expected, ...(action === "confirm" ? { words } : {}) });
+    if (wordsNotSavedAt) {
+      return { caseId, wordsNotSavedAt, message: "The journal consent stands. The words version couldn't be saved." };
+    }
+    if (!changed) return { message: "The consent was already in this state." };
+    if (action === "withdraw") return { message: "Consent withdrawn. The withdrawal holds at once." };
+    return { message: `Consent recorded. ${part === "journal" ? journalConfirmationEffect : tabConfirmationEffect}` };
   });
 });
 

@@ -1,9 +1,10 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { ValidationError } from "../core/errors.mjs";
+import { RuntimeError, ValidationError } from "../core/errors.mjs";
 import { withOpenedRegularFile } from "../core/opened-regular-file.mjs";
 import { JOURNAL_CONSENT_WORDS_VERSION, syncFolder } from "./clients.mjs";
+import { withTrialFolderLock } from "./folder-lock.mjs";
 import { RUNNER_TRIAL_CASE_ID_PATTERN } from "./switch.mjs";
 
 const RECORDS_FILE = "consents.json";
@@ -39,31 +40,71 @@ function validateRecords(value) {
   return value.records;
 }
 
-// The file holds only People metadata. Main's readers continue to use clients.json alone.
-export async function readConsentRecords(trialDir) {
-  let text;
-  try {
-    text = await withOpenedRegularFile(path.join(trialDir, RECORDS_FILE), (handle, info) => {
-      if ((info.mode & 0o077) !== 0) invalid("consents.json must be private to its owner (mode 0600).");
-      if (typeof process.getuid === "function" && info.uid !== process.getuid()) invalid("consents.json belongs to another user.");
-      return handle.readFile("utf8");
-    });
-  } catch (error) {
-    if (error.code === "ENOENT") return {};
-    if (["ELOOP", "ENXIO", "ERR_NOT_REGULAR_FILE"].includes(error.code)) invalid("consents.json must be a regular file, without following links.");
-    throw error;
+const recordsUnavailable = "People’s consent records are unreadable. Journal-tab consent cannot be changed.";
+
+async function checkedPeopleDirectory(trialDir, { create = false } = {}) {
+  const directory = path.join(trialDir, "people");
+  if (create) {
+    try { await fsp.mkdir(directory, { mode: 0o700 }); }
+    catch (error) { if (error.code !== "EEXIST") throw error; }
   }
-  let value;
-  try { value = JSON.parse(text); } catch { invalid("consents.json must contain valid JSON."); }
-  return validateRecords(value);
+  const info = await fsp.lstat(directory);
+  if (!info.isDirectory() || (info.mode & 0o777) !== 0o700 ||
+      (typeof process.getuid === "function" && info.uid !== process.getuid())) {
+    invalid(recordsUnavailable);
+  }
+  return directory;
 }
 
-// Only callers holding the trial folder's lock write these records.
-export async function writeConsentRecords(trialDir, records, clients) {
-  const ids = new Set(clients.map((client) => client.case_id));
-  const value = { schema_version: 1, records: Object.fromEntries(Object.entries(records).filter(([id]) => ids.has(id))) };
+// The People lock is separate from the trial folder lock used by replies, Delete and the terminal.
+export async function withPeopleLock(trialDir, operation) {
+  const directory = await checkedPeopleDirectory(trialDir, { create: true });
+  try {
+    return await withTrialFolderLock(directory, async () => {
+      const records = await readConsentRecords(trialDir);
+      return operation(directory, records);
+    });
+  } catch (error) {
+    if (error.code === "RUNNER_FOLDER_LOCKED") {
+      throw new RuntimeError("The People records are busy. Try again in a moment.", { code: "RUNNER_PEOPLE_LOCKED" });
+    }
+    if (error.code === "RUNNER_FOLDER_LOCK_LEFT") {
+      throw new RuntimeError("A People change left its lock behind. Once no People change is running, clear the lock in the people folder and try again.", { code: "RUNNER_PEOPLE_LOCK_LEFT" });
+    }
+    throw error;
+  }
+}
+
+// Main's readers continue to use clients.json alone. An absent file has no records, and a bad file is never read through a link.
+export async function readConsentRecords(trialDir) {
+  try {
+    const directory = await checkedPeopleDirectory(trialDir);
+    const value = await withOpenedRegularFile(path.join(directory, RECORDS_FILE), async (handle, info) => {
+      if (info.nlink !== 1 || (info.mode & 0o777) !== 0o600 ||
+          (typeof process.getuid === "function" && info.uid !== process.getuid())) {
+        invalid(recordsUnavailable);
+      }
+      return JSON.parse(await handle.readFile("utf8"));
+    });
+    return validateRecords(value);
+  } catch (error) {
+    if (error.code === "ENOENT") return {};
+    invalid(recordsUnavailable);
+  }
+}
+
+// Hold the People lock for the write. Keep tab consents of known clients and only words that still match the main record.
+export async function writeConsentRecords(directory, records, clients) {
+  const entries = [];
+  for (const { case_id: id, journal: { consent } } of clients) {
+    const record = records[id];
+    if (!record) continue;
+    const journal = record.journal?.confirmed_at === consent?.confirmed_at ? record.journal : null;
+    if (journal || record.tab) entries.push([id, { journal, tab: record.tab }]);
+  }
+  const value = { schema_version: 1, records: Object.fromEntries(entries) };
   validateRecords(value);
-  await writePrivateFile(path.join(trialDir, RECORDS_FILE), `${JSON.stringify(value, null, 2)}\n`);
+  await writePrivateFile(path.join(directory, RECORDS_FILE), `${JSON.stringify(value, null, 2)}\n`);
 }
 
 // Writes a file only you can read (mode 0600) whole or not at all: a new file beside it, then renamed over it.

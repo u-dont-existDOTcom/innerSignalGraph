@@ -47,7 +47,7 @@ import { RUNNER_TRIAL_CASE_ID_PATTERN, RUNNER_TRIAL_CASE_ID_SETTING } from "../r
 import { readColdTestReceipt, readRunnerClients, runnerCasesView } from "../runner-trial/clients.mjs";
 import { withTrialFolderLock } from "../runner-trial/folder-lock.mjs";
 import { isConsentRecord } from "../runner-trial/consent-records.mjs";
-import { addRunnerClientLocked, recordRunnerConsentLocked, runnerPeopleView } from "../runner-trial/people.mjs";
+import { addRunnerClientLocked, recordRunnerConsent, runnerPeopleView } from "../runner-trial/people.mjs";
 import { COLD_TEST_RULE } from "../runner-trial/cold-test-rule.mjs";
 import { runnerTrialDirectory } from "../runner-trial/released-rules.mjs";
 import { isRunnerLauncherLink } from "../runner-trial/launcher-link.mjs";
@@ -240,6 +240,13 @@ const RUNNER_PEOPLE_METHODS = Object.freeze({
   "/v1/runner/people/add": "POST",
   "/v1/runner/consent": "POST"
 });
+// Both loopback listeners use the same work gate and must also count the same People writes.
+const peopleWritesByGate = new WeakMap();
+const RUNNER_PEOPLE_BUSY_WORDS = "A People change is being saved: try again in a moment.";
+const RUNNER_PEOPLE_CLOSING_WORDS = Object.freeze({
+  restart: "The runner is restarting: send it again once the page is back.",
+  stop: "The runner is stopping."
+});
 const RUNNER_PEOPLE_FAILURES = Object.freeze({
   RUNNER_FOLDER_LOCKED: [409, "The trial folder is busy. Try again when the other command has finished."],
   RUNNER_FOLDER_LOCK_LEFT: [409, "A runner-trial command ended and left the trial folder's lock. Once no runner-trial command is running, remove .trial-folder.lock from the trial folder and try again."],
@@ -250,6 +257,8 @@ const RUNNER_PEOPLE_FAILURES = Object.freeze({
   RUNNER_CONSENT_WORDS_OUTDATED: [409],
   RUNNER_CONSENT_CHANGED: [409],
   RUNNER_CONSENT_RECORDS_INVALID: [500],
+  RUNNER_PEOPLE_LOCKED: [409],
+  RUNNER_PEOPLE_LOCK_LEFT: [409],
   RUNNER_TAB_CONSENT_NEEDS_JOURNAL: [409],
   RUNNER_CLIENTS_UNWRITTEN: [500]
 });
@@ -511,6 +520,8 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
   if (launcherLink && !isRunnerLauncherLink(launcherLink)) throw new RuntimeError("The runner launcher's link must be able to ask it.", { code: "BAD_CONFIG" });
   const workGate = launcherLink ? runnerTrial.controller.workGate : null;
   if (launcherLink && !isRunnerWorkGate(workGate)) throw new RuntimeError("A runner launcher needs the trial controller's work gate.", { code: "BAD_CONFIG" });
+  const peopleWrites = (workGate && peopleWritesByGate.get(workGate)) || { count: 0 };
+  if (workGate) peopleWritesByGate.set(workGate, peopleWrites);
   const LAUNCHER_STATES = Object.freeze({ open: "on", restart: "restarting", stop: "stopping" });
   const launcherState = () => (workGate ? LAUNCHER_STATES[workGate.state()] : "off");
   // Built on first use, so a server that never serves a supervisor request never builds a second model runtime.
@@ -720,6 +731,9 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
         const action = RUNNER_CONTROL_ROUTES[url.pathname];
         if (input.confirmed !== true) return send(res, 400, { error: action === "stop" ? "Confirm to stop the runner." : "Confirm to restart the runner.", code: "VALIDATION_ERROR" });
         if (!launcherLink) return send(res, 409, { error: RUNNER_STARTED_FROM_TERMINAL_WORDS, code: "RUNNER_STARTED_FROM_TERMINAL" });
+        if (peopleWrites.count > 0) {
+          return send(res, 409, { error: RUNNER_PEOPLE_BUSY_WORDS, code: "RUNNER_BUSY", running: ["people"] });
+        }
         const closed = workGate.close(action);
         if (!closed.closed && closed.reason === "busy") return send(res, 409, { error: RUNNER_BUSY_WORDS, code: "RUNNER_BUSY", running: [...closed.running] });
         if (!closed.closed) return send(res, 409, { error: "The runner is already restarting or stopping.", code: "RUNNER_CLOSING" });
@@ -730,7 +744,6 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
         }
         return send(res, 202, { action, accepted: true });
       }
-      // People reads the atomic files directly. Only mutations need the folder lock.
       if (Object.hasOwn(RUNNER_PEOPLE_METHODS, url.pathname)) {
         res.setHeader("Cache-Control", "no-store");
         const trialDir = runnerTrialDirectory(config);
@@ -738,36 +751,39 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           return send(res, 404, { error: "Not found" });
         }
         if (supervisorChannelFor(req) !== "owner_ui") throw supervisorError("SUPERVISOR_ORIGIN_REFUSED", "This action is only available from the application on this machine.");
-        assertOwnerChannelRequest(req, { pageGet: req.method === "GET" });
-        const input = req.method === "POST" ? await readRunnerControlBody(req, res) : null;
-        const adding = url.pathname === "/v1/runner/people/add";
-        if (adding && (Object.keys(input).length !== 1 || !Object.hasOwn(input, "label"))) {
-          return send(res, 400, { error: "Give the client label.", code: "VALIDATION_ERROR" });
-        }
-        if (url.pathname === "/v1/runner/consent" &&
-          (!RUNNER_TRIAL_CASE_ID_PATTERN.test(typeof input.caseId === "string" ? input.caseId : "") ||
-            !isConsentRecord(input.expected) ||
-            Object.keys(input).some((key) => !["caseId", "part", "action", "words", "expected"].includes(key)))) {
-          return send(res, 400, { error: "Give a client case and the consent to change.", code: "VALIDATION_ERROR" });
+        const isWrite = req.method === "POST";
+        assertOwnerChannelRequest(req, { pageGet: !isWrite });
+        if (isWrite) {
+          const gateState = workGate?.state() ?? "open";
+          if (gateState !== "open") return send(res, 503, { error: RUNNER_PEOPLE_CLOSING_WORDS[gateState], code: "RUNNER_CLOSING" });
+          // Nothing awaits between admission and counting. A browser disconnect cannot release an active write.
+          peopleWrites.count += 1;
         }
         try {
-          if (req.method === "GET") {
-            return send(res, 200, await runnerPeopleView({ trialDir, grantedCaseIds: privateCaseAuthContexts }));
-          }
-          const body = await withTrialFolderLock(trialDir, async () => {
-            if (adding) {
-              const { number } = await addRunnerClientLocked({ trialDir, label: input.label });
-              return { number };
+          if (!isWrite) return send(res, 200, await runnerPeopleView({ trialDir, grantedCaseIds: privateCaseAuthContexts }));
+          const input = await readRunnerControlBody(req, res);
+          if (url.pathname === "/v1/runner/people/add") {
+            if (Object.keys(input).length !== 1 || !Object.hasOwn(input, "label")) {
+              return send(res, 400, { error: "Give the client label.", code: "VALIDATION_ERROR" });
             }
-            const { caseId, part, action, words, expected } = input;
-            return recordRunnerConsentLocked({ trialDir, caseId, part, action, words, expected });
-          });
-          return send(res, adding ? 201 : 200, body);
+            const { number } = await withTrialFolderLock(trialDir, () => addRunnerClientLocked({ trialDir, label: input.label }));
+            return send(res, 201, { number });
+          }
+          if (!RUNNER_TRIAL_CASE_ID_PATTERN.test(typeof input.caseId === "string" ? input.caseId : "") ||
+              !isConsentRecord(input.expected) ||
+              Object.keys(input).some((key) => !["caseId", "part", "action", "words", "expected"].includes(key))) {
+            return send(res, 400, { error: "Give a client case and the consent to change.", code: "VALIDATION_ERROR" });
+          }
+          const { caseId, part, action, words, expected } = input;
+          const { wordsChanged, ...result } = await recordRunnerConsent({ trialDir, caseId, part, action, words, expected });
+          return send(res, 200, { ...result, changed: result.changed || wordsChanged === true });
         } catch (error) {
-          if (error.code === "VALIDATION_ERROR") throw error;
+          if (["VALIDATION_ERROR", "RUNNER_BODY_TOO_LARGE", "SUPERVISOR_UNSUPPORTED_MEDIA_TYPE"].includes(error.code)) throw error;
           const [status, message] = Object.hasOwn(RUNNER_PEOPLE_FAILURES, error.code) ? RUNNER_PEOPLE_FAILURES[error.code] : [];
           if (status) return send(res, status, { error: message ?? error.message, code: error.code });
           return send(res, 500, { error: "People could not finish the request. Refresh People to check what was saved." });
+        } finally {
+          if (isWrite) peopleWrites.count -= 1;
         }
       }
       // The runner trial page's own routes (docs/superpowers/specs/2026-11-21-runner-trial-design.md, sections 6, 8 and 9): its
