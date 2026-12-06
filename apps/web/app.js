@@ -1373,7 +1373,6 @@ async function reconcileRunnerCase() {
     syncRunnerComposer();
     saveState();
     renderTherapy();
-    renderRunnerHistory(!bucket.notice && Array.isArray(payload.history) ? payload.history : []);
     if (bucket.notice || payload.durableCaseState) {
       renderCaseState();
       renderHandoffStatus();
@@ -1625,14 +1624,6 @@ function appendFeedbackControls(block, entry) {
     row.append(note);
   }
   block.append(row);
-}
-
-function renderRunnerHistory(history = []) {
-  const section = $("#runner-history");
-  const answers = $("#runner-history-answers");
-  answers.replaceChildren(...history.filter((entry) => typeof entry?.answer === "string").map((entry) => runnerLine("message assistant", entry.answer)));
-  section.hidden = !answers.childElementCount;
-  if (section.hidden) section.open = false;
 }
 
 function renderTherapy() {
@@ -2210,7 +2201,6 @@ function resetRunnerCaseView(caseId, bucket) {
   syncRunnerComposer();
   saveState();
   renderTherapy();
-  renderRunnerHistory();
   renderCaseState();
   renderHandoffStatus();
 }
@@ -2268,22 +2258,27 @@ async function chooseRunnerCase(caseId) {
 
 // The cases the trial's page may use, asked of the server when the page loads; with only the owner's own case, the page takes it.
 async function loadRunnerCases() {
-  let activeChanged = false;
+  let view;
   try {
     const response = await fetch("/v1/runner/clients", { headers: { accept: "application/json" }, referrerPolicy: "same-origin", cache: "no-store" });
-    const view = response.ok ? await response.json() : null;
-    runnerCases.choices = runnerCaseChoices(view);
-    for (const choice of runnerCases.choices) {
-      const cached = runnerCases.buckets.get(choice.caseId);
-      if (cached?.epoch && choice.epoch && cached.epoch !== choice.epoch) {
-        forgetRunnerCase(choice.caseId);
-        if (choice.caseId === runnerCases.current) activeChanged = true;
-      }
-    }
-    runnerCases.waiting = Number.isSafeInteger(view?.clientsAwaitingRestart) && view.clientsAwaitingRestart > 0 ? view.clientsAwaitingRestart : 0;
+    if (!response.ok) return;
+    view = await response.json();
   } catch {
-    runnerCases.choices = [];
-    runnerCases.waiting = 0;
+    return;
+  }
+  if (!Array.isArray(view?.cases) || !Number.isSafeInteger(view.clientsAwaitingRestart) || view.clientsAwaitingRestart < 0) return;
+  const choices = runnerCaseChoices(view);
+  if (choices.length !== view.cases.length) return;
+
+  runnerCases.choices = choices;
+  runnerCases.waiting = view.clientsAwaitingRestart;
+  let activeChanged = false;
+  for (const choice of choices) {
+    const cached = runnerCases.buckets.get(choice.caseId);
+    if (cached?.epoch && choice.epoch && cached.epoch !== choice.epoch) {
+      forgetRunnerCase(choice.caseId);
+      if (choice.caseId === runnerCases.current) activeChanged = true;
+    }
   }
   if (runnerCases.current && !runnerChoiceFor(runnerCases.current)) {
     forgetRunnerCase(runnerCases.current);
@@ -2347,8 +2342,8 @@ $("#therapy-form").addEventListener("submit", async (event) => {
   if (!message) return;
   // With the trial on, a message goes only into a case the owner picked, and after a pick the page asks once more before the first
   // message, since a transcript can't be edited (the design for clients, point 3).
+  const choice = runnerTrial.on ? runnerChoiceFor(runnerCases.current) : null;
   if (runnerTrial.on) {
-    const choice = runnerChoiceFor(runnerCases.current);
     if (!choice || choice.caseId !== state.caseId) {
       showRunnerCaseChoice();
       alert("Choose who this conversation is with first.");
@@ -2451,6 +2446,9 @@ $("#therapy-form").addEventListener("submit", async (event) => {
     }
     // The line belongs to its exchange, so a reply a reconcile brings back later goes after it, in the same turn.
     transcript.push({ role: "assistant", exchangeId, content: `Runtime error: ${error.message}`, at: new Date().toISOString(), error: true });
+    if (runnerTurn && choice?.kind === "client" && ["RUNNER_FOLDER_BUSY", "RUNNER_FOLDER_LOCK_LEFT"].includes(error.code)) {
+      transcript.push(runnerEventEntry({ type: "emergency_line" }, exchangeId));
+    }
     if (shownNow()) {
       saveState();
       renderTherapy();

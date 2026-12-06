@@ -901,7 +901,7 @@ test("the page's reconcile closes a turn a restart left unfinished and returns t
   assert.deepEqual((await ownerPost(base, "/v1/runner/reconcile", { caseId: "synthetic-case-with-no-turns" })).json.turns, [], "a case with no turns stays as it was");
 });
 
-test("the page's reconcile delivers an approved turn a failure left undelivered, and waits for a turn still running", async (t) => {
+test("the page's reconcile closes an approved unfinished turn, and waits for a turn still running", async (t) => {
   const store = await makeStore(t);
   let failDelivery = true;
   const flaky = {
@@ -921,9 +921,11 @@ test("the page's reconcile delivers an approved turn a failure left undelivered,
   const failed = await respond(base, { exchangeId: "exchange-a1", userMessage: "Something synthetic." }, { stream: false });
   assert.equal(failed.status, 500, "the delivery failed");
   assert.equal((await store.load(CASE_ID)).runtime_turns[0].state, "APPROVED");
-  const delivered = await ownerPost(base, "/v1/runner/reconcile", { caseId: CASE_ID });
-  assert.deepEqual(delivered.json.turns.map((turn) => [turn.exchangeId, turn.answer, turn.deliveryKind]), [["exchange-a1", "A synthetic reply 1.", "candidate"]]);
-  assert.equal((await store.load(CASE_ID)).runtime_turns[0].state, "DELIVERED", "delivered, not closed");
+  const reconciled = await ownerPost(base, "/v1/runner/reconcile", { caseId: CASE_ID });
+  assert.deepEqual(reconciled.json.turns.map((turn) => [turn.exchangeId, turn.answer, turn.closing.reason_code]), [["exchange-a1", RUNNER_UNAVAILABLE_NOTICE, "interrupted"]]);
+  const closed = await store.load(CASE_ID);
+  assert.equal(closed.runtime_turns[0].state, "UNANSWERED");
+  assert.equal(closed.candidate_responses[0].status, "superseded");
 
   // A turn still running in this server is waited for, never closed under it.
   const running = respond(base, { exchangeId: "exchange-a2", userMessage: "Something else synthetic." }, { stream: false });
@@ -970,7 +972,6 @@ async function reconcilingPage(base, initialState) {
     },
     saveState: () => {},
     renderTherapy: () => {},
-    renderRunnerHistory: () => {},
     syncRunnerComposer: () => {}
   });
   const buckets = app.slice(app.indexOf("const runnerCases = {"), app.indexOf("let healthChecked"));
@@ -1306,7 +1307,7 @@ test("with the trial on, the badge shows who reads, writes and checks, from /hea
 // The page's health check and its case choice (checkHealth, loadRunnerCases, chooseRunnerCase and the case buckets), run in the
 // page's own markup with the runner-trial block, the page's empty state and its turn (beginRunnerTurn and the message form), and
 // the rest of the page stood in for: what it shows on its badge, which case it takes, and where each case's answers go.
-async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingRestart: 0 }, initial = {}, holdStates = false, reconcile = ({ caseId }) => ({ caseId, turns: [] }), streamedReply = null }) {
+async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingRestart: 0 }, initial = {}, holdStates = false, reconcile = ({ caseId }) => ({ caseId, turns: [] }), streamedReply = null, readCases = null }) {
   const { html, app } = await pageSource();
   const dom = new JSDOM(html, { url: "http://127.0.0.1/" });
   t.after(() => dom.window.close());
@@ -1327,16 +1328,21 @@ async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingR
     TextDecoder,
     crypto: globalThis.crypto,
     document,
+    window: dom.window,
     state: {},
     $: (selector) => document.querySelector(selector),
     fetch: async (url, init) => {
-      if (streamedReply && url === "/v1/therapy/respond") return streamedReply;
+      if (streamedReply && url === "/v1/therapy/respond") {
+        calls.push(["fetch", url]);
+        return streamedReply;
+      }
       if (url === "/v1/runner/reconcile") {
         calls.push(["reconcile", context.state.caseId, JSON.stringify(context.state.settings), context.state.therapy.length]);
         const payload = await reconcile(JSON.parse(init.body));
         return { ok: !payload.code, json: async () => structuredClone(payload) };
       }
       calls.push(["fetch", url]);
+      if (url === "/v1/runner/clients" && readCases) return readCases();
       // A deletion's answer is held until the test lets it go.
       if (url === "/v1/case/delete") return new Promise((resolve) => { deletions.push({ ...JSON.parse(init.body), answer: () => resolve({ ok: true, json: async () => ({ deleted: true, handoffsKept: 0 }) }) }); });
       return { ok: true, json: async () => structuredClone(url === "/health" ? health : url === "/v1/runner/clients" ? view : {}) };
@@ -1388,11 +1394,12 @@ async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingR
     between("async function reconcileRunnerCase()", "async function postRunnerTurn"),
     ...(streamedReply ? [between("async function postRunnerTurn", "function runnerLine(")] : []),
     between("function runnerLine(", "function emptyPageState()"),
-    between("function renderRunnerHistory(", "function recentTranscript()"),
+    between("function renderTherapy()", "function recentTranscript()"),
     between("// The menu of cases (design, point 3)", "for (const button of $$(\".tab\"))"),
     between('$("#therapy-form").addEventListener("submit"', "let runnerLogRequest"),
     between('// "Pick up where we left off?": the answer', '// "Delete the kept plan" (design, section 9): after'),
-    between("function clearDeletedCase()", '$("#clear-therapy").addEventListener')
+    between("function clearDeletedCase()", '$("#clear-therapy").addEventListener'),
+    between('window.addEventListener("focus", () => {', '$("#export-diagnostic").addEventListener')
   ].join("\n"), context);
   Object.assign(context.state, vm.runInContext("emptyPageState()", context), initial);
   await vm.runInContext("checkHealth()", context);
@@ -1543,6 +1550,55 @@ test("switching keeps what was typed with its case and empties the case's forms;
   assert.deepEqual(JSON.parse(JSON.stringify(page.context.state.therapy)), [], "client B's deleted conversation is gone from the page too");
 });
 
+test("an unreadable client list on window focus preserves the current conversation and draft", async (t) => {
+  const saved = { exchangeId: "exchange-before-refresh", userMessage: "A synthetic question.", answer: "A synthetic answer." };
+  let readCases = () => Response.json(pickingView);
+  const page = await casePickingPage(t, {
+    health: pickingHealth(), readCases: () => readCases(),
+    reconcile: ({ caseId }) => ({ caseId, epoch: "same-epoch", turns: [saved] })
+  });
+  const { document } = page;
+  const win = document.defaultView;
+  await page.choose(PICKED_CLIENT_A);
+  const picker = document.querySelector("#runner-client");
+  const message = document.querySelector("#therapy-message");
+  const send = document.querySelector("#therapy-send");
+  const waiting = document.querySelector("#runner-client-waiting");
+  const transcript = document.querySelector("#therapy-transcript");
+  const originalOptions = [...picker.options].map((option) => option.textContent);
+  const originalNotice = waiting.textContent;
+  const originalTranscript = page.context.state.therapy;
+  const visibleText = transcript.textContent;
+  assert.match(visibleText, /A synthetic answer/u);
+  message.value = "Keep this draft.";
+  const faults = [
+    () => Promise.reject(new TypeError("Failed to fetch")),
+    () => new Response(null, { status: 500 }),
+    () => new Response("invalid JSON", { status: 200 }),
+    () => Response.json({ cases: [null], clientsAwaitingRestart: 0 })
+  ];
+  for (const fault of faults) {
+    const attempted = page.calls.filter((entry) => entry[1] === "/v1/runner/clients").length;
+    readCases = fault;
+    win.dispatchEvent(new win.Event("focus"));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(page.calls.filter((entry) => entry[1] === "/v1/runner/clients").length, attempted + 1);
+    assert.deepEqual([...picker.options].map((option) => option.textContent), originalOptions);
+    assert.equal(picker.value, PICKED_CLIENT_A);
+    assert.equal(page.context.state.therapy, originalTranscript);
+    assert.equal(transcript.textContent, visibleText);
+    assert.equal(message.value, "Keep this draft.");
+    assert.equal(message.disabled, false);
+    assert.equal(send.disabled, false);
+    assert.equal(waiting.textContent, originalNotice);
+  }
+  readCases = () => Response.json({ ...pickingView, clientsAwaitingRestart: 2 });
+  win.dispatchEvent(new win.Event("focus"));
+  await t.waitFor(() => assert.match(waiting.textContent, /2 client\(s\) added/u));
+  assert.equal(transcript.textContent, visibleText);
+  assert.equal(message.value, "Keep this draft.");
+});
+
 test("a switched-to case stays blank until reconcile and stays disabled while paused", async (t) => {
   let paused = false;
   const held = Promise.withResolvers();
@@ -1581,16 +1637,17 @@ test("a switched-to case stays blank until reconcile and stays disabled while pa
   page.deletions[0].answer();
 });
 
-test("a new epoch discards a cached Yes and draft, and keeps published history out of the message view", async (t) => {
+test("reconfirming hides earlier published answers and clears a cached Yes and draft", async (t) => {
   let currentEpoch = "before";
+  const earlier = { exchangeId: "earlier", userMessage: "Earlier question.", answer: "Earlier published answer." };
   const page = await casePickingPage(t, { health: pickingHealth({ runnerKeptPlan: "on" }), view: pickingView, reconcile: ({ caseId }) => {
     if (caseId !== PICKED_CLIENT_A) return { caseId, epoch: "case-b", turns: [] };
-    return { caseId, epoch: currentEpoch, turns: [],
-      resume: { hasConversation: currentEpoch === "before", nextStartsNewConversation: currentEpoch === "before" },
-      ...(currentEpoch === "after" ? { history: [{ exchangeId: "earlier", answer: "Earlier published answer." }] } : {}) };
+    return { caseId, epoch: currentEpoch, turns: currentEpoch === "before" ? [earlier] : [],
+      resume: { hasConversation: currentEpoch === "before", nextStartsNewConversation: currentEpoch === "before" } };
   } });
   const { document } = page;
   await page.choose(PICKED_CLIENT_A);
+  assert.match(document.querySelector("#therapy").textContent, /Earlier published answer/u);
   assert.equal(document.querySelector("#runner-resume").hidden, false);
   document.querySelector("#runner-resume-yes").click();
   assert.equal(document.querySelector("#runner-resume-yes").getAttribute("aria-pressed"), "true");
@@ -1601,8 +1658,9 @@ test("a new epoch discards a cached Yes and draft, and keeps published history o
   assert.equal(document.querySelector("#runner-resume").hidden, true);
   assert.equal(document.querySelector("#runner-resume-yes").getAttribute("aria-pressed"), "false");
   assert.equal(document.querySelector("#therapy-message").value, "");
-  assert.equal(document.querySelector("#runner-history-answers").textContent, "Earlier published answer.");
-  assert.equal(page.context.state.therapy.length, 0, "display history is outside the conversation");
+  assert.doesNotMatch(document.querySelector("#therapy").textContent, /Earlier published answer/u);
+  assert.equal(document.querySelector("#runner-history"), null);
+  assert.equal(page.context.state.therapy.length, 0);
   await page.send("A synthetic fresh message.");
   assert.equal(page.posted[0].body.epoch, "after");
   assert.equal(Object.hasOwn(page.posted[0].body, "resumeConfirmed"), false);
@@ -1653,6 +1711,27 @@ for (const clearCaseFirst of [false, true]) test(`an emergency line stays on the
   document.querySelector("#runner-delete-case").click();
   page.deletions[0].answer();
   await t.waitFor(() => assert.equal(emergencyIn(transcript), undefined));
+});
+
+test("a client reply refused by the folder lock shows emergency guidance under the error without retrying", async (t) => {
+  for (const [code, error] of [
+    ["RUNNER_FOLDER_LOCK_LEFT", "The trial-folder lock was left behind."],
+    ["RUNNER_FOLDER_BUSY", "The runner is busy with another change: try again in a moment."]
+  ]) {
+    const streamedReply = new Response(JSON.stringify({ type: "error", code, error }) + "\n", {
+      headers: { "content-type": "application/x-ndjson" }
+    });
+    const page = await casePickingPage(t, { health: pickingHealth(), view: pickingView, streamedReply });
+    await page.choose(PICKED_CLIENT_A);
+    await page.send("A synthetic message.");
+    const transcript = page.document.querySelector("#therapy-transcript");
+    const line = transcript.querySelector(".runner-emergency");
+    assert.equal(line?.textContent, EMERGENCY_LINE);
+    assert.match(line.previousElementSibling.textContent, /Runtime error: /u);
+    assert.ok(line.previousElementSibling.textContent.endsWith(error));
+    assert.deepEqual(page.calls.filter((entry) => entry[0] === "fetch").map(([, url]) => url), ["/health", "/v1/runner/clients", "/v1/therapy/respond"]);
+    assert.equal(page.calls.filter(([kind]) => kind === "reconcile").length, 1, "the error does not trigger a reconcile retry");
+  }
 });
 
 test("a reconcile retry carries the epoch from the read that offered it", async (t) => {

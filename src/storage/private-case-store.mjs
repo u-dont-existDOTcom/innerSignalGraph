@@ -860,7 +860,7 @@ export function createEncryptedPrivateCaseStore({
     if (!record) throw new ValidationError(`Private case ${caseId} was not found.`, { code: "PRIVATE_CASE_NOT_FOUND" });
     return record;
   };
-  // An approved runner trial turn is closed without a reply only as a failed check, and only when its reply may no longer be sent
+  // An interrupted approved runner turn closes without sending its draft. For a failed check, close only when its reply may no longer be sent
   // (the design for clients, point 6): response evidence no longer admits it at delivery, checked here again; or the trial holds it
   // back because the case's journal gate is closed (`journalHold`), allowed only in a case that has read its client's journal (one of
   // its evidence snapshots holds journal quotations). The gate itself (the owner's confirmation of consent, the cold-test receipt,
@@ -869,7 +869,9 @@ export function createEncryptedPrivateCaseStore({
   // quotations alone, without the hold, never close an approved reply. Otherwise the reply stays to be delivered.
   const approvedReplyMayNotBeSent = (record, runtimeTurn, reasonCode, journalHold) => {
     const candidate = record.candidate_responses.find((entry) => entry.id === runtimeTurn.current_candidate_id);
-    if (!candidate || reasonCode !== "checks_failed") return false;
+    if (!candidate) return false;
+    if (reasonCode === "interrupted") return !journalHold;
+    if (reasonCode !== "checks_failed") return false;
     if (journalHold === true) return (record.response_evidence_snapshots ?? []).some((entry) => entry.source_items.some((item) => item.kind === "journal_quotation"));
     return !assessResponseEvidenceAdmission(record, candidate, { policy: responseEvidencePolicy, point: "deliverPrivateRuntimeCandidate" }).admissible;
   };
@@ -1271,8 +1273,7 @@ export function createEncryptedPrivateCaseStore({
           }
           return null;
         }
-        const unfinished = record.runtime_turns.find((entry) => !isFinishedRuntimeTurn(entry)
-          && (!journalReplyBinding || matchesRunnerReplyBinding(journalReplyBinding, { journal_reply_binding: turnEpochBinding(entry) })));
+        const unfinished = record.runtime_turns.find((entry) => !isFinishedRuntimeTurn(entry));
         if (unfinished) throw new ValidationError(`Private case already has unfinished runtime turn ${unfinished.id}.`, { code: "PRIVATE_RUNTIME_CASE_BUSY" });
         if (record.runtime_turns.some((entry) => entry.exchange_id === exchangeId || entry.user_turn_id === userTurnId)
             || record.raw_transcript.some((entry) => entry.id === userTurnId)) {
@@ -1890,6 +1891,7 @@ export function createEncryptedPrivateCaseStore({
           if (stateDiff != null) appendDiff(record, stateDiff, { turnId: runtimeTurn.user_turn_id, diffId });
         }
         for (const candidate of record.candidate_responses.filter(isActivePrivateCandidate)) {
+          if (reasonCode === "interrupted" && record.runtime_turns.some((entry) => entry.id !== runtimeTurnId && entry.current_candidate_id === candidate.id)) continue;
           candidate.metadata = { ...candidate.metadata, superseded_from_status: candidate.status, superseded_by_runner_closing_runtime_turn_id: runtimeTurn.id };
           candidate.status = "superseded";
           candidate.updated_at = timestamp;

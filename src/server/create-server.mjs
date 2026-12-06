@@ -957,10 +957,9 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           const options = { caseId, afterExchangeId, currentConversation, retryUnpublished: input.retryUnpublished === true, epoch: input.epoch, requireEpoch: input.retryUnpublished === true, authContext };
           // With the kept plan on, whether to ask "Pick up where we left off?": the case has a conversation and the next message opens
           // a new one. Nothing in it says whether a plan is kept.
-          const payload = ({ turns, resume, notice, retryUnpublished, durableCaseState, caseStateDiff, history, epoch }) => ({
+          const payload = ({ turns, resume, notice, retryUnpublished, durableCaseState, caseStateDiff, epoch }) => ({
             caseId, turns,
             ...(epoch ? { epoch } : {}),
-            ...(history?.length ? { history } : {}),
             ...(notice ? { notice } : {}),
             ...(retryUnpublished ? { retryUnpublished: true } : {}),
             ...(resume ? { resume: { hasConversation: resume.hasConversation === true, nextStartsNewConversation: resume.nextStartsNewConversation === true } } : {}),

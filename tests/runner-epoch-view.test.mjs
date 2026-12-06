@@ -18,7 +18,7 @@ function turn(id, binding, extra = {}) {
   };
 }
 
-test("the epoch view removes old turns and their model locators, and sets aside only published answers for display", () => {
+test("the epoch view excludes old turns, published answers and their model locators", () => {
   const current = turn("current", AFTER, { current_candidate_id: "current-draft", provisional: { exact_text: STALE, journal_reply_binding: BEFORE } });
   const stored = {
     runtime_turns: [
@@ -38,16 +38,12 @@ test("the epoch view removes old turns and their model locators, and sets aside 
   };
   const view = requireEpochView(projectRunnerEpoch(CASE, stored, AFTER));
   assert.deepEqual(view.runtime_turns, [{ ...current, provisional: null }]);
-  assert.deepEqual(view.history, [
-    { exchangeId: "exchange-shown", answer: `shown ${STALE}` },
-    { exchangeId: "exchange-legacy", answer: `legacy ${STALE}` }
-  ]);
+  assert.equal(Object.hasOwn(view, "history"), false);
   assert.deepEqual(view.raw_transcript.map(({ id }) => id), [current.user_turn_id]);
   assert.deepEqual(view.candidate_responses.map(({ id }) => id), [current.current_candidate_id]);
   assert.deepEqual(view.response_evidence_snapshots.map(({ owner }) => owner.runtime_turn_id), [current.id]);
   assert.deepEqual(view.runner_kept_plans.map(({ runtime_turn_id }) => runtime_turn_id), [current.id]);
-  const { history, ...live } = view;
-  assert.equal(JSON.stringify(live).includes(STALE), false);
+  assert.equal(JSON.stringify(view).includes(STALE), false);
 });
 
 test("individual crisis, checker, and protective restrictions carry over at their strongest values", () => {
@@ -150,7 +146,7 @@ function inspectReaders(file, source) {
     if (node.type === "AssignmentExpression" && node.operator === "=") bind(context, node.left, node.right, node.end);
     if (node.type === "MemberExpression") {
       const field = node.computed && node.property.type !== "Literal" ? null : nameOf(node.property);
-      if (FIELDS.has(field) || field === "history") uses.push({ context, field, receiver: node.object, at: node.start });
+      if (FIELDS.has(field)) uses.push({ context, field, receiver: node.object, at: node.start });
     }
     if (node.type === "CallExpression" && PLAN_READERS.has(called(node))) {
       uses.push({ context, field: called(node), receiver: node.arguments[0], at: node.start });
@@ -164,7 +160,7 @@ function inspectReaders(file, source) {
       for (const property of pattern.properties) {
         if (property.type !== "Property") continue;
         const field = nameOf(property.key);
-        if (FIELDS.has(field) || field === "history") uses.push({ context, field, receiver: value, at: property.start });
+        if (FIELDS.has(field)) uses.push({ context, field, receiver: value, at: property.start });
         bind(context, property.value, value, at);
       }
     }
@@ -185,6 +181,9 @@ function inspectReaders(file, source) {
     const expression = unwrap(node);
     if (expression?.type === "MemberExpression") return fromView(expression.object, context, before);
     if (expression?.type === "LogicalExpression" && expression.operator === "&&") return fromView(expression.right, context, before);
+    if (expression?.type === "ConditionalExpression" && expression.consequent.type === "Literal" && expression.consequent.value === null) {
+      return fromView(expression.alternate, context, before);
+    }
     const name = called(expression);
     if (["requireEpochView", "projectRunnerEpoch"].includes(name)) return imported.has(name);
     if (file === "runtime.mjs" && RUNTIME_VIEW_LOADERS.has(name)) return true;
@@ -204,12 +203,11 @@ function inspectReaders(file, source) {
   for (const use of uses) {
     if (file === "epoch-view.mjs" && use.context?.name === "projectRunnerEpoch") continue;
     const reader = use.context?.name ?? "(module scope)";
+    // An interrupted draft must be closed in storage even if its turn is outside the epoch view.
+    if (file === "runtime.mjs" && reader === "closeUnfinishedTurns" && nameOf(use.receiver) === "stored" && use.field === "runtime_turns") continue;
     const location = `${file}:${source.slice(0, use.at).split("\n").length} ${reader}.${use.field}`;
     readers.add(`${file} ${reader}`);
     if (!fromView(use.receiver, use.context, use.at)) defects.push(location);
-    if (use.field === "history" && (file !== "runtime.mjs" || use.context?.outer?.name !== "reconciledTurns")) {
-      defects.push(`${location} reads display-only history outside page reconcile`);
-    }
   }
   return { readers: [...readers].sort(), defects };
 }
@@ -223,17 +221,16 @@ test("every runner turn, protection, and kept-plan reader is reached through the
   t.diagnostic(`Runner record readers: ${readers.join(", ")}`);
 });
 
-test("the reader inventory catches raw access, late or unrelated guards, and accidental access to display history", () => {
+test("the reader inventory catches raw access and late or unrelated guards", () => {
   const source = `
     import { requireEpochView } from "./epoch-view.mjs";
     const wrongRecord = (raw, other) => { requireEpochView(other); return raw.runtime_turns; };
     function lateGuard(raw) { const result = raw["protective_compatibility"]; requireEpochView(raw); return result; }
     function rawPlan({ runner_kept_plans: plans }) { return plans; }
-    function badHistory(raw) { requireEpochView(raw); return raw.history; }
     function safe(raw) { requireEpochView(raw); return raw.runtime_turns; }
   `;
   const { defects } = inspectReaders("future-reader.mjs", source);
   assert.deepEqual(defects.map((entry) => entry.split(" ")[1]), [
-    "wrongRecord.runtime_turns", "lateGuard.protective_compatibility", "rawPlan.runner_kept_plans", "badHistory.history"
+    "wrongRecord.runtime_turns", "lateGuard.protective_compatibility", "rawPlan.runner_kept_plans"
   ]);
 });

@@ -14,6 +14,7 @@ import { promisify } from "node:util";
 import { JSDOM } from "jsdom";
 import { loadConfig } from "../src/core/config.mjs";
 import { createProviders } from "../src/providers/factory.mjs";
+import { createEmptyCaseState } from "../src/case-state/longitudinal-state.mjs";
 import { loadTherapyProtocol } from "../src/protocol/therapy-protocol.mjs";
 import { listenInnerSignalLoopback } from "../src/server/listen-loopback.mjs";
 import { createPrivateCaseAccessService, loadDevelopmentPrivateCaseProviders, PRIVATE_JOURNAL_PURPOSES } from "../src/storage/private-case-access.mjs";
@@ -696,7 +697,7 @@ test("Delete invalidates a reply paused in consent admission before it owns the 
 });
 
 for (const replyPath of ["normal reply", "reconcile"]) {
-  test(`Delete wins when ${replyPath} has staged the approved delivery's encrypted vault write`, { timeout: 15_000 }, async (t) => {
+  test(`Delete wins when ${replyPath} has staged its final encrypted vault write`, { timeout: 15_000 }, async (t) => {
     const j = await journalTrial(t);
     const authContext = j.caseAuthContexts.get(j.clientA);
     const exchange = `exchange-delete-before-${replyPath === "reconcile" ? "reconcile" : "reply"}`;
@@ -741,7 +742,7 @@ for (const replyPath of ["normal reply", "reconcile"]) {
     finally { resume.resolve(); }
     await stopped;
     assert.equal((await deleted).case_file_removed, true);
-    assert.equal(renamedAfterDelete, false, "the prepared delivery never became the live vault record");
+    assert.equal(renamedAfterDelete, false, "the prepared delivery or closing never became the live vault record");
     await assert.rejects(j.record(j.clientA), { code: "PRIVATE_CASE_NOT_FOUND" });
   });
 }
@@ -773,7 +774,7 @@ test("reconstructing refuses a legacy expansion saved without an epoch", async (
   assert.equal(resumed.happened.includes("W-repair"), false);
 });
 
-test("reconcile leaves a legacy approved turn outside the current epoch after reconfirmation", async (t) => {
+test("reconcile closes and supersedes an earlier approved turn after reconfirmation", async (t) => {
   const j = await journalTrial(t);
   assert.equal((await j.turns().run("exchange-delivered-earlier", MESSAGE)).deliveryKind, "candidate");
   const first = j.turns({ evidenceOff: true, stopAt: "deliverPrivateRuntimeCandidate" });
@@ -791,7 +792,10 @@ test("reconcile leaves a legacy approved turn outside the current epoch after re
   const resumed = j.turns({ evidenceOff: true });
   const turns = await resumed.trial.controller.reconcile({ caseId: j.clientA, authContext: j.caseAuthContexts.get(j.clientA) });
   assert.ok(turns.every((turn) => turn.exchangeId !== approved.exchange_id));
-  assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).state, "APPROVED");
+  const closed = await j.record(j.clientA);
+  assert.equal(closed.runtime_turns.at(-1).state, "UNANSWERED");
+  assert.equal(closed.runtime_turns.at(-1).closure.reason_code, "interrupted");
+  assert.equal(closed.candidate_responses.at(-1).status, "superseded");
 });
 
 for (const format of ["json", "ndjson"]) {
@@ -1274,7 +1278,7 @@ test("a failed marker write keeps the finished answer withheld on reload and the
   assert.ok((await j.record(j.clientA)).runtime_turns.at(-1).runner_published_at);
 });
 
-test("withdrawal pauses both reload and reconcile even for published history, and reconfirmation restores it", async (t) => {
+test("withdrawal pauses reload and reconcile, and reload after reconfirmation omits the earlier published answer", async (t) => {
   const j = await journalTrial(t);
   const { base, trial } = await j.serve();
   const original = await respond(base, j.clientA, "published-before-withdrawal");
@@ -1290,20 +1294,62 @@ test("withdrawal pauses both reload and reconcile even for published history, an
   }
   await setJournalConsent({ home: j.home, number: 1, action: "confirm" });
   const reload = await reconcilePage(base, j.clientA, "current");
-  assert.equal(reload.json.history.at(-1).answer, original.json.answer);
+  assert.deepEqual(reload.json.turns, []);
+  assert.equal(Object.hasOwn(reload.json, "history"), false);
+  assert.equal(JSON.stringify(reload.json).includes(original.json.answer), false);
 });
 
-test("legacy deliveries with no marker field remain visible after reconfirmation", async (t) => {
+test("a delivery with no marker remains visible within its epoch and disappears after reconfirmation", async (t) => {
   const j = await journalTrial(t);
   const original = await j.turns().run("legacy-delivery-without-marker", MESSAGE);
   const record = await j.record(j.clientA);
   delete record.runtime_turns.at(-1).runner_published_at;
   await j.seed(j.clientA, record);
-  await renewConsent(j);
   const { base } = await j.serve();
+  assert.equal((await reconcilePage(base, j.clientA, "current")).json.turns.at(-1).answer, original.answer);
+  await renewConsent(j);
   const reload = await reconcilePage(base, j.clientA, "current");
-  assert.equal(reload.json.history.at(-1).answer, original.answer);
+  assert.deepEqual(reload.json.turns, []);
+  assert.equal(Object.hasOwn(reload.json, "history"), false);
 });
+
+for (const phase of ["withdrawn main-format", "reconfirmed previous epoch"]) {
+  test(`reconcile supersedes a ${phase} pending draft before a new handoff`, async (t) => {
+    const j = await journalTrial(t, { evidence: false, journalUse: false });
+    const { base } = await j.serve();
+    const input = replyRequest(j, "handoff-interrupted");
+    const candidateId = "candidate:interrupted-before-handoff";
+    const exactText = "Invented unfinished draft that must stay out of the handoff.";
+    const binding = phase === "withdrawn main-format" ? {} : { journalReplyBinding: { revision: await revisionFor(j), generation: null } };
+    await j.service.beginPrivateRuntimeTurn(j.clientA, { ...input, ...binding, exactText: input.userMessage }, input.authContext);
+    await j.service.commitPrivateRuntimeCandidate(j.clientA, {
+      runtimeTurnId: input.runtimeTurnId, candidateId, exactText, producerContextId: "writer:interrupted",
+      caseState: createEmptyCaseState({ caseId: j.clientA }), eventId: "candidate:interrupted:committed"
+    }, input.authContext);
+    assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).state, "CANDIDATE_PENDING_AUDIT");
+    await setJournalConsent({ home: j.home, number: 1, action: "withdraw" });
+    if (phase === "reconfirmed previous epoch") await setJournalConsent({ home: j.home, number: 1, action: "confirm" });
+
+    const reconcile = await reconcilePage(base, j.clientA, "current");
+    assert.equal(reconcile.status, 200);
+    assert.deepEqual(reconcile.json.turns, []);
+    assert.equal(reconcile.json.notice, phase === "withdrawn main-format" ? PAUSED : undefined);
+    assert.equal(JSON.stringify(reconcile.json).includes(exactText), false);
+    const stored = await j.record(j.clientA);
+    assert.equal(stored.runtime_turns.at(-1).state, "UNANSWERED");
+    assert.equal(stored.runtime_turns.at(-1).closure.reason_code, "interrupted");
+    assert.equal(stored.candidate_responses.at(-1).status, "superseded");
+    assert.equal(j.calls.length, 0);
+
+    if (phase === "withdrawn main-format") await setJournalConsent({ home: j.home, number: 1, action: "confirm" });
+    const response = await fetch(`${base}/v1/case/handoff`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ caseId: j.clientA }) });
+    assert.equal(response.status, 200);
+    const { handoff_id: handoffId } = await response.json();
+    const handoff = await j.service.loadHandoff(handoffId, input.authContext, { requireContinuationSafe: false, journalContinuitySupported: true });
+    assert.deepEqual(handoff.pending_artifacts, []);
+    assert.equal(JSON.stringify(handoff).includes(exactText), false);
+  });
+}
 
 async function deliveredWithProvisional(t) {
   const j = await journalTrial(t, { workers: script({
@@ -1332,15 +1378,16 @@ test("a later reader receives the delivered conversation and no provisional with
   assert.doesNotMatch(lastRequest(j.calls, "R1").system, /An emergency number was already shown in this conversation/u);
 });
 
-test("reconfirmed reload preserves a marked final answer but never replays its stale provisional", { timeout: 15_000 }, async (t) => {
+test("reconfirmed reload omits both the earlier marked final answer and its provisional", { timeout: 15_000 }, async (t) => {
   const { j, prior } = await deliveredWithProvisional(t);
   const { base } = await j.serve();
   const original = await reconcilePage(base, j.clientA, "current");
   assert.equal(original.json.turns.at(-1).provisional, INVENTED_PROVISIONAL);
   await renewConsent(j);
   const reload = await reconcilePage(base, j.clientA, "current");
-  assert.deepEqual(reload.json.history.at(-1), { exchangeId: prior.runtimeTurn.exchange_id, answer: prior.answer });
   assert.deepEqual(reload.json.turns, []);
+  assert.equal(Object.hasOwn(reload.json, "history"), false);
+  assert.equal(JSON.stringify(reload.json).includes(prior.answer), false);
 });
 
 test("withdrawal after a provisional write suppresses the first JSON response of an unanswered turn", { timeout: 15_000 }, async (t) => {
@@ -1562,50 +1609,40 @@ test("the shared reconcile case read cannot open the encrypted record once Delet
   assert.deepEqual(attempts, [], "pending Delete blocks the actual open, even before HTTP publication");
 });
 
-test("HTTP reconcile suppresses a newly recovered journal reply when consent is withdrawn before publishing its epoch view", { timeout: 15_000 }, async (t) => {
+test("HTTP reconcile suppresses an unpublished journal reply when consent is withdrawn before retry publication", { timeout: 15_000 }, async (t) => {
   const j = await journalTrial(t, { configured: { runnerKeptPlanEnabled: true } });
   const delivered = "exchange-previously-delivered";
-  const recovered = "exchange-about-to-be-recovered";
+  const unpublished = "exchange-not-yet-published";
   const original = await j.serve();
   assert.equal((await respond(original.base, j.clientA, delivered)).status, 200);
   await original.trial.flushLogs();
-  const beforeRecovery = await j.serve({ ...j.service,
-    async deliverPrivateRuntimeCandidate() { throw new Error("Invented interrupted delivery"); }
-  });
-  const interrupted = await fetch(beforeRecovery.base + "/v1/therapy/respond", {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ caseId: j.clientA, exchangeId: recovered, userMessage: MESSAGE, epoch: await pageEpoch(beforeRecovery.base, j.clientA) })
-  });
-  assert.equal(interrupted.status, 500);
-  await interrupted.arrayBuffer();
-  await beforeRecovery.trial.flushLogs();
-  assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).state, "APPROVED");
+  assert.equal(await original.trial.controller.runForPage(replyRequest(j, unpublished), () => false), false);
+  await original.trial.flushLogs();
+  const pending = (await j.record(j.clientA)).runtime_turns.at(-1);
+  assert.equal(pending.state, "DELIVERED");
+  assert.equal(pending.runner_published_at, null);
 
   const paused = Promise.withResolvers(), resume = Promise.withResolvers();
-  let afterDelivery = false, serving = false;
-  let readsAfterDelivery = 0;
+  let pauseNextRead = false;
   const source = { ...j.service,
-    async deliverPrivateRuntimeCandidate(...args) {
-      const result = await j.service.deliverPrivateRuntimeCandidate(...args);
-      afterDelivery = true;
-      return result;
-    },
     async loadPrivateRuntimeCase(...args) {
       // Resume status and reconcile share this projected record.
-      if (serving && afterDelivery && ++readsAfterDelivery === 1) {
-        const record = await j.service.loadPrivateRuntimeCase(...args);
+      const record = await j.service.loadPrivateRuntimeCase(...args);
+      if (pauseNextRead && args[0] === j.clientA) {
+        pauseNextRead = false;
         paused.resolve();
         await resume.promise;
-        return record;
       }
-      return j.service.loadPrivateRuntimeCase(...args);
+      return record;
     }
   };
   const afterRecovery = await j.serve(source);
   await afterRecovery.trial.flushLogs();
-  serving = true;
+  const epoch = await pageEpoch(afterRecovery.base, j.clientA);
+  pauseNextRead = true;
   const reconciling = fetch(afterRecovery.base + "/v1/runner/reconcile", {
-    method: "POST", headers: { "content-type": "application/json", origin: afterRecovery.base }, body: JSON.stringify({ caseId: j.clientA })
+    method: "POST", headers: { "content-type": "application/json", origin: afterRecovery.base },
+    body: JSON.stringify({ caseId: j.clientA, conversation: "current", retryUnpublished: true, epoch })
   });
   void reconciling.catch(() => {});
   try {
@@ -1622,17 +1659,16 @@ test("HTTP reconcile suppresses a newly recovered journal reply when consent is 
       if (consent === "reconfirmed") await setJournalConsent({ home: j.home, number: 1, action: "confirm" });
       const reload = await reconcilePage(afterRecovery.base, j.clientA, "current");
       assert.equal(reload.status, 200, consent);
-      assert.deepEqual((reload.json.history ?? []).map(({ exchangeId }) => exchangeId), consent === "withdrawn" ? [] : [delivered], consent);
-      const hidden = reload.json.turns.find(({ exchangeId }) => exchangeId === recovered);
-      assert.equal(hidden?.answer ?? null, null, consent);
+      assert.deepEqual(reload.json.turns, [], consent);
+      assert.equal(Object.hasOwn(reload.json, "history"), false, consent);
     }
   } finally {
-    await Promise.all([beforeRecovery.trial.controller.shutdown(), afterRecovery.trial.controller.shutdown()]);
-    await Promise.all([beforeRecovery.trial.flushLogs(), afterRecovery.trial.flushLogs()]);
+    await Promise.all([original.trial.controller.shutdown(), afterRecovery.trial.controller.shutdown()]);
+    await Promise.all([original.trial.flushLogs(), afterRecovery.trial.flushLogs()]);
   }
 });
 
-test("reconcile only delivers when the draft's own journal copy and passing receipt still stand", async (t) => {
+test("resuming the same message only delivers when the draft's own journal copy and passing receipt still stand", async (t) => {
   for (const change of ["none", "new copy", "new receipt", "legacy snapshot"]) await t.test(change, async (t) => {
     const j = await journalTrial(t);
     const authContext = j.caseAuthContexts.get(j.clientA);
@@ -1693,11 +1729,10 @@ test("reconcile only delivers when the draft's own journal copy and passing rece
     const gate = createRunnerJournalGate({ trialDir: j.home, caseAccessService: j.service });
     assert.equal(await gate.openNow({ caseId: j.clientA, authContext }), true, "the currently named copy and receipt pass on their own");
     const journalWords = snapshot.source_items.find(({ kind }) => kind === "journal_quotation").exact_excerpt;
-    const callsBeforeReconcile = j.calls.length;
+    const callsBeforeRetry = j.calls.length;
     const resumed = j.turns();
-    const { turns } = await resumed.trial.controller.reconcileForPage({ caseId: j.clientA, authContext }, (page) => page);
-    assert.equal(j.calls.length, callsBeforeReconcile);
-    const turn = turns.find((entry) => entry.exchangeId === exchangeId);
+    const turn = await resumed.run(exchangeId, MESSAGE);
+    assert.equal(j.calls.length, callsBeforeRetry);
     if (change === "none") assert.ok(turn.answer.includes(journalWords));
     else {
       assert.equal(turn.closing?.reason_code, "checks_failed");
@@ -2088,7 +2123,7 @@ test("the store closes an approved reply that read the journal only with the tri
   assert.equal((await j.record(j.clientA)).runtime_turns.at(-1).state, "UNANSWERED");
 });
 
-test("an approved reply is closed without a reply only when it may no longer be sent: the store refuses any other closing, and a restart's reconcile delivers it", async (t) => {
+test("a restart's reconcile closes an approved unfinished reply as interrupted", async (t) => {
   const j = await journalTrial(t, { receipt: "none" });
   let failDelivery = true;
   const flaky = { ...j.service, async deliverPrivateRuntimeCandidate(...args) {
@@ -2101,13 +2136,16 @@ test("an approved reply is closed without a reply only when it may no longer be 
   const auth = j.caseAuthContexts.get(j.clientB);
   const turn = (await j.record(j.clientB)).runtime_turns.at(-1);
   assert.equal(turn.state, "APPROVED");
-  for (const reasonCode of ["checks_failed", "interrupted", "provider_failed"]) {
+  for (const reasonCode of ["checks_failed", "provider_failed"]) {
     await assert.rejects(j.service.closeRuntimeTurnUnanswered(j.clientB, turn.id, { kind: "runner_unavailable", reasonCode, assistantTurnId: `${turn.exchange_id}-assistant`, eventId: `runtime-event:synthetic:${reasonCode}` }, auth),
       /not closed without a reply/u, `${reasonCode}: an admissible reply without a journal stays to be delivered`);
   }
   const reconciled = await fetch(`${base}/v1/runner/reconcile`, { method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify({ caseId: j.clientB, conversation: "current" }) });
   assert.equal(reconciled.status, 200);
-  assert.equal((await j.record(j.clientB)).runtime_turns.at(-1).state, "DELIVERED");
+  assert.equal((await reconciled.json()).turns.at(-1).closing.reason_code, "interrupted");
+  const record = await j.record(j.clientB);
+  assert.equal(record.runtime_turns.at(-1).state, "UNANSWERED");
+  assert.equal(record.candidate_responses.at(-1).status, "superseded");
 });
 
 // The page's own "Delete this case" (its runner-trial block, its empty state, and what runs from clearDeletedCase to the button), in the
@@ -2877,7 +2915,8 @@ test("a cached Yes from A is refused after selecting B and reconfirming A", asyn
   assert.notEqual(fresh.json.epoch, cached.json.epoch);
   assert.deepEqual(fresh.json.turns, []);
   assert.deepEqual(fresh.json.resume, { hasConversation: false, nextStartsNewConversation: false });
-  assert.deepEqual(fresh.json.history, [{ exchangeId: "epoch-old-answer", answer: first.json.answer }]);
+  assert.equal(Object.hasOwn(fresh.json, "history"), false);
+  assert.equal(JSON.stringify(fresh.json).includes(first.json.answer), false);
   const sent = await respond(base, j.clientA, "epoch-fresh-message", "New and unique synthetic inbound.", {
     epoch: fresh.json.epoch, resumeConfirmed: true
   });

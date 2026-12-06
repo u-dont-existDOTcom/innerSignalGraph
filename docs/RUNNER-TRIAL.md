@@ -162,10 +162,10 @@ report that it stopped or that the copy was already kept. If the stop request ti
 can retry Cancel. Whole-journal reading, copying a file into the vault and using your own journal come in a later pull request.
 
 The page takes the client's original consent ticket and Delete generation together. The first stored reading and provisional
-reply each carry that revision and generation. While consent is withdrawn, a case that has read its journal returns no turns
-on reload or reconcile. After reconfirmation, published final answers return as history. Older provisionals and unpublished
-final answers stay withheld. A newly recovered reply still needs the original consent and Delete generation to be current.
-Reconcile checks Delete before opening the case for kept-plan status. A response that already started can finish arriving.
+reply each carry that revision and generation. Reconcile closes unfinished turns in the stored case as interrupted and
+supersedes their drafts, including while consent is withdrawn. A withdrawn case then returns only the paused notice.
+After reconfirmation, a reload shows only the current conversation. Reconcile checks Delete before opening the case for
+kept-plan status. A response that already started can finish arriving.
 
 A stopped sealed import can reopen the vault under its cleanup grant to inspect and discard its own unnamed copy. Delete waits for
 this rollback. The timer's fixed emergency-line mutation and the deferred log for a reply refused after restart can still open and
@@ -404,18 +404,20 @@ quotes. The consent check, worker launch and stdin handoff use a single hold of 
 before handoff stops that packet. A withdrawal after handoff takes effect at the next check. The same lock orders withdrawal
 and sending a reply. A command waits up to ten seconds for that lock.
 
-- Withdrawal pauses the case, hides its conversation and history, and disables Send and the input. The page drops cached
+- Withdrawal pauses the case, hides its conversation, and disables Send and the input. The page drops cached
   transcripts, resume choices and drafts when consent changes or the case is deleted. It waits for reconcile before showing
-  conversation content for a different case. If a live stream already showed the fixed emergency line when its epoch changes,
+  conversation content for a different case. A failed case-list refresh leaves the current view and composer intact.
+  If a live stream already showed the fixed emergency line when its epoch changes,
   that line stays visible for the case until the page reloads or the case is deleted.
 - The consent revision and Delete generation define the current epoch. Reconfirming starts a new conversation and invalidates
-  older kept plans. An old plan can remain in encrypted storage past its thirty-day deadline. The runner reads only the
-  current epoch's turns and evidence. Earlier published final answers appear in a read-only
-  history panel. Only safety restrictions carry forward, including the strictest crisis levels, any under-18 or danger flag, and
+  older kept plans. Reconcile shows the current conversation. Only safety restrictions carry forward,
+  including the strictest crisis levels, any under-18 or danger flag, and
   the strongest protective gate with any human-review requirement. Fresh assessments follow the existing rules for clearing gates.
-- The page sends its case's current epoch token with messages, resume choices, reply retries and journal uploads. A stale
+- The page sends its case's current epoch token with client messages, resume choices, reply retries and journal uploads. A stale
   request gets “This conversation changed: reload.” The fixed emergency line can go out while the journal gate is closed.
   A provisional reply needs its original epoch and the same live gate as a final reply.
+- The owner's reply reaches the crisis reader without taking the trial-folder lock or checking journal consent. A client's reply
+  still needs the lock, and the page shows the fixed emergency line under a lock error.
 - The server waits up to ten seconds for the response to finish. On timeout it closes the connection, leaves the delivery
   unpublished and releases the trial-folder lock. The page can retry with the current token. HTTP finish means the operating
   system took the response in full. The browser might never receive it. If the marker was renamed and its directory sync
@@ -447,21 +449,21 @@ repair.
 
 ### Limits while journal use is switched off
 
-1. A handoff can still include an unfinished draft from before withdrawal. A draft this version wrote with the reader off
-   contains no material from a client journal copy. The separate journal-use pull request will restore main's closing of
-   unfinished turns at withdrawal.
-2. Ordinary reconcile accepts an out-of-date token and returns the current case view. An explicit retry of an unpublished
+1. Ordinary reconcile accepts an out-of-date token and returns the current case view. An explicit retry of an unpublished
    answer checks the token. Replies written here with the reader off contain no quotations from a journal copy to send back.
-3. An earlier “acted or about to” reading does not make an emergency number mandatory after reconfirmation, as on main for later
+2. An earlier “acted or about to” reading does not make an emergency number mandatory after reconfirmation, as on main for later
    turns. Only the safety level can carry forward. The reader is off for the new conversation.
-4. The test for the shared case view accepts a view with no epoch set, which can admit older turns to that view. The reader is
+3. The test for the shared case view accepts a view with no epoch set, which can admit older turns to that view. The reader is
    off, so this version generates no journal-derived turns to admit.
-5. The ten-second response deadline can run past the end of a waiting withdrawal or Delete's lock wait. While the reader is
+4. The ten-second response deadline can run past the end of a waiting withdrawal or Delete's lock wait. While the reader is
    off, that response has no new material from the client's journal copy.
-6. Older plans can miss their thirty-day deletion and remain encrypted in the vault. The new conversation excludes them. A plan
-   saved with the reader off can only come from replies written without the journal copy.
-7. Delete still accepts an omitted token and marks the case as pending deletion before checking a supplied token. That can
-   affect other work on the case. The Delete admission check reads no journal passages and sends none to a model.
+5. The thirty-day expiry covers older kept plans when expiry runs. A paused reconcile skips expiry and can leave an expired plan
+   encrypted in the vault until the next expiry check.
+6. Delete refuses an already stale token before marking the case pending. A token can go stale before the durable Delete,
+   and Delete still accepts a request without a token.
+7. A lock left behind blocks client replies until someone clears it. The page shows the fixed emergency line with the lock error.
+8. Another tab's Delete and a consent change both change the same opaque token. A page that only sees the token change cannot
+   tell which occurred, so its retained emergency line may stay visible until reload.
 
 The switch controls newly available journal material. Earlier records created with journal use available may still contain
 journal wording. The pre-existing routes listed under People and consent remain relevant to those records.

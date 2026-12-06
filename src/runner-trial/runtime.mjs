@@ -1260,13 +1260,12 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
       });
     },
 
-    async reconciledTurns({ caseId, turns, recovered, record, authContext, retryUnpublished, publish }) {
+    async reconciledTurns({ caseId, turns, record, authContext, retryUnpublished, publish }) {
       const respond = (visible, options) => publish ? publish(visible, options) : Object.assign(visible, options);
       if (!record) return respond(turns);
       requireEpochView(record);
       const byExchange = new Map(record.runtime_turns.map((turn) => [turn.exchange_id, turn]));
       const used = usedJournal(caseId, record);
-      const firstRecovery = new Set(recovered.map((turn) => turn.id));
       const reconcile = async () => {
         const publications = [];
         let retry = false;
@@ -1275,7 +1274,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
         for (const turn of turns) {
           const stored = byExchange.get(turn.exchangeId);
           const pending = stored.runner_published_at === null;
-          let sendAnswer = pending && gateOpen && Boolean(retryUnpublished || firstRecovery.has(stored.id)) && Boolean(publish);
+          let sendAnswer = pending && gateOpen && Boolean(retryUnpublished) && Boolean(publish);
           if (sendAnswer && used) {
             try { await checkStoredReplyConsent(caseId, stored, { record, required: true, authContext }); }
             catch (error) {
@@ -1296,7 +1295,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
           });
         }
         if (!publish) return visible;
-        const options = { retryUnpublished: retry, history: record.history };
+        const options = { retryUnpublished: retry };
         if (record.epochScoped) {
           options.durableCaseState = record.case_state;
           options.caseStateDiff = record.last_state_diff;
@@ -1374,23 +1373,25 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
       }
     } : {}),
 
-    async closeUnfinishedTurns({ caseId, keepRuntimeTurnId, authContext }) {
-      let record;
-      try { record = await load(caseId, authContext); }
+    async closeUnfinishedTurns({ caseId, storedRecord, keepRuntimeTurnId, withdrawn = false, authContext }) {
+      let stored;
+      try { stored = storedRecord ?? await loadRecord(caseId, authContext); }
       catch (error) {
         // A case with no record yet (its first message, or the first after "Delete this case") has no turn to close: the access
         // service refuses to load a case that isn't there, where the store opened by this server would create it.
         if (error?.code === "PRIVATE_CASE_NOT_FOUND") return;
         throw error;
       }
-      for (const turn of record.runtime_turns) {
+      if (!stored) return;
+      const record = epochView(caseId, stored);
+      const current = new Set(record.runtime_turns.map(({ id }) => id));
+      // Closing must also supersede drafts belonging to turns the epoch view hides.
+      for (const turn of stored.runtime_turns) {
         if (turn.id === keepRuntimeTurnId || isFinishedRuntimeTurn(turn)) continue;
         const assistantTurnId = `${turn.exchange_id}-assistant`;
-        if (turn.state === "APPROVED") {
-          await deliverApproved({ caseId, runtimeTurn: turn, assistantTurnId, eventId: `runtime-event:${sha256(turn.id).slice(0, 24)}:candidate:delivered-after-interruption`, closeEventId: `runtime-event:${sha256(turn.id).slice(0, 24)}:closed-after-interruption`, authContext });
-          continue;
-        }
-        await closeTurn({ caseId, runtimeTurn: turn, reasonCode: "interrupted", assistantTurnId, eventId: `runtime-event:${sha256(turn.id).slice(0, 24)}:closed-after-interruption`, authContext });
+        await closeTurn({ caseId, runtimeTurn: turn, reasonCode: "interrupted", assistantTurnId,
+          eventId: `runtime-event:${sha256(turn.id).slice(0, 24)}:closed-after-interruption`, authContext,
+          quiet: withdrawn || !current.has(turn.id) });
       }
     }
   });
@@ -1477,12 +1478,12 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
 
   // An approved reply on the trial's path (the design for clients, points 5a and 6): one written with a client's journal in view goes
   // out only while that client's consent stands, and one that response evidence no longer admits is closed instead of being retried
-  // at every message; everything else is delivered as before. Also at a restart's reconcile.
+  // at every message; everything else is delivered as before.
   async function deliverApproved({ caseId, runtimeTurn, assistantTurnId, eventId, closeEventId, authContext }) {
     const record = await load(caseId, authContext);
     const turn = record.runtime_turns.find((entry) => entry.id === runtimeTurn.id);
     if (!turn || isFinishedRuntimeTurn(turn)) return;
-    if (caseReadJournal(record)) journalCases.add(caseId);
+      if (caseReadJournal(record)) journalCases.add(caseId);
     await publishGated({
       caseId, authContext,
       verify: () => checkStoredReplyConsent(caseId, turn, { record, required: true, authContext }),
@@ -1500,10 +1501,19 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
 
   // `journalHold`: an approved reply held back because the journal gate closed (deliverApproved); the store closes an approved turn
   // for it only when the turn read the journal.
-  async function closeTurn({ caseId, runtimeTurn, reasonCode, assistantTurnId, eventId, authContext, journalHold = false }) {
-      const record = await load(caseId, authContext);
-      const turn = record.runtime_turns.find((entry) => entry.id === runtimeTurn.id);
+  async function closeTurn({ caseId, runtimeTurn, reasonCode, assistantTurnId, eventId, authContext, journalHold = false, quiet = false }) {
+      const record = quiet ? null : await load(caseId, authContext);
+      const turn = quiet ? runtimeTurn : record.runtime_turns.find((entry) => entry.id === runtimeTurn.id);
       if (!turn || isFinishedRuntimeTurn(turn)) return;
+      const close = (kind, state = {}) => source("closeRuntimeTurnUnanswered", [caseId, turn.id, {
+        kind, reasonCode, assistantTurnId, ...state, diffId: `diff:runner:${sha256(turn.id).slice(0, 16)}`, eventId,
+        ...(journalHold ? { journalHold: true } : {})
+      }], authContext);
+      if (quiet) {
+        const finish = () => close("runner_unavailable");
+        const withEpoch = replyConsent.getStore()?.withEpoch;
+        return withEpoch ? withEpoch(finish) : finish();
+      }
       const conversationId = turn.runner_reading?.conversation_id ?? null;
       // With every failure covered (INNER_SIGNAL_RUNNER_FIXED_MESSAGE_ON_ANY_FAILURE on, with the 3b switch and the fixed message),
       // a turn closed before any reading of it was stored (an interruption in its first seconds, or a failure before its readings
@@ -1522,21 +1532,17 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
       const crisisUnread = !crisisReading || crisisReading.unread === true;
       const kind = ownerFallbackEnabled && fixedMessageReasons.includes(reasonCode) && isFixedMessageConversation(record, readings) ? OWNER_FALLBACK_KIND : "runner_unavailable";
       const merge = !record.raw_transcript.some((entry) => entry.id === turn.user_turn_id);
-      const close = (state = {}) => source("closeRuntimeTurnUnanswered", [caseId, turn.id, {
-        kind, reasonCode, assistantTurnId, ...state, diffId: `diff:runner:${sha256(turn.id).slice(0, 16)}`, eventId,
-        ...(journalHold ? { journalHold: true } : {})
-      }], authContext);
       // A turn read number_now (switch on) closes with the line too, as one read acted does (design, section 9b).
       if ((crisisNow || crisisUnread || numberNowRead(crisisReading)) && !turn.emergency_line_shown_at) await showEmergencyLine(caseId, turn, "turn_closed_without_reply", authContext);
       if (merge) {
         try {
-          await commitReply(caseId, () => close(stateAfterReadings(record, turn, turn.runner_reading?.readers ?? {})));
+          await commitReply(caseId, () => close(kind, stateAfterReadings(record, turn, turn.runner_reading?.readers ?? {})));
         } catch (error) {
           if (error?.code !== "JOURNAL_GATE_CLOSED") throw error;
-          await close();
+          await close(kind);
         }
       } else {
-        await close();
+        await close(kind);
       }
       emit(caseId, turn.id, { type: "closed", kind, reason: reasonCode });
   }

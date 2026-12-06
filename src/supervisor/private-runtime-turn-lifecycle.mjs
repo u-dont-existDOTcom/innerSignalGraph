@@ -41,9 +41,7 @@ const TRANSITIONS = Object.freeze({
   RECEIVED: new Set(["CANDIDATE_PENDING_AUDIT", "UNANSWERED"]),
   CANDIDATE_PENDING_AUDIT: new Set(["AUDITING", "UNANSWERED"]),
   AUDITING: new Set(["APPROVED", "REPAIR_REQUIRED", "DISCRIMINATING_QUESTION_REQUIRED", "UNANSWERED"]),
-  // The runner trial closes an approved turn whose reply may no longer be sent, as a failed check (its response evidence no longer
-  // admits it, or the client withdrew the journal consent it was written with); the store allows it only then
-  // (closeRuntimeTurnUnanswered).
+  // An interrupted turn or a reply that fails its final admission check can close without delivery (closeRuntimeTurnUnanswered).
   APPROVED: new Set(["DELIVERED", "UNANSWERED"]),
   DELIVERED: new Set(),
   REPAIR_REQUIRED: new Set(["RECONSTRUCTING", "UNANSWERED"]),

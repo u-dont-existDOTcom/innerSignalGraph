@@ -40,7 +40,6 @@ export function carriedProtection(safety) {
 }
 
 // This is the sole projection of stored runner material into a live epoch.
-// The history payload is read only by page publication.
 export function projectRunnerEpoch(caseId, record, binding) {
   if (views.has(record)) {
     if (binding !== undefined && JSON.stringify(views.get(record).binding) !== JSON.stringify(binding)) {
@@ -54,7 +53,6 @@ export function projectRunnerEpoch(caseId, record, binding) {
     inDanger: false, dangerToOthers: false, gate: "NOT_BLOCKED", humanReviewRequired: false
   };
   const runtime_turns = [];
-  const history = [];
   const transcriptIds = new Set();
   const userIds = new Set();
   const candidateIds = new Set();
@@ -75,7 +73,6 @@ export function projectRunnerEpoch(caseId, record, binding) {
       carriedSafety.dangerToOthers ||= crisis?.danger_to_others === true;
       const decision = protectiveCompatibilityDecision(turn.runner_reading?.readers?.protection?.assessment);
       if (decision.actorScope === "current_client") restrict(decision.gate, decision.humanReviewRequired);
-      if (runnerAnswerPublished(turn)) history.push({ exchangeId: turn.exchange_id, answer: turn.delivery.exact_text });
       continue;
     }
     const provisional = binding === undefined || matchesRunnerReplyBinding(binding, turn.provisional) ? turn.provisional : null;
@@ -114,7 +111,6 @@ export function projectRunnerEpoch(caseId, record, binding) {
     case_id: record.case_id ?? caseId,
     runtime_turns,
     carriedSafety: Object.freeze(carriedSafety),
-    history,
     journalWasRead: (record.response_evidence_snapshots ?? []).some(({ source_items }) => source_items?.some(({ kind }) => kind === "journal_quotation")),
     case_state,
     epochScoped: binding !== undefined,

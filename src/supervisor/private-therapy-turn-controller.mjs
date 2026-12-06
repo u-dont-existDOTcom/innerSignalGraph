@@ -158,20 +158,19 @@ export function createPrivateTherapyTurnController({
 
   // The runner trial page's recovery when it loads (docs/superpowers/specs/2026-11-21-runner-trial-design.md, section 8). The store
   // can't list cases, so a restart can't find unfinished turns by itself: the page names its case. Inside the case's queue, so a
-  // turn still running in this server is waited for, never closed under it. Every unfinished turn is closed as interrupted, except
-  // an APPROVED one, which is delivered. Then a page that still shows its earlier turns gets the finished turns after the last one
+  // turn still running in this server is waited for, never closed under it. Every unfinished turn in the stored record is closed
+  // as interrupted before taking its epoch view. Then a page that still shows its earlier turns gets the finished turns after the last one
   // it shows, so a reply that finished while the page was gone is shown (at most RECONCILE_TURN_LIMIT, the latest); a page that
   // shows none of them (a reload: the page keeps no transcript) gets every turn of the current conversation instead.
-  async function reconcileCase({ caseId, afterExchangeId, currentConversation = false, authContext }) {
+  async function reconcileCase({ caseId, afterExchangeId, currentConversation = false, withdrawn, authContext }) {
     const view = (record) => modelRuntime.epochView ? modelRuntime.epochView(caseId, record) : record;
-    const stored = await loadExistingCase(caseId, authContext);
-    let record = modelRuntime.expireKeptPlans ? await modelRuntime.expireKeptPlans({ caseId, record: stored, authContext }) : view(stored);
-    if (!record) return { turns: [], recovered: [], record };
-    const unfinished = new Set(record.runtime_turns.filter((turn) => !isFinishedRuntimeTurn(turn)).map((turn) => turn.id));
-    if (record.runtime_turns.some((turn) => !isFinishedRuntimeTurn(turn))) {
-      await modelRuntime.closeUnfinishedTurns({ caseId, keepRuntimeTurnId: null, authContext });
-      record = view(await loadCase(caseId, authContext));
+    let stored = await loadExistingCase(caseId, authContext);
+    if (stored?.runtime_turns.some((turn) => !isFinishedRuntimeTurn(turn))) {
+      await modelRuntime.closeUnfinishedTurns({ caseId, storedRecord: stored, keepRuntimeTurnId: null, withdrawn, authContext });
+      if (!withdrawn) stored = await loadCase(caseId, authContext);
     }
+    if (withdrawn || !stored) return { turns: [], record: null };
+    const record = modelRuntime.expireKeptPlans ? await modelRuntime.expireKeptPlans({ caseId, record: stored, authContext }) : view(stored);
     const finished = record.runtime_turns.filter(isFinishedRuntimeTurn);
     let turns;
     if (currentConversation) {
@@ -181,7 +180,6 @@ export function createPrivateTherapyTurnController({
       const shownAt = afterExchangeId == null ? -1 : finished.findIndex((turn) => turn.exchange_id === afterExchangeId);
       turns = finished.slice(shownAt + 1).slice(-RECONCILE_TURN_LIMIT);
     }
-    const recovered = turns.filter((turn) => unfinished.has(turn.id) && turn.delivery);
     const visible = turns.map((turn) => Object.freeze({
       exchangeId: turn.exchange_id,
       userMessage: turn.inbound.exact_text,
@@ -191,7 +189,7 @@ export function createPrivateTherapyTurnController({
       provisional: turn.provisional?.exact_text ?? null,
       emergencyLineShown: Boolean(turn.emergency_line_shown_at)
     }));
-    return { turns: visible, recovered, record };
+    return { turns: visible, record };
   }
 
   const freezeJournalEvidence = async ({ caseId, runtimeTurn, userInput, authContext }) => {
@@ -779,14 +777,14 @@ export function createPrivateTherapyTurnController({
       async reconcile({ caseId, afterExchangeId = null, currentConversation = false, authContext, checkAdmission, admittedJournalTicket, includeResume = false, retryUnpublished = false, commitPublication, publish, caseEpoch, beginInEpoch } = {}) {
         const reconcile = () => queued(caseId, async () => {
           checkAdmission?.();
+          const { turns, record } = await reconcileCase({ caseId, afterExchangeId, currentConversation: currentConversation === true, withdrawn: caseEpoch?.withdrawn, authContext });
           if (caseEpoch?.withdrawn) return publish ? commitPublication(() => publish({
             turns: [], resume: null, notice: "This person's conversations are paused: their consent for the journal was withdrawn."
           })) : [];
-          const { turns, recovered, record } = await reconcileCase({ caseId, afterExchangeId, currentConversation: currentConversation === true, authContext });
           const resume = publish && includeResume ? await modelRuntime.resumeStatus({ caseId, record, authContext }) : null;
           const respond = () => {
             const send = publish && ((visible, options) => publish({ turns: visible, resume, ...options }));
-            if (modelRuntime.reconciledTurns) return modelRuntime.reconciledTurns({ caseId, turns, recovered, record, authContext, retryUnpublished, publish: send });
+            if (modelRuntime.reconciledTurns) return modelRuntime.reconciledTurns({ caseId, turns, record, authContext, retryUnpublished, publish: send });
             return send ? send(turns) : turns;
           };
           return publish ? commitPublication(respond) : respond();

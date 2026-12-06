@@ -214,7 +214,11 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     return logWriters.get(fileName);
   };
   const logWriter = logWriterFor(config.runnerTrialCaseId ?? null);
-  const runReply = (input, operation, { publish } = {}) => workGate.run("reply", () => {
+  const runReply = (input, operation, { publish, forMessage = false } = {}) => workGate.run("reply", () => {
+    // An owner's message has no journal consent to check. It can reach the crisis
+    // reader even if a journal command left the trial folder locked.
+    const ownerMessage = forMessage && input.caseId === config.runnerTrialCaseId && !clientCases.has(input.caseId);
+    const access = ownerMessage ? null : journalAccess;
     const admission = journalSteps?.admit(input.caseId);
     const checkAdmission = admission ? () => journalSteps.check(admission) : undefined;
     return subprocesses.run({ caseId: input.caseId, kind: "reply" }, async () => {
@@ -228,26 +232,26 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
         logWriterFor(input.caseId).schedule(input.caseId, input.authContext);
       });
       try {
-        const request = { ...input, checkAdmission };
-        if (journalAccess || publish) {
+        const request = { ...input, checkAdmission, ...(ownerMessage ? { admittedJournalTicket: null } : {}) };
+        if (access || publish) {
           // A withdrawal and reconfirmation cannot interleave between the
           // deletion generation and the page's original consent ticket.
-          const requireEpoch = Boolean(journalAccess && input.requireEpoch);
-          const { fence, admittedJournalTicket, caseEpoch } = journalAccess
-            ? await journalAccess.lock(async () => {
-              const caseEpoch = await journalAccess.caseEpoch(input.caseId, { checkDeletion: checkAdmission });
+          const requireEpoch = Boolean(access && input.requireEpoch);
+          const { fence, admittedJournalTicket, caseEpoch } = access
+            ? await access.lock(async () => {
+              const caseEpoch = await access.caseEpoch(input.caseId, { checkDeletion: checkAdmission });
               if (requireEpoch && input.epoch !== caseEpoch.epoch) {
                 epochRefused = true;
                 throw epochChanged();
               }
               return {
                 caseEpoch,
-                fence: await journalAccess.admitDeletionFence(input.caseId, checkAdmission),
+                fence: await access.admitDeletionFence(input.caseId, checkAdmission),
                 admittedJournalTicket: await runtime.admitReplyConsent(input.caseId, checkAdmission)
               };
-            }) : {};
-          const withEpoch = (work) => journalAccess
-            ? journalAccess.withCaseEpoch(input.caseId, caseEpoch.epoch, work)
+            }) : { admittedJournalTicket: request.admittedJournalTicket };
+          const withEpoch = (work) => access
+            ? access.withCaseEpoch(input.caseId, caseEpoch.epoch, work)
             : work();
           const commitPublication = (send) => withEpoch(() => {
             checkAdmission?.();
@@ -284,9 +288,9 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     ...controller,
     workGate,
     tracksPagePublication,
-    run: (input) => runReply(input, (request) => controller.run(request)),
+    run: (input) => runReply(input, (request) => controller.run(request), { forMessage: true }),
     reconcile: (input) => runReply(input, (request) => controller.reconcile(request)),
-    runForPage: (input, publish) => runReply(input, (request) => controller.run(request), { publish }),
+    runForPage: (input, publish) => runReply(input, (request) => controller.run(request), { publish, forMessage: true }),
     // Includes the queue wait, kept-plan expiry and the page's actual publication.
     reconcileForPage: (input, publish) => runReply(input, (request) => controller.reconcile(request), { publish }),
     shutdown() {

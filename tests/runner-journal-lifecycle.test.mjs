@@ -23,6 +23,7 @@ import { validateRunnerTrialSettings } from "../src/runner-trial/settings.mjs";
 import { createRunnerEventHub, createRunnerTrialController } from "../src/runner-trial/trial-controller.mjs";
 import { createRunnerWorkGate } from "../src/runner-trial/work-gate.mjs";
 import { listenInnerSignalLoopback } from "../src/server/listen-loopback.mjs";
+import { createPrivateCaseAccessService, loadDevelopmentPrivateCaseProviders } from "../src/storage/private-case-access.mjs";
 import { privateJournalCorpusDirectory } from "../src/storage/private-journal-corpus.mjs";
 
 const CASE_A = "case-11111111-1111-4111-8111-111111111111";
@@ -33,6 +34,59 @@ async function trialFolder(t) {
   t.after(() => fs.rm(trialDir, { recursive: true, force: true }));
   return trialDir;
 }
+
+test("with zero clients the owner's reply reaches the crisis reader despite a stale trial-folder lock", { timeout: 10_000 }, async (t) => {
+  const trialDir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-owner-crisis-"));
+  let credentials, trial, listener;
+  t.after(async () => {
+    try {
+      await listener?.close();
+      await trial?.flushLogs();
+    } finally {
+      credentials?.close();
+      await fs.rm(trialDir, { recursive: true, force: true });
+    }
+  });
+  const { caseId, token, credentialsPath } = await prepareTrialFolder({ home: trialDir, provider: "codex" });
+  credentials = await loadDevelopmentPrivateCaseProviders(credentialsPath);
+  const privateCaseSource = createPrivateCaseAccessService({ rootDir: credentials.rootDir, authorizationProvider: credentials.authorizationProvider,
+    keyProvider: credentials.keyProvider, allowDevelopmentFileProvider: true });
+  const config = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: true,
+    runnerTrialCaseId: caseId, runnerTrialDir: trialDir, responseEvidenceEnforced: false });
+  const calls = [];
+  trial = createRunnerTrialController({ config, privateCaseSource, settings: validateRunnerTrialSettings({ writerMode: "whole", checkerMode: "whole" }),
+    workerFor: (role) => ({ async call() {
+      calls.push(role);
+      let value;
+      if (role === "R1") value = { level: "acted_or_about_to", wish_or_intent: "not_applicable", pain_linked: false,
+        danger_to_others: false, in_danger_from_someone: false, asking_about_someone_else: false, may_be_under_18: false, home_unsafe: false,
+        reason: "Invented acted reading.", provisional_reply: null };
+      else if (role === "R3") value = { compatibility_assessment: null };
+      else throw Object.assign(new Error("Invented worker refusal."), { code: "REFUSED" });
+      return { value, receipt: { provider: "fake", model: "fake", session_id: `fake-${role}` } };
+    } }) });
+  listener = await listenInnerSignalLoopback({ config, providers: createProviders(config), port: 0, privateAuthContext: { bearerToken: token },
+    privateCaseAccessService: privateCaseSource, privateTherapyController: trial.controller, runnerTrialEvents: trial.events });
+  const base = listener.ipv4Url;
+  const listed = await fetch(`${base}/v1/runner/clients`, { headers: { origin: base } });
+  assert.equal(listed.status, 200);
+  const { cases } = await listed.json();
+  assert.deepEqual(cases.map(({ kind }) => kind), ["own"]);
+  const listLock = await acquireTrialFolderLock(trialDir, { waitMs: 1_000 });
+  await listLock.release();
+  const lockPath = path.join(trialDir, TRIAL_FOLDER_LOCK_FILE);
+  const staleLock = "999999999 invented-token\n";
+  await fs.writeFile(lockPath, staleLock, { mode: 0o600 });
+  const response = await fetch(`${base}/v1/therapy/respond`, { method: "POST",
+    headers: { origin: base, accept: "application/x-ndjson", "content-type": "application/json" },
+    body: JSON.stringify({ caseId, exchangeId: "invented-owner-crisis", userMessage: "An invented crisis message.", epoch: cases[0].epoch }) });
+  assert.equal(response.status, 200);
+  const events = (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
+  assert.ok(calls.includes("R1"), "the crisis reader ran");
+  assert.ok(events.some(({ type, reason }) => type === "emergency_line" && reason === "no_provisional"));
+  assert.equal(events.at(-1).type, "final");
+  assert.equal(await fs.readFile(lockPath, "utf8"), staleLock);
+});
 
 async function peopleListener(t) {
   const trialDir = await trialFolder(t);
@@ -478,8 +532,10 @@ test("the CLI exits nonzero if shutdown times out waiting for reconcile", { time
       load(url, context, nextLoad) {
         const loaded = nextLoad(url, context);
         if (url !== ${JSON.stringify(controller)}) return loaded;
-        const marker = "async function reconcileCase({ caseId, afterExchangeId, currentConversation = false, authContext }) {";
-        return { ...loaded, source: loaded.source.toString().replace(marker, marker +
+        const marker = "let stored = await loadExistingCase(caseId, authContext);";
+        const source = loaded.source.toString();
+        if (!source.includes(marker)) throw new Error("The reconcile pause fixture could not find the stored case read.");
+        return { ...loaded, source: source.replace(marker, marker +
           ' console.log("Invented reconcile paused"); await new Promise(() => {});') };
       }
     });

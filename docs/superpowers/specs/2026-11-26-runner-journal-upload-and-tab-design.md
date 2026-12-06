@@ -961,24 +961,27 @@ journal consent still pauses that client's conversations even while journal use 
 If a stream has already shown the fixed emergency line when its epoch changes, the page clears the cached conversation and keeps
 that line visible until the page reloads or the case is deleted.
 
-The separate journal-use pull request inherits seven limits recorded in Codex's eleventh review.
+Reconcile closes unfinished turns in the stored case as interrupted and supersedes their drafts. A withdrawn case then
+returns only the paused notice. A reload displays the current conversation. A failed case-list refresh preserves the
+selected case, its transcript and the composer's text.
 
-1. A new handoff can include an unfinished draft from before withdrawal. With the reader off, a draft written by this version
-   has no material from the client's journal copy. The journal-use pull request will restore main's closing of unfinished turns
-   at withdrawal.
-2. Ordinary reconcile accepts an out-of-date token. It uses the current case view. An explicit retry of an unpublished answer
+1. Ordinary reconcile accepts an out-of-date token. It uses the current case view. An explicit retry of an unpublished answer
    checks the token. With the reader off, replies written here have no quotations from a journal copy for reconcile to send.
-3. An earlier reading of “acted or about to” does not make the emergency number mandatory after reconfirmation, as on main for
+2. An earlier reading of “acted or about to” does not make the emergency number mandatory after reconfirmation, as on main for
    later turns. The carried reading is a safety level with no journal words. The disabled reader supplies no passages to the new
    conversation.
-4. The test for the shared case view accepts a projection that has no epoch set. That can leave older turns in the view. With
+3. The test for the shared case view accepts a projection that has no epoch set. That can leave older turns in the view. With
    the reader off, the runner has no journal-derived turns from this version to put in that view.
-5. The ten-second response deadline can outlast the lock wait of a withdrawal or Delete that was already waiting. The response
+4. The ten-second response deadline can outlast the lock wait of a withdrawal or Delete that was already waiting. The response
    can finish or time out using only material available without the journal reader.
-6. A kept plan from an earlier epoch can miss its thirty-day deletion. It can remain encrypted on disk and is excluded from the
-   new conversation. With the reader off, a plan saved here can only come from replies written without the journal copy.
-7. Delete accepts an omitted token and marks the case pending before it checks a supplied token. That mark affects when other
-   case work can run. The Delete admission check neither reads journal passages nor sends them to a model.
+5. The thirty-day expiry covers older kept plans when expiry runs. A paused reconcile skips expiry, so an expired plan can
+   remain encrypted until the next expiry check.
+6. Delete refuses an already stale token before marking the case pending. A token can still go stale before the durable Delete,
+   and Delete accepts a request without a token.
+7. The owner's reply reaches the crisis reader without the trial-folder lock or a journal consent check. A lock left behind still
+   blocks client replies until someone clears it. The page shows the fixed emergency line under a client lock error.
+8. Another tab's Delete and a consent change both change the same opaque token. A page that only sees the token change cannot
+   tell which occurred, so its retained emergency line may stay visible until reload.
 
 These limits concern this version's access to client journal copies. Earlier records created when journal use was available can
 still contain journal wording. The pre-existing paths listed below matter for those records.
@@ -1026,12 +1029,12 @@ still contain journal wording. The pre-existing paths listed below matter for th
   and keeps the paused notice visible. Switching cases waits for reconcile before showing conversation content.
 - A consent revision and Delete generation define an epoch. After reconfirmation, the first message starts a new conversation.
   The runner's epoch view gives model and runtime readers only current turns, plans and evidence. A plan can be kept again
-  under the new consent. Earlier published final answers appear in read-only page history and never enter a model packet.
+  under the new consent. Reload shows only the current conversation.
 - The epoch view carries the strictest crisis and checker levels, flags for a possible minor, an unsafe home, danger to the
   person or danger to others, the strongest protective gate, and any human-review requirement. These values carry no text
   or identifiers. An old assessment cannot clear a restriction. A current reassessment can clear a gate under the existing
   rules, including the human-review requirement when it applies.
-- Case responses carry an opaque epoch token. A message, resume choice, explicit reply retry or Add journal request for an old
+- Case responses carry an opaque epoch token. A client message, resume choice, explicit reply retry or Add journal request for an old
   epoch receives the fixed reload response before it acts. The fixed emergency line can be sent live regardless of journal
   consent. Reconcile releases model-written provisional text only with its original epoch and the same live gate as a final reply.
 - The server waits up to ten seconds for the JSON response or final NDJSON line to finish. On timeout it destroys the connection,
@@ -1039,7 +1042,7 @@ still contain journal wording. The pre-existing paths listed below matter for th
   retry with the current token when the original evidence still holds.
 - HTTP `finish` means the operating system took the full response. The browser might never receive it. The marker is renamed
   and then its directory is synced. If the sync fails after rename, the answer counts as published because the operating
-  system already took the response in full. During withdrawal the transcript and history remain hidden. A delivery with no
+  system already took the response in full. During withdrawal the transcript remains hidden. A delivery with no
   marker field is a published record in main's format. No intermediate version of this branch ran with client cases.
 - With the trial on, shutdown waits up to 15 seconds for its work and folder-lock barriers and for active HTTP requests on both
   listeners, including supervisor submissions. An incomplete shutdown exits nonzero. With the trial off, the listeners wait for

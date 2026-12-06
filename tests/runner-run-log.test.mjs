@@ -17,9 +17,10 @@ import { createPrivateCaseAccessService } from "../src/storage/private-case-acce
 import { REPAIR_INDUCED_ERROR_CHECKS } from "../src/supervisor/private-candidate-lifecycle.mjs";
 import { deriveEvidenceFindings } from "../src/supervisor/response-evidence-contract.mjs";
 import { loadTherapyProtocol } from "../src/protocol/therapy-protocol.mjs";
+import { writeRunnerClients } from "../src/runner-trial/clients.mjs";
 import { TRIAL_FOLDER_LOCK_FILE } from "../src/runner-trial/folder-lock.mjs";
 import { createRunnerTrialController } from "../src/runner-trial/trial-controller.mjs";
-import { createRunnerLogWriter, runnerLogFromRecord } from "../src/runner-trial/run-log.mjs";
+import { createRunnerLogWriter, runnerClientLogFile, runnerLogFromRecord } from "../src/runner-trial/run-log.mjs";
 import { CHECKERS } from "../src/runner-trial/worker-prompts.mjs";
 import { loadRunnerRules } from "../src/runner-trial/released-rules.mjs";
 import { validateRunnerTrialSettings } from "../src/runner-trial/settings.mjs";
@@ -29,6 +30,7 @@ import { prepareReleasedRules, serverEnvironment } from "../scripts/runner-trial
 
 const exec = promisify(execFile);
 const CASE = "case-00000000-0000-4000-8000-000000000000";
+const CLIENT = "case-00000000-0000-4000-8000-000000000001";
 const MARKERS = ["Privatepersonmarker", "Privatereplymarker", "Privateprovisionalmarker", "Privatefindingmarker", "Privatequotemarker", "Privateplanmarker", "Privatejournalmarker"];
 const at = Date.parse("2026-11-23T12:00:00.000Z");
 const pendingLogs = new Map();
@@ -55,19 +57,30 @@ async function listen(t, server) {
 }
 async function openedMode(file) { const handle = await fs.open(file, "r"); try { return (await handle.stat()).mode; } finally { await handle.close(); } }
 const configFor = (dir, extra = {}) => loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: true, runnerTrialDir: dir, runnerTrialSettingsPath: null, runnerRulesRoot: null, runnerTrialCaseId: CASE, ...extra });
-async function fixture(t, { failure = false, dir = null, keptPlan = false, checkerFailure = false, retryWriter = false, retryChecker = false, unchangedRepair = false, incompleteChecklist = false } = {}) {
+async function fixture(t, { failure = false, dir = null, client = false, keptPlan = false, checkerFailure = false, retryWriter = false, retryChecker = false, unchangedRepair = false, incompleteChecklist = false } = {}) {
   dir ??= await directory(t);
   let clock = at;
+  const caseId = client ? CLIENT : CASE;
+  const clientAuth = new Map();
+  if (client) {
+    await writeRunnerClients(dir, { schema_version: 2, own_journal: null, clients: [{
+      case_id: caseId,
+      label: "Synthetic client",
+      added_at: new Date(clock).toISOString(),
+      journal: { corpus_id: null, consent: null, tab_consent: null }
+    }] });
+    clientAuth.set(caseId, {});
+  }
   const store = createEncryptedPrivateCaseStore({ rootDir: path.join(dir, "vault"), routineKek: Buffer.alloc(32, 35), recoverySecretBytes: Buffer.alloc(32, 36), developmentExternalCredentialAuthorized: true, now: () => new Date(clock).toISOString() });
   t.after(() => store.close());
-  await store.loadOrCreate(CASE);
+  await store.loadOrCreate(caseId);
   let session = 0;
   let checkerCount = 0;
   let writerCount = 0;
   let writerAttempts = 0;
   let checkerAttempts = 0;
   const settings = validateRunnerTrialSettings({ writerMode: "whole", checkerMode: "whole" });
-  const trial = createRunnerTrialController({ privateCaseSource: store, config: configFor(dir, { runnerKeptPlanEnabled: keptPlan }), settings, now: () => clock, workerFor: (role) => ({ provider: "stand-in", model: "stand-in-model", effort: "low", async call(request) {
+  const trial = createRunnerTrialController({ privateCaseSource: store, clientCaseIds: [...clientAuth.keys()], config: configFor(dir, { runnerKeptPlanEnabled: keptPlan }), settings, now: () => clock, workerFor: (role) => ({ provider: "stand-in", model: "stand-in-model", effort: "low", async call(request) {
     clock += 100;
     session++;
     let value;
@@ -87,20 +100,20 @@ async function fixture(t, { failure = false, dir = null, keptPlan = false, check
     return { value, receipt: { provider: "stand-in", model: "stand-in-model", effort: "low", session_id: `stand-in-${session}`, input_tokens: 10, cache_read_input_tokens: 4, cache_creation_input_tokens: 2, output_tokens: 3, reasoning_output_tokens: 1, unrelated_prose: MARKERS[4] } };
   } }) });
   const config = configFor(dir, { runnerKeptPlanEnabled: keptPlan });
-  const server = createInnerSignalServer({ config, providers: createProviders(config), privateCaseStore: store, privateTherapyController: trial.controller, runnerTrialEvents: trial.events, runnerTrialSettings: trial.settings });
+  const server = createInnerSignalServer({ config, providers: createProviders(config), privateCaseStore: store, privateCaseAuthContexts: clientAuth, privateTherapyController: trial.controller, runnerTrialEvents: trial.events, runnerTrialSettings: trial.settings });
   // A response can finish before its log has been written. Drain it before the temp directory goes away.
   pendingLogs.set(dir, () => trial.flushLogs());
   await listen(t, server);
   const base = `http://127.0.0.1:${server.address().port}`;
   const initial = await fetch(`${base}/v1/runner/reconcile`, {
     method: "POST", headers: { origin: base, "content-type": "application/json" },
-    body: JSON.stringify({ caseId: CASE, conversation: "current" })
+    body: JSON.stringify({ caseId, conversation: "current" })
   });
   assert.equal(initial.status, 200, await initial.clone().text());
   const { epoch } = await initial.json();
   assert.match(epoch, /^[A-Za-z0-9_-]{43}$/u);
   return { dir, store, trial, base, epoch, run: async ({ exchangeId = "synthetic-exchange", userMessage = MARKERS[0] } = {}) => {
-    const response = await fetch(`${base}/v1/therapy/respond`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ caseId: CASE, epoch, exchangeId, userMessage }) });
+    const response = await fetch(`${base}/v1/therapy/respond`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ caseId, epoch, exchangeId, userMessage }) });
     assert.equal(response.status, 200, await response.clone().text());
     return response.json();
   } };
@@ -115,13 +128,13 @@ async function page(t) {
   return { app, document, context };
 }
 
-test("an HTTP reply registers its run-log update before publishing under the folder lock", { timeout: 10_000 }, async (t) => {
-  const f = await fixture(t);
-  await f.trial.logWriter.flush();
+test("a client HTTP reply registers its run-log update before publishing under the folder lock", { timeout: 10_000 }, async (t) => {
+  const f = await fixture(t, { client: true });
+  await f.trial.flushLogs();
   const unlocking = Promise.withResolvers(), release = Promise.withResolvers();
   const { rm } = fs;
   const { end } = http.ServerResponse.prototype;
-  let replySent = false;
+  let replySent = false, releasingPublication = false;
   t.mock.method(http.ServerResponse.prototype, "end", function (...args) {
     if (this.req.url === "/v1/therapy/respond") replySent = true;
     return end.apply(this, args);
@@ -129,6 +142,7 @@ test("an HTTP reply registers its run-log update before publishing under the fol
   const folderLock = path.join(f.dir, TRIAL_FOLDER_LOCK_FILE);
   t.mock.method(fs, "rm", async (file, ...args) => {
     if (file === folderLock && replySent) {
+      releasingPublication = true;
       unlocking.resolve();
       await release.promise;
     }
@@ -136,10 +150,12 @@ test("an HTTP reply registers its run-log update before publishing under the fol
   });
   const response = f.run();
   try {
-    await Promise.race([unlocking.promise, response.then(() => unlocking.promise)]);
+    await Promise.race([unlocking.promise, response.then(() =>
+      t.waitFor(() => assert.equal(releasingPublication, true, "the client reply held the folder lock"), { timeout: 1_000 }))]);
     await response;
-    await f.trial.logWriter.flush();
-    const rows = (await fs.readFile(path.join(f.dir, "runner-log.jsonl"), "utf8")).trimEnd().split("\n").map(JSON.parse);
+    await fs.access(folderLock);
+    await f.trial.flushLogs();
+    const rows = (await fs.readFile(path.join(f.dir, runnerClientLogFile(CLIENT)), "utf8")).trimEnd().split("\n").map(JSON.parse);
     assert.equal(rows[1]?.outcome.status, "delivered", "flushing after the reply includes the turn before the folder lock is released");
   } finally {
     release.resolve();
