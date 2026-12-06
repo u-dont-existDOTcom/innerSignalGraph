@@ -95,6 +95,8 @@ export function loadConfig(overrides = {}, { providers = ["openai", "anthropic"]
     // The plan kept for next time (src/runner-trial/kept-plan.mjs): its own switch, off unless switched on, and meaningful only
     // while the runner trial is on.
     runnerKeptPlanEnabled: readRunnerKeptPlanSwitch(environment[RUNNER_KEPT_PLAN_SETTING]),
+    // Journal intake still works. Only test fixtures enable journal use in this version.
+    runnerJournalUseEnabled: false,
     // The emergency number at once for what the crisis section sends there now though the person hasn't said they've acted
     // (src/runner-trial/runtime.mjs, design section 9b): its own switch, off unless switched on, and meaningful only while the
     // runner trial is on.

@@ -2326,7 +2326,7 @@ test("reimporting the identical sealed copy clears a CLI cold test's marker crea
   const importing = upload(s.base, caseId, "sealed", bytes);
   await checking;
   try {
-    await assert.rejects(runClientColdTest({ home: s.home, number: 1, questionsPath, provider: "mixed",
+    await assert.rejects(runClientColdTest({ home: s.home, number: 1, questionsPath, provider: "mixed", runnerJournalUseEnabled: true,
       workerFor: () => ({ async call({ beforeSend }) { await beforeSend(); throw new Error("Invented cold test stops here."); } }) }),
     /Invented cold test stops here/u);
     assert.equal(JSON.parse(await fs.readFile(marker, "utf8")).corpus_id, corpus_id, "the command wrote a marker for the same copy");

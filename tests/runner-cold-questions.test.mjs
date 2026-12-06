@@ -13,7 +13,7 @@ import { QUESTIONS_HELD_BACK_FILE, addQuestionsHeldBack, clientJournalFolder, re
 import { PLANTED_KINDS } from "../src/runner-trial/cold-test-rule.mjs";
 import { COLD_QUESTIONS_TOOL, INVENTED_JOURNAL_SENTINEL, QUESTION_SUBJECTS, QUESTION_VERBS, answerableForFile, eligibleSubjects, journalLanguage, openingPassageId,
   passageDigest, seededRandom, writeColdQuestions } from "../src/runner-trial/cold-questions.mjs";
-import { createGptQuestionsWriter, runColdTestJob } from "../src/runner-trial/cold-test-job.mjs";
+import { admitColdTest, createGptQuestionsWriter, runColdTestJob } from "../src/runner-trial/cold-test-job.mjs";
 import { resolveColdKey, validateColdQuestionsFile } from "../src/runner-trial/journal-cold-test.mjs";
 import { createJournalAccess, openSessionUseReader } from "../src/runner-trial/journal-access.mjs";
 import { questionsHoldFingerprint, withJournalFingerprintKey } from "../src/runner-trial/journal-fingerprints.mjs";
@@ -783,7 +783,7 @@ async function copyWith(t, paragraphs, { dates = new Map(), unitOptions = undefi
   const access = createJournalAccess({ trialDir, readList: async () => ({ clients: [consentingClient()] }) });
   const run = async (worker, { writer = {}, call = {} } = {}) => {
     const ticket = await access.admit(CASE, { minimumWords: 2 });
-    return createGptQuestionsWriter({ trialDir, worker, random: seededRandom(3), ...writer })({ service, auth: AUTH, caseId: CASE,
+    return createGptQuestionsWriter({ trialDir, worker, random: seededRandom(3), runnerJournalUseEnabled: true, ...writer })({ service, auth: AUTH, caseId: CASE,
       corpusId: CORPUS, tested: reference, ticket, ...call });
   };
   const passages = invented.graph.nodes.filter((node) => node.kind === "passage");
@@ -905,6 +905,17 @@ test("a copy's first passage is the one first in source order of all its passage
   assert.equal(openingPassageId([]), null);
 });
 
+test("the shared cold-test job and questions writer refuse when journal use is off, before any read or worker call", async () => {
+  const never = () => assert.fail("journal use touched a lock, vault, ticket or worker");
+  const error = { code: "RUNNER_JOURNAL_USE_OFF", message: "Journal use is switched off in this version." };
+  await assert.rejects(admitColdTest({ access: { lock: never }, findClient: never }), error);
+  await assert.rejects(runColdTestJob({ underLock: never, openVault: never, writeQuestions: never,
+    ticket: { caseId: CASE, commit: never } }), error);
+  const write = createGptQuestionsWriter({ worker: { call: never } });
+  await assert.rejects(write({ caseId: CASE, tested: { active_generation: "invented" },
+    ticket: { caseId: CASE, words: 2, readQuestionPassages: never } }), error);
+});
+
 test("right before each packet of the questions tool leaves, the job's consent check and the held-back list run in one hold of the folder's lock", async (t) => {
   const { service, trialDir } = await copyWith(t, [INVENTED_JOURNAL_SENTINEL, ...LONG]);
   // A lock that numbers each hold, and spies that note the hold they run in: the consent check (it reads the client list first), the
@@ -924,13 +935,13 @@ test("right before each packet of the questions tool leaves, the job's consent c
     })
   }) };
   const stopping = { async call() { throw Object.assign(new Error("A synthetic stop after the questions."), { code: "SYNTHETIC_STOP" }); } };
-  await assert.rejects(runColdTestJob({ trialDir, underLock, findClient: async () => client,
+  await assert.rejects(runColdTestJob({ trialDir, underLock, runnerJournalUseEnabled: true, findClient: async () => client,
     readClients: async () => { seen.push({ what: "check", hold: holding }); return { clients: [client] }; },
     openVault: async () => ({ service, auth: AUTH, close() {} }),
     ensureFolder: (folder) => fs.mkdir(folder, { recursive: true, mode: 0o700 }),
     writeFile: (file, text) => fs.writeFile(file, text, { mode: 0o600 }),
     consumer: stopping, judge: stopping,
-    writeQuestions: createGptQuestionsWriter({ trialDir, worker: sending, random: seededRandom(3),
+    writeQuestions: createGptQuestionsWriter({ trialDir, worker: sending, random: seededRandom(3), runnerJournalUseEnabled: true,
       readHeld: async (dir, caseId) => { seen.push({ what: "read", hold: holding }); return readQuestionsHeldBack(dir, caseId); } }) }), { code: "SYNTHETIC_STOP" });
   // Each packet the tool sent: prepared, then check, list and process launch in one hold.
   const packets = seen.flatMap((entry, index) => {

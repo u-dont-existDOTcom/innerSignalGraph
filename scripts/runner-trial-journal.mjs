@@ -23,7 +23,7 @@ import { createJournalAccess } from "../src/runner-trial/journal-access.mjs";
 import { folderLockLeftNotice } from "../src/runner-trial/folder-lock.mjs";
 import { COLD_TEST_RULE } from "../src/runner-trial/cold-test-rule.mjs";
 import { COLD_QUESTIONS_TOOL } from "../src/runner-trial/cold-questions.mjs";
-import { COLD_TEST_JOB_WORDS, ColdTestJobError, admitColdTest, createGptQuestionsWriter, runColdTestJob } from "../src/runner-trial/cold-test-job.mjs";
+import { COLD_TEST_JOB_WORDS, ColdTestJobError, admitColdTest, createGptQuestionsWriter, requireRunnerJournalUse, runColdTestJob } from "../src/runner-trial/cold-test-job.mjs";
 import { validateColdQuestionsFile } from "../src/runner-trial/journal-cold-test.mjs";
 import { CLIENT_COPY_KEY_FILE } from "../src/runner-trial/journal-server-copy.mjs";
 import { JOURNAL_STEP_GRANTS, oneTimeGrant } from "../src/runner-trial/journal-steps.mjs";
@@ -395,7 +395,8 @@ const numbersOnly = (report) => JSON.stringify(report ?? null);
 // `workerFor` (a worker for a role of the trial's) and `questionWorker` (GPT's, for the questions) replace the signed-in workers in tests;
 // `random` sets the questions tool's draws.
 export async function runClientColdTest({ home, number, questionsPath = null, gptQuestions = false, provider = null, workerFor = null, questionWorker = null,
-  environment = process.env, now = () => new Date(), lockWaitMs = COMMAND_LOCK_WAIT_MS, random = undefined }) {
+  environment = process.env, now = () => new Date(), lockWaitMs = COMMAND_LOCK_WAIT_MS, random = undefined, runnerJournalUseEnabled = false }) {
+  requireRunnerJournalUse(runnerJournalUseEnabled);
   const resolved = checkTrialHome(home);
   await requireReady(resolved);
   const settings = coldTestSettings(provider);
@@ -412,11 +413,11 @@ export async function runClientColdTest({ home, number, questionsPath = null, gp
       underLock: (operation) => withTrialFolderLock(resolved, operation, { waitMs: lockWaitMs }),
       readList: () => clientList(resolved)
     });
-    const ticket = await admitColdTest({ access, findClient: async () => (await clientByNumber(resolved, number)).client, minimumWords, gptQuestions });
+    const ticket = await admitColdTest({ access, findClient: async () => (await clientByNumber(resolved, number)).client, minimumWords, gptQuestions, runnerJournalUseEnabled });
     let questions = null, writeQuestions = null;
     if (gptQuestions) {
       const worker = questionWorker ?? new SealedCodexWorker({ command: environment.CODEX_COMMAND || "codex", model: "", effort: "medium", environment });
-      writeQuestions = createGptQuestionsWriter({ trialDir: resolved, worker, inventedOnly: true, random });
+      writeQuestions = createGptQuestionsWriter({ trialDir: resolved, worker, inventedOnly: true, random, runnerJournalUseEnabled });
     } else {
       questions = await readQuestionsFile(questionsPath, ticket);
       requireAnotherAuthor(questions, settings);
@@ -433,7 +434,7 @@ export async function runClientColdTest({ home, number, questionsPath = null, gp
       },
       ensureFolder: privateFolder,
       writeFile: writePrivateFile,
-      consumer, judge, questions, writeQuestions, minimumWords, now
+      consumer, judge, questions, writeQuestions, minimumWords, now, runnerJournalUseEnabled
     });
   } catch (error) {
     if (error instanceof ColdTestJobError) {
@@ -460,8 +461,9 @@ async function askClientNumber(resolved, command, { log, askQuestion }) {
   return Number(answer);
 }
 
-async function main(argv, { log, askQuestion, workerFor, questionWorker }) {
+async function main(argv, { log, askQuestion, workerFor, questionWorker, runnerJournalUseEnabled }) {
   const options = parseJournalArguments(argv);
+  if (options.command === "cold-test") requireRunnerJournalUse(runnerJournalUseEnabled);
   const home = checkTrialHome(options.dir ?? defaultTrialHome());
   const number = await askClientNumber(home, options.command, { log, askQuestion });
   if (options.command === "copy-key") {
@@ -477,7 +479,7 @@ async function main(argv, { log, askQuestion, workerFor, questionWorker }) {
     return 0;
   }
   const result = await runClientColdTest({ home, number, questionsPath: options.file, gptQuestions: options.gptQuestions === true, provider: options.provider,
-    workerFor, questionWorker });
+    workerFor, questionWorker, runnerJournalUseEnabled });
   // GPT's questions: what the tool did, in numbers (kept nowhere else).
   if (result.questionsReport) log(JSON.stringify({ questions_tool: result.questionsReport }, null, 2));
   log(JSON.stringify(result.report, null, 2));
@@ -494,11 +496,11 @@ async function main(argv, { log, askQuestion, workerFor, questionWorker }) {
 // A command as the terminal runs it: what it prints, and its exit code. A refusal prints its own fixed message; any other error a fixed
 // line with its code, never its own text; then, when the trial folder's lock was left too, the fixed line that says so. `log`, `logError`,
 // `askQuestion` and `workerFor` are for tests.
-export async function runMain(argv, { log = console.log, logError = console.error, askQuestion = ask, workerFor = null, questionWorker = null } = {}) {
-  try { return await main(argv, { log, askQuestion, workerFor, questionWorker }); } catch (error) {
+export async function runMain(argv, { log = console.log, logError = console.error, askQuestion = ask, workerFor = null, questionWorker = null, runnerJournalUseEnabled = false } = {}) {
+  try { return await main(argv, { log, askQuestion, workerFor, questionWorker, runnerJournalUseEnabled }); } catch (error) {
     const refusal = error instanceof StartError;
     const code = codeOf(error);
-    logError(refusal || code === "RUNNER_JOURNAL_CASE_DELETING" ? error.message : `The journal command failed${code ? `: ${code}` : ""}.`);
+    logError(refusal || code === "RUNNER_JOURNAL_CASE_DELETING" || code === "RUNNER_JOURNAL_USE_OFF" ? error.message : `The journal command failed${code ? `: ${code}` : ""}.`);
     const lockLeft = folderLockLeftNotice(error);
     if (lockLeft) logError(lockLeft);
     return refusal ? error.exitCode : 1;

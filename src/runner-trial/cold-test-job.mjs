@@ -33,6 +33,7 @@ export class ColdTestJobError extends RuntimeError {
 const refuse = (reason, message) => { throw new ColdTestJobError(reason, message); };
 
 export const COLD_TEST_JOB_WORDS = Object.freeze({
+  RUNNER_JOURNAL_USE_OFF: "Journal use is switched off in this version.",
   COLD_TEST_NO_CONSENT: "The client has no confirmed journal consent.",
   COLD_QUESTIONS_CONSENT_WORDS: "Ask again in the new words before GPT writes this journal's cold-test questions. Nothing was changed.",
   COLD_TEST_CONSENT_WORDS: "Ask again in the new words before sending journal excerpts to OpenAI for the cold test. Nothing was changed.",
@@ -42,6 +43,10 @@ export const COLD_TEST_JOB_WORDS = Object.freeze({
   COLD_TEST_NEWER_STARTED: "A newer cold test of this copy has started, and that one decides: this one gave no receipt. If no other is running, run it again.",
   COLD_QUESTIONS_NOT_INVENTED: "This copy's first passage, if it has one, isn't a passage a reply may quote whose words are exactly the invented-journal sentinel, so GPT's questions don't run on it: they run only on an invented journal until a consent in its new words names them. Nothing was sent, and this test gave no receipt; as at the start of any test, the receipt the copy had before it started is gone."
 });
+
+export function requireRunnerJournalUse(enabled) {
+  if (enabled !== true) refuse("RUNNER_JOURNAL_USE_OFF", COLD_TEST_JOB_WORDS.RUNNER_JOURNAL_USE_OFF);
+}
 
 // A file of the client's journal folder removed (their cold-test receipt, or the marker of the test started last), and that made durable.
 async function removeJournalFile(trialDir, caseId, name) {
@@ -53,7 +58,8 @@ async function removeJournalFile(trialDir, caseId, name) {
   await syncFolder(folder);
 }
 
-export async function admitColdTest({ access, findClient, minimumWords = 1, gptQuestions = false }) {
+export async function admitColdTest({ access, findClient, minimumWords = 1, gptQuestions = false, runnerJournalUseEnabled = false }) {
+  requireRunnerJournalUse(runnerJournalUseEnabled);
   return access.lock(async () => {
     const { case_id: caseId } = await findClient();
     return access.admit(caseId, {
@@ -73,9 +79,11 @@ export async function admitColdTest({ access, findClient, minimumWords = 1, gptQ
  * run (createGptQuestionsWriter); one of the two.
  */
 export async function runColdTestJob({ trialDir, findClient, readClients, underLock, openVault, ensureFolder, writeFile, consumer, judge,
-  questions = null, writeQuestions = null, minimumWords = 1, ticket = null, now = () => new Date() }) {
+  questions = null, writeQuestions = null, minimumWords = 1, ticket = null, now = () => new Date(), runnerJournalUseEnabled = false }) {
+  requireRunnerJournalUse(runnerJournalUseEnabled);
   if ((questions === null) === (writeQuestions === null)) throw new RuntimeError("The cold test needs its questions, or a writer of them.", { code: "COLD_TEST_JOB_INVALID" });
-  ticket ??= await admitColdTest({ access: createJournalAccess({ trialDir, underLock, readList: readClients }), findClient, minimumWords, gptQuestions: writeQuestions !== null });
+  ticket ??= await admitColdTest({ access: createJournalAccess({ trialDir, underLock, readList: readClients }), findClient, minimumWords,
+    gptQuestions: writeQuestions !== null, runnerJournalUseEnabled });
   const caseId = ticket.caseId;
   const attempt = randomUUID();
   const { corpusId, run } = await ticket.commit(async ({ entry }) => {
@@ -162,8 +170,9 @@ export async function runColdTestJob({ trialDir, findClient, readClients, underL
  * sampling. Consent, the publication and the held-back set are checked in one lock hold before each packet is dispatched.
  */
 export function createGptQuestionsWriter({ trialDir, worker, inventedOnly = true, readerFor = null, readHeld = null, random = undefined,
-  timeoutMs = undefined }) {
+  timeoutMs = undefined, runnerJournalUseEnabled = false }) {
   return async ({ service, auth, caseId, corpusId, tested, beforeSend = null, check = null, checkAttempt = null, ticket }) => {
+    requireRunnerJournalUse(runnerJournalUseEnabled);
     if (!tested?.active_generation) throw new RuntimeError("The copy isn't published.", { code: "COLD_TEST_NOT_PUBLISHED" });
     if (ticket?.caseId !== caseId || ticket.words < 2) refuse("COLD_QUESTIONS_CONSENT_WORDS", COLD_TEST_JOB_WORDS.COLD_QUESTIONS_CONSENT_WORDS);
     const { passages, keyPassages, wordList, openingId } = await ticket.readQuestionPassages({ service, auth, caseId, corpusId, before: tested });

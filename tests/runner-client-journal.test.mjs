@@ -131,7 +131,7 @@ async function syntheticJournal(caseId, corpusId = CORPUS) {
 // receipt for exactly that copy. The server runs on the folder's real development credentials, with response evidence on unless
 // told otherwise.
 // `configured` adds to the trial's config (a switch of its own).
-async function journalTrial(t, { evidence = true, consent = true, receipt = "match", workers = script(), checkerMode = "whole", writerMode = "whole", configured = {}, mutationCoordinator = null } = {}) {
+async function journalTrial(t, { evidence = true, journalUse = true, consent = true, receipt = "match", workers = script(), checkerMode = "whole", writerMode = "whole", configured = {}, mutationCoordinator = null } = {}) {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-runner-journal-"));
   // Reconcile can publish its response before it releases the folder lock. Close the listeners and
   // drain their admitted work before flushing deferred run logs and removing the trial folder.
@@ -188,7 +188,8 @@ async function journalTrial(t, { evidence = true, consent = true, receipt = "mat
   const service = serviceWith(evidence);
   const caseAuthContexts = new Map(Object.entries(prepared.clientTokens).map(([caseId, token]) => [caseId, Object.freeze({ bearerToken: token })]));
   const ownAuth = Object.freeze({ bearerToken: prepared.token });
-  const config = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: true, runnerTrialCaseId: prepared.caseId, runnerTrialDir: home, runnerTrialSettingsPath: null, runnerClaudeConfigDir: null, runnerRulesRoot: null, responseEvidenceEnforced: evidence, ...configured });
+  const config = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: true, runnerTrialCaseId: prepared.caseId, runnerTrialDir: home, runnerTrialSettingsPath: null, runnerClaudeConfigDir: null, runnerRulesRoot: null, responseEvidenceEnforced: evidence,
+    ...(journalUse ? { runnerJournalUseEnabled: true } : {}), ...configured });
   const fake = fakeWorkers(workers);
   const makeTrial = (source = service) => {
     const trial = createRunnerTrialController({ privateCaseSource: source, config, clientCaseIds: [...caseAuthContexts.keys()], settings: validateRunnerTrialSettings({ writerMode, checkerMode }), parts, workerFor: fake.workerFor });
@@ -496,6 +497,37 @@ test("without the owner's confirmation the grant has no session_use, so even a p
   await setJournalConsent({ home: j.home, number: 1, action: "confirm" });
   const later = await gate.freezeResponseEvidenceJournal({ caseId: j.clientA, query: "help", authContext: j.caseAuthContexts.get(j.clientA) });
   assert.deepEqual([later.availability, later.source_items.length], ["not_authorized", 0]);
+});
+
+test("journal use defaults off with response evidence on, including all reader, writer, checker and repair packets", async (t) => {
+  assert.equal(loadConfig({ mode: "mock" }).runnerJournalUseEnabled, false);
+  const repaired = "What would make it easier to ask?";
+  const j = await journalTrial(t, { journalUse: false, writerMode: "focused", workers: script({
+    CW: (count, request) => ({
+      ...wholeChecker(count, request),
+      ...(count === 1
+        ? { findings: [{ code: "VERBOSITY", severity: "substantive", summary: "Synthetic: too long.", evidence_turn_ids: [] }] }
+        : { repair_induced_checks: [...REPAIR_INDUCED_ERROR_CHECKS] })
+    }),
+    "W-repair": () => ({ reply: repaired, answered_level: "none", quotes: [] })
+  }) });
+  const { run, happened } = j.turns();
+  const result = await run("journal-use-off", MESSAGE);
+  assert.equal(result.answer, repaired);
+  assert.equal(happened.includes("search"), false, "the verified journal copy was never opened for a search");
+  assert.equal(happened.includes("freeze"), true, "response evidence still runs");
+  assert.deepEqual(j.calls.map(({ role }) => role).sort(), ["CW", "CW", "R1", "R2", "R3", "W", "W-repair"]);
+  for (const { role, request } of j.calls) {
+    assert.deepEqual(journalItems(packetOf(request)), [], role);
+    assert.equal(holdsWords(request, CORPUS), false, role);
+    for (const text of j.sources.repr.trim().split("\n")) assert.equal(holdsWords(request, text), false, role);
+  }
+  const { base } = await j.serve();
+  await setJournalConsent({ home: j.home, number: 1, action: "withdraw" });
+  assert.deepEqual(await respond(base, j.clientA, "journal-use-off-paused"), PAUSED_REPLY);
+  const paused = await reconcilePage(base, j.clientA, "current");
+  assert.deepEqual([paused.status, paused.json.turns, paused.json.notice], [200, [], PAUSED]);
+  assert.equal(j.calls.length, 7, "a withdrawn case reaches no worker");
 });
 
 test("with response evidence on, a client who passes the gate gets their own journal's quotations in the writer's and the checker's evidence; a declared quote passes the exact-quote check and the evidence review, and the reply is delivered", async (t) => {

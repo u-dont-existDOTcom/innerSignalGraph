@@ -611,7 +611,7 @@ test("the laptop commands: each client's key, an import that leaves every file w
 
   // The cold test: refused without consent, naming the companies that would get excerpts with that provider; with it, a test that starts
   // removes the copy's receipt and only a pass gives a new one.
-  const coldTest = (workers = standIns(), options = {}) => runClientColdTest({ home, number: 1, questionsPath, provider: "mixed", ...using(workers), ...options });
+  const coldTest = (workers = standIns(), options = {}) => runClientColdTest({ home, number: 1, questionsPath, provider: "mixed", runnerJournalUseEnabled: true, ...using(workers), ...options });
   const unasked = standIns();
   await setJournalConsent({ home, number: 1, action: "withdraw" });
   for (const [provider, companies] of [["mixed", "Anthropic and OpenAI"], ["claude", "Anthropic"], ["codex", "OpenAI"]]) {
@@ -702,7 +702,7 @@ async function copiedClient(t, { clients = 1, server = null } = {}) {
   const questionsPath = path.join(outside, "questions.json");
   await fs.writeFile(questionsPath, JSON.stringify(QUESTIONS), { mode: 0o600 });
   const receiptPath = path.join(clientJournalFolder(home, trial.cases[0]), COLD_TEST_RECEIPT_FILE);
-  const coldTest = (options) => runClientColdTest({ home, number: 1, questionsPath, provider: "mixed", ...options });
+  const coldTest = (options) => runClientColdTest({ home, number: 1, questionsPath, provider: "mixed", runnerJournalUseEnabled: true, ...options });
   return { ...trial, server: from, outside, sealedPath, imported, questionsPath, receiptPath, coldTest };
 }
 
@@ -2037,7 +2037,7 @@ test("of cold tests of one copy that overlap, the one started last decides: an e
     const { signal, stdout, stderr } = spawnSync(process.execPath, ["--input-type=module", "--eval", `
       import { runClientColdTest } from ${JSON.stringify(new URL("../scripts/runner-trial-journal.mjs", import.meta.url).href)};
       const [home, questionsPath] = process.argv.slice(1);
-      await runClientColdTest({ home, number: 1, questionsPath, provider: "mixed", workerFor: () => ({ async call(request) {
+      await runClientColdTest({ home, number: 1, questionsPath, provider: "mixed", runnerJournalUseEnabled: true, workerFor: () => ({ async call(request) {
         await request.beforeSend();
         process.stdout.write("started");
         process.kill(process.pid, "SIGKILL");
@@ -2304,12 +2304,25 @@ test("a Delete, also one that can't change the client list, and another publicat
   await absent(trial.receiptPath);
 });
 
+test("the terminal cold-test command refuses when journal use is off, before asking for a client or starting a worker", async () => {
+  const never = () => assert.fail("the cold-test command asked for a client or created a worker");
+  const error = { code: "RUNNER_JOURNAL_USE_OFF", message: "Journal use is switched off in this version." };
+  await assert.rejects(runClientColdTest({ workerFor: never }), error);
+  for (const file of [path.resolve("unused-invented-questions.json"), "--gpt-questions"]) {
+    const errors = [];
+    const code = await runMain(["--cold-test", file, "--provider", "mixed"], {
+      log: never, logError: (line) => errors.push(line), askQuestion: never, workerFor: never
+    });
+    assert.deepEqual([code, errors], [1, [error.message]]);
+  }
+});
+
 test("the commands print numbers and fixed texts only: no label, question id or journal text, and nothing that a file or an error holds", async (t) => {
   const { home, questionsPath, sealedPath, server, imported, cases: [clientOne] } = await copiedClient(t, { clients: 2 });
   const printed = async (argv, options = {}) => {
     const lines = [];
     const add = (text) => { lines.push(String(text)); };
-    const code = await runMain([...argv, "--dir", home], { log: add, logError: add, askQuestion: async (question) => { add(question); return "1"; }, ...options });
+    const code = await runMain([...argv, "--dir", home], { log: add, logError: add, askQuestion: async (question) => { add(question); return "1"; }, runnerJournalUseEnabled: true, ...options });
     return { code, text: lines.join("\n") };
   };
   const coldTest = (options) => printed(["--cold-test", questionsPath, "--provider", "mixed"], options);
@@ -2524,7 +2537,7 @@ const gptAnswers = ({ change = (value) => value, ...options } = {}) => coldWorke
 async function inventedClient(t, { count = 80, sentinel = true, setApart = true } = {}) {
   const trial = await copiedClient(t, { server: await serverJournal(t, { journal: inventedJournal(count, sentinel) }) });
   if (setApart) await fs.writeFile(path.join(trial.home, INVENTED_JOURNALS_ONLY_FILE), "", { mode: 0o600 });
-  const gptTest = (writer = questionWriter(), workers = gptAnswers(), options = {}) => runClientColdTest({ home: trial.home, number: 1, gptQuestions: true, provider: "mixed",
+  const gptTest = (writer = questionWriter(), workers = gptAnswers(), options = {}) => runClientColdTest({ home: trial.home, number: 1, gptQuestions: true, provider: "mixed", runnerJournalUseEnabled: true,
     questionWorker: writer, ...using(workers), ...options });
   return { ...trial, gptTest };
 }
@@ -2547,7 +2560,7 @@ test("--gpt-questions: refused before any call with codex, outside a trial folde
   // A trial folder like any other, whose copy doesn't hold the sentinel.
   const plain = await copiedClient(t);
   const idle = questionWriter(), unasked = standIns();
-  const gpt = (home, options = {}) => runClientColdTest({ home, number: 1, gptQuestions: true, provider: "mixed", questionWorker: idle, ...using(unasked), ...options });
+  const gpt = (home, options = {}) => runClientColdTest({ home, number: 1, gptQuestions: true, provider: "mixed", runnerJournalUseEnabled: true, questionWorker: idle, ...using(unasked), ...options });
   const notSetApart = { message: `GPT's questions run only on an invented journal until a consent in its new words names them: in a trial folder set apart for invented journals (one holding the file ${INVENTED_JOURNALS_ONLY_FILE}, with no permission for group or others), never the default trial folder or one a runner starts from (holding ${LAUNCHER_SETTINGS_FILE}). Nothing was changed.` };
   await assert.rejects(gpt(plain.home, { provider: "codex" }), { message: "GPT writes the questions, and one of OpenAI's judges the answers with --provider codex: choose mixed or claude. Nothing was changed." });
   await assert.rejects(gpt(plain.home), notSetApart);
@@ -2645,7 +2658,7 @@ test("--gpt-questions on an invented journal: GPT writes the run's questions fro
   // The command prints the questions tool's numbers, then the test's, then its verdict: no question, passage, answer or name.
   const lines = [];
   const add = (text) => { lines.push(String(text)); };
-  const code = await runMain(["--cold-test", "--gpt-questions", "--provider", "mixed", "--dir", home], { log: add, logError: add, askQuestion: async () => "1",
+  const code = await runMain(["--cold-test", "--gpt-questions", "--provider", "mixed", "--dir", home], { log: add, logError: add, askQuestion: async () => "1", runnerJournalUseEnabled: true,
     workerFor: gptAnswers().workerFor, questionWorker: questionWriter() });
   const text = lines.join("\n");
   assert.equal(code, 0, text);

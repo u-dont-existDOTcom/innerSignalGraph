@@ -1306,7 +1306,7 @@ test("with the trial on, the badge shows who reads, writes and checks, from /hea
 // The page's health check and its case choice (checkHealth, loadRunnerCases, chooseRunnerCase and the case buckets), run in the
 // page's own markup with the runner-trial block, the page's empty state and its turn (beginRunnerTurn and the message form), and
 // the rest of the page stood in for: what it shows on its badge, which case it takes, and where each case's answers go.
-async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingRestart: 0 }, initial = {}, holdStates = false, reconcile = ({ caseId }) => ({ caseId, turns: [] }) }) {
+async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingRestart: 0 }, initial = {}, holdStates = false, reconcile = ({ caseId }) => ({ caseId, turns: [] }), streamedReply = null }) {
   const { html, app } = await pageSource();
   const dom = new JSDOM(html, { url: "http://127.0.0.1/" });
   t.after(() => dom.window.close());
@@ -1330,6 +1330,7 @@ async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingR
     state: {},
     $: (selector) => document.querySelector(selector),
     fetch: async (url, init) => {
+      if (streamedReply && url === "/v1/therapy/respond") return streamedReply;
       if (url === "/v1/runner/reconcile") {
         calls.push(["reconcile", context.state.caseId, JSON.stringify(context.state.settings), context.state.therapy.length]);
         const payload = await reconcile(JSON.parse(init.body));
@@ -1349,7 +1350,8 @@ async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingR
     applyRunnerLauncher: () => {},
     supervisorPanel: { clear: () => calls.push(["supervisorPanel.clear"]) },
     saveState: () => calls.push(["saveState", context.state.caseId]),
-    renderTherapy: () => {},
+    appendPlanTrace: () => {},
+    appendFeedbackControls: () => {},
     // A case's saved state can be held until the test lets it go (holdStates).
     getJson: async (url) => {
       calls.push(["getJson", url]);
@@ -1384,8 +1386,9 @@ async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingR
     between("function emptyPageState()", "function loadState()"),
     between("function syncRunnerResume()", "function setRunnerKeptPlanStatus"),
     between("async function reconcileRunnerCase()", "async function postRunnerTurn"),
+    ...(streamedReply ? [between("async function postRunnerTurn", "function runnerLine(")] : []),
     between("function runnerLine(", "function emptyPageState()"),
-    between("function renderRunnerHistory(", "function renderTherapy()"),
+    between("function renderRunnerHistory(", "function recentTranscript()"),
     between("// The menu of cases (design, point 3)", "for (const button of $$(\".tab\"))"),
     between('$("#therapy-form").addEventListener("submit"', "let runnerLogRequest"),
     between('// "Pick up where we left off?": the answer', '// "Delete the kept plan" (design, section 9): after'),
@@ -1604,6 +1607,52 @@ test("a new epoch discards a cached Yes and draft, and keeps published history o
   assert.equal(page.posted[0].body.epoch, "after");
   assert.equal(Object.hasOwn(page.posted[0].body, "resumeConfirmed"), false);
   page.posted[0].resolve({ answer: "A synthetic new reply." });
+});
+
+for (const clearCaseFirst of [false, true]) test(`an emergency line stays on the page after a streamed epoch refusal until reload or Delete${clearCaseFirst ? ", even if the case was already cleared" : ""}`, async (t) => {
+  let stream;
+  const response = new Response(new ReadableStream({ start(controller) { stream = controller; } }), {
+    headers: { "content-type": "application/x-ndjson" }
+  });
+  const sendEvent = (event) => stream.enqueue(new TextEncoder().encode(JSON.stringify(event) + "\n"));
+  const reloadWords = "This conversation changed: reload.";
+  const options = {
+    health: pickingHealth(), view: pickingView,
+    reconcile: ({ caseId }) => ({ caseId, epoch: "synthetic-epoch", turns: [] })
+  };
+  const page = await casePickingPage(t, { ...options, streamedReply: response });
+  const { document } = page;
+  const transcript = document.querySelector("#therapy-transcript");
+  const emergencyIn = (panel) => panel.querySelector(".runner-emergency")?.textContent;
+  await page.choose(PICKED_CLIENT_A);
+  await page.send("Synthetic stale question.");
+  sendEvent({ type: "provisional", text: "Synthetic stale provisional." });
+  sendEvent({ type: "emergency_line", reason: "no_provisional" });
+  await t.waitFor(() => {
+    assert.equal(emergencyIn(transcript), EMERGENCY_LINE);
+    assert.match(transcript.textContent, /Synthetic stale provisional/u);
+  });
+  if (clearCaseFirst) {
+    vm.runInContext(`forgetRunnerCase(${JSON.stringify(PICKED_CLIENT_A)}, ${JSON.stringify(reloadWords)})`, page.context);
+    assert.equal(transcript.textContent, EMERGENCY_LINE, "a consent refresh clears other text immediately");
+  }
+  sendEvent({ type: "error", code: "RUNNER_CASE_EPOCH_CHANGED", error: reloadWords });
+  stream.close();
+  await t.waitFor(() => assert.equal(document.querySelector("#runner-progress").textContent, reloadWords));
+  assert.equal(emergencyIn(transcript), EMERGENCY_LINE);
+  assert.equal(transcript.textContent, EMERGENCY_LINE, "the fixed line alone survives the reset");
+  assert.equal(page.context.state.therapy.length, 0, "the fixed line stays outside the cleared transcript");
+
+  const reloaded = await casePickingPage(t, options);
+  await reloaded.choose(PICKED_CLIENT_A);
+  assert.equal(emergencyIn(reloaded.document.querySelector("#therapy-transcript")), undefined, "a reload clears the temporary line");
+  await page.choose(PICKED_CLIENT_B);
+  assert.equal(emergencyIn(transcript), undefined, "the line belongs to the case that received it");
+  await page.choose(PICKED_CLIENT_A);
+  assert.equal(emergencyIn(transcript), EMERGENCY_LINE);
+  document.querySelector("#runner-delete-case").click();
+  page.deletions[0].answer();
+  await t.waitFor(() => assert.equal(emergencyIn(transcript), undefined));
 });
 
 test("a reconcile retry carries the epoch from the read that offered it", async (t) => {

@@ -109,6 +109,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   // point 6): every turn is checked against the sources it rests on, by the whole checker. With clients, their journals reach a turn
   // only through the journal gate (consent, a published session_use copy, a matching cold-test receipt). Off, nothing changes.
   const evidenceOn = config.responseEvidenceEnforced === true;
+  const runnerJournalUseEnabled = config.runnerJournalUseEnabled === true;
   if (evidenceOn && (trialSettings.runtime?.checkerMode ?? DEFAULT_RUNNER_SETTINGS.checkerMode) !== "whole") {
     throw new RuntimeError("Response evidence in the runner trial needs the whole checker (checkerMode whole), which reviews each reply against its sources.", { code: "BAD_CONFIG" });
   }
@@ -117,7 +118,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   const folderLocks = createTrialFolderLockTracker();
   const journalAccess = trialDirectory ? createTrackedRunnerJournalAccess(trialDirectory, folderLocks) : null;
   // The gate exists whenever there are clients, so a case that read its journal stops when the gate closes even with response
-  // evidence off; the reader is attached only with it on.
+  // evidence off; the reader is attached only when both evidence and journal use are on.
   const journalGate = clientCases.size > 0 && trialDirectory && typeof privateCaseSource.inspectJournalCorpus === "function"
     ? createRunnerJournalGate({ trialDir: trialDirectory, caseAccessService: privateCaseSource, access: journalAccess })
     : null;
@@ -194,7 +195,8 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   } } });
   // The runtime retries each worker itself (never after a plan limit, a lapsed sign-in or a refusal), so the controller tries once.
   const controller = createPrivateTherapyTurnController({ privateCaseSource: deletingSource, modelRuntime: runtime, runnerConfig, maximumInvocationAttempts: 1,
-    ...(evidenceOn ? { responseEvidence: { enforced: true, journalTimeoutMs: JOURNAL_SEARCH_TIMEOUT_MS } } : {}), ...(evidenceOn && journalGate ? { journalEvidenceProvider: journalGate } : {}) });
+    ...(evidenceOn ? { responseEvidence: { enforced: true, journalTimeoutMs: JOURNAL_SEARCH_TIMEOUT_MS } } : {}),
+    ...(evidenceOn && journalGate && runnerJournalUseEnabled ? { journalEvidenceProvider: journalGate } : {}) });
   // What the page's Restart and Stop wait for (src/runner-trial/work-gate.mjs): every turn, reconcile and deletion is counted from the
   // moment it is admitted, its wait in the case's queue included, until it ends; once the gate closes for one of them, no new one starts.
   // One gate for the controller, so both of the server's listeners (src/server/listen-loopback.mjs) count into it.

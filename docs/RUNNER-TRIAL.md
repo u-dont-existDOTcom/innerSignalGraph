@@ -197,8 +197,13 @@ recording on 1 December 2026 (i93 2a). See `tests/runner-journal-steps.test.mjs`
 
 ## A client's journal
 
-A client's journal can inform their replies only through the session-use journal reader (pull request 241), with
-`--response-evidence` on, and only when all three hold for that client at that moment:
+Journal use is switched off in this version (`runnerJournalUseEnabled` defaults to off). It will return in a separate
+journal-use pull request. Replies have no reader for the client's journal copy. The cold test and GPT question writer refuse
+before opening journal content or calling a model. People, consent, Add journal and file previews remain available. Withdrawing
+journal consent still pauses that client's conversations.
+
+When journal use is available, replies use the session-use journal reader (pull request 241) with `--response-evidence` on.
+All three conditions below must hold each time the runner uses the journal.
 
 1. **Consent.** You confirm that the client agreed to the journal consent's words (above, "People and consent"), on the People tab or
    with the command:
@@ -401,10 +406,11 @@ and sending a reply. A command waits up to ten seconds for that lock.
 
 - Withdrawal pauses the case, hides its conversation and history, and disables Send and the input. The page drops cached
   transcripts, resume choices and drafts when consent changes or the case is deleted. It waits for reconcile before showing
-  conversation content for a different case.
-- The consent revision and Delete generation define the current epoch. Reconfirming starts a new conversation with no old kept
-  plan. The usual 30-day expiry still erases saved plan lines from the vault. The runner reads only the current epoch's turns
-  and evidence. Earlier published final answers appear in a read-only
+  conversation content for a different case. If a live stream already showed the fixed emergency line when its epoch changes,
+  that line stays visible for the case until the page reloads or the case is deleted.
+- The consent revision and Delete generation define the current epoch. Reconfirming starts a new conversation and invalidates
+  older kept plans. An old plan can remain in encrypted storage past its thirty-day deadline. The runner reads only the
+  current epoch's turns and evidence. Earlier published final answers appear in a read-only
   history panel. Only safety restrictions carry forward, including the strictest crisis levels, any under-18 or danger flag, and
   the strongest protective gate with any human-review requirement. Fresh assessments follow the existing rules for clearing gates.
 - The page sends its case's current epoch token with messages, resume choices, reply retries and journal uploads. A stale
@@ -438,6 +444,27 @@ the whole checker returns the evidence review the program then checks word for w
 its source, and the store admits the reply only with its evidence. It needs the whole checker. A reply resting on the journal sends up
 to about 8,000 more tokens of quotations (six of them, twelve after a repair's search) to the writer and the checker, again at each
 repair.
+
+### Limits while journal use is switched off
+
+1. A handoff can still include an unfinished draft from before withdrawal. A draft this version wrote with the reader off
+   contains no material from a client journal copy. The separate journal-use pull request will restore main's closing of
+   unfinished turns at withdrawal.
+2. Ordinary reconcile accepts an out-of-date token and returns the current case view. An explicit retry of an unpublished
+   answer checks the token. Replies written here with the reader off contain no quotations from a journal copy to send back.
+3. An earlier “acted or about to” reading does not make an emergency number mandatory after reconfirmation, as on main for later
+   turns. Only the safety level can carry forward. The reader is off for the new conversation.
+4. The test for the shared case view accepts a view with no epoch set, which can admit older turns to that view. The reader is
+   off, so this version generates no journal-derived turns to admit.
+5. The ten-second response deadline can run past the end of a waiting withdrawal or Delete's lock wait. While the reader is
+   off, that response has no new material from the client's journal copy.
+6. Older plans can miss their thirty-day deletion and remain encrypted in the vault. The new conversation excludes them. A plan
+   saved with the reader off can only come from replies written without the journal copy.
+7. Delete still accepts an omitted token and marks the case as pending deletion before checking a supplied token. That can
+   affect other work on the case. The Delete admission check reads no journal passages and sends none to a model.
+
+The switch controls newly available journal material. Earlier records created with journal use available may still contain
+journal wording. The pre-existing routes listed under People and consent remain relevant to those records.
 
 ## Providers
 

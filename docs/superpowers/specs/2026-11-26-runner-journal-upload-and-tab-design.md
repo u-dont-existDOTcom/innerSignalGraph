@@ -954,6 +954,35 @@ on 1 December 2026 (i93 2a).
 
 ### Stages 1 and 2
 
+Journal use is switched off in this version (`runnerJournalUseEnabled` defaults to off) and will return in a separate journal-use
+pull request. The runner attaches no client journal reader to replies. The cold test and GPT question writer refuse to run before
+opening the journal or calling a model. People, consent recording, Add journal and previews still work locally. Withdrawing
+journal consent still pauses that client's conversations even while journal use is switched off.
+If a stream has already shown the fixed emergency line when its epoch changes, the page clears the cached conversation and keeps
+that line visible until the page reloads or the case is deleted.
+
+The separate journal-use pull request inherits seven limits recorded in Codex's eleventh review.
+
+1. A new handoff can include an unfinished draft from before withdrawal. With the reader off, a draft written by this version
+   has no material from the client's journal copy. The journal-use pull request will restore main's closing of unfinished turns
+   at withdrawal.
+2. Ordinary reconcile accepts an out-of-date token. It uses the current case view. An explicit retry of an unpublished answer
+   checks the token. With the reader off, replies written here have no quotations from a journal copy for reconcile to send.
+3. An earlier reading of “acted or about to” does not make the emergency number mandatory after reconfirmation, as on main for
+   later turns. The carried reading is a safety level with no journal words. The disabled reader supplies no passages to the new
+   conversation.
+4. The test for the shared case view accepts a projection that has no epoch set. That can leave older turns in the view. With
+   the reader off, the runner has no journal-derived turns from this version to put in that view.
+5. The ten-second response deadline can outlast the lock wait of a withdrawal or Delete that was already waiting. The response
+   can finish or time out using only material available without the journal reader.
+6. A kept plan from an earlier epoch can miss its thirty-day deletion. It can remain encrypted on disk and is excluded from the
+   new conversation. With the reader off, a plan saved here can only come from replies written without the journal copy.
+7. Delete accepts an omitted token and marks the case pending before it checks a supplied token. That mark affects when other
+   case work can run. The Delete admission check neither reads journal passages nor sends them to a model.
+
+These limits concern this version's access to client journal copies. Earlier records created when journal use was available can
+still contain journal wording. The pre-existing paths listed below matter for those records.
+
 - The copy is protected like the rest of the trial, by its development key file: whoever can read the owner's files can open the
   vault (and the digests of hidden passages, beside it).
 - The existing vault envelope holds an unkeyed SHA-256 of each object's plaintext. Someone who can read the envelope files can

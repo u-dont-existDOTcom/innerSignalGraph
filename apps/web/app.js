@@ -493,7 +493,7 @@ function runnerBucket(caseId) {
   if (!runnerCases.buckets.has(caseId)) {
     runnerCases.buckets.set(caseId, {
       therapy: [], runnerShownThrough: null, newConversation: false, resumeAnswer: null, inFlight: new Set(),
-      confirmed: false, draft: "", epoch: null, notice: "", ready: false, request: 0
+      confirmed: false, draft: "", epoch: null, notice: "", ready: false, request: 0, keepEmergencyLine: false
     });
   }
   return runnerCases.buckets.get(caseId);
@@ -1638,7 +1638,14 @@ function renderRunnerHistory(history = []) {
 function renderTherapy() {
   const root = $("#therapy-transcript");
   root.replaceChildren();
-  if (!state.therapy.length) {
+  const appendEmergencyLine = () => {
+    const line = runnerLine("runner-emergency", EMERGENCY_LINE);
+    line.setAttribute("role", "note");
+    root.append(line);
+  };
+  // A fixed line can outlive a refused stream without entering the next conversation.
+  if (runnerTrial.on && runnerCases.buckets.get(state.caseId)?.keepEmergencyLine) appendEmergencyLine();
+  if (!state.therapy.length && !root.childElementCount) {
     const empty = document.createElement("p");
     empty.className = "small";
     empty.textContent = "No local transcript yet.";
@@ -1648,9 +1655,7 @@ function renderTherapy() {
   for (const entry of state.therapy) {
     // Runner trial items: the emergency line put into the conversation, and where a new conversation began.
     if (entry.kind === "emergency_line") {
-      const item = runnerLine("runner-emergency", entry.content);
-      item.setAttribute("role", "note");
-      root.append(item);
+      appendEmergencyLine();
       continue;
     }
     if (entry.kind === "divider") {
@@ -2210,14 +2215,19 @@ function resetRunnerCaseView(caseId, bucket) {
   renderHandoffStatus();
 }
 
-function forgetRunnerCase(caseId, notice = runnerCases.buckets.get(caseId)?.notice ?? "") {
+function forgetRunnerCase(caseId, notice = runnerCases.buckets.get(caseId)?.notice ?? "", keepEmergencyLine) {
+  const prior = runnerCases.buckets.get(caseId);
+  // A consent refresh can clear the case before the stream's epoch error arrives.
+  keepEmergencyLine ??= prior?.keepEmergencyLine === true || prior?.therapy.some((entry) =>
+    entry.kind === "emergency_line" && prior.inFlight.has(entry.exchangeId)) === true;
   runnerCases.epochs.set(caseId, runnerEpoch(caseId) + 1);
   runnerCases.buckets.delete(caseId);
   clearRunnerJournalForCase(caseId);
-  if (caseId !== runnerCases.current) return;
+  if (caseId !== runnerCases.current && !keepEmergencyLine) return;
   const bucket = runnerBucket(caseId);
   bucket.notice = notice;
-  resetRunnerCaseView(caseId, bucket);
+  bucket.keepEmergencyLine = keepEmergencyLine;
+  if (caseId === runnerCases.current) resetRunnerCaseView(caseId, bucket);
 }
 
 async function loadRunnerCaseState(caseId) {
@@ -2435,6 +2445,7 @@ $("#therapy-form").addEventListener("submit", async (event) => {
     runnerTurn?.finish();
     if (!validTurn()) return;
     if (runnerTurn && error.code === CASE_EPOCH_CHANGED) {
+      turnBucket.keepEmergencyLine ||= transcript.some((entry) => entry.exchangeId === exchangeId && entry.kind === "emergency_line");
       forgetRunnerCase(turnCase, error.message);
       return;
     }
@@ -2593,7 +2604,7 @@ $("#runner-delete-case").addEventListener("click", async () => {
     const payload = await response.json().catch(() => ({}));
     if (payload.code === CASE_EPOCH_CHANGED) return forgetRunnerCase(deleting, payload.error);
     if (!response.ok) throw new Error(payload.error || `Request failed with status ${response.status}.`);
-    forgetRunnerCase(deleting, "");
+    forgetRunnerCase(deleting, "", false);
     if (deleting === state.caseId) {
       clearDeletedCase();
       await reconcileRunnerCase();
