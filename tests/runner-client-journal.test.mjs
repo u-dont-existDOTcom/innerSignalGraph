@@ -2832,6 +2832,11 @@ test("a cached Yes from A is refused after selecting B and reconfirming A", asyn
   assert.deepEqual(await reconcilePage(base, j.clientA, "current", {
     epoch: cached.json.epoch, retryUnpublished: true
   }), EPOCH_CHANGED);
+  const staleDelete = await fetch(base + "/v1/case/delete", {
+    method: "POST", headers: { "content-type": "application/json", origin: base },
+    body: JSON.stringify({ caseId: j.clientA, confirmation: "DELETE", epoch: cached.json.epoch })
+  });
+  assert.deepEqual({ status: staleDelete.status, json: await staleDelete.json() }, EPOCH_CHANGED);
   await assert.rejects(j.service.getPrivateRuntimeTurn(j.clientA, "runtime:epoch-old-yes", j.caseAuthContexts.get(j.clientA)));
   assert.deepEqual(await j.record(j.clientA), before);
   assert.equal(j.calls.length, calls);
@@ -2917,4 +2922,23 @@ test("Delete of a paused case starts an empty epoch that can send again", async 
   assert.equal(fresh.json.history, undefined);
   const restarted = await respond(base, j.clientA, "empty-case-after-delete", "Invented new message.", { epoch: fresh.json.epoch });
   assert.match(restarted.json.answer, /asking/i);
+});
+
+test("Turn Details serves current-epoch words and withholds the old turn after withdrawal and reconfirmation", async (t) => {
+  const j = await journalTrial(t);
+  const { base, trial } = await j.serve();
+  const marker = "Invented details message that belongs to the old epoch.";
+  assert.equal((await respond(base, j.clientA, "old-details", marker)).status, 200);
+  await trial.controller.inCaseQueue(j.clientA, () => {});
+  const details = () => fetch(`${base}/v1/runner/turn-details?caseId=${j.clientA}&turn=1`, { headers: { origin: base } });
+  const original = await details();
+  assert.equal(original.status, 200);
+  assert.match(await original.text(), /Invented details message/u);
+  await setJournalConsent({ home: j.home, number: 1, action: "withdraw" });
+  for (const withdrawn of [true, false]) {
+    if (!withdrawn) await setJournalConsent({ home: j.home, number: 1, action: "confirm" });
+    const result = await details();
+    assert.equal(result.status, 404);
+    assert.deepEqual(await result.json(), { code: "RUNNER_TURN_NOT_FOUND", error: "Turn details unavailable." });
+  }
 });

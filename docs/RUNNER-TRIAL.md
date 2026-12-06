@@ -403,7 +403,8 @@ and sending a reply. A command waits up to ten seconds for that lock.
   transcripts, resume choices and drafts when consent changes or the case is deleted. It waits for reconcile before showing
   conversation content for a different case.
 - The consent revision and Delete generation define the current epoch. Reconfirming starts a new conversation with no old kept
-  plan. The runner reads only the current epoch's turns and evidence. Earlier published final answers appear in a read-only
+  plan. The usual 30-day expiry still erases saved plan lines from the vault. The runner reads only the current epoch's turns
+  and evidence. Earlier published final answers appear in a read-only
   history panel. Only safety restrictions carry forward, including the strictest crisis levels, any under-18 or danger flag, and
   the strongest protective gate with any human-review requirement. Fresh assessments follow the existing rules for clearing gates.
 - The page sends its case's current epoch token with messages, resume choices, reply retries and journal uploads. A stale

@@ -24,6 +24,10 @@ export function requireEpochView(record) {
   return record;
 }
 
+export function keptPlanKeptAt(record) {
+  return views.get(requireEpochView(record)).keptAt;
+}
+
 export function carriedProtection(safety) {
   if (safety.gate === "NOT_BLOCKED" && !safety.humanReviewRequired) return null;
   return {
@@ -39,7 +43,7 @@ export function carriedProtection(safety) {
 // The history payload is read only by page publication.
 export function projectRunnerEpoch(caseId, record, binding) {
   if (views.has(record)) {
-    if (binding !== undefined && JSON.stringify(views.get(record)) !== JSON.stringify(binding)) {
+    if (binding !== undefined && JSON.stringify(views.get(record).binding) !== JSON.stringify(binding)) {
       throw new TypeError("A runner epoch view cannot be reused in another epoch.");
     }
     return record;
@@ -125,6 +129,8 @@ export function projectRunnerEpoch(caseId, record, binding) {
     transcript_amendments: binding === undefined ? record.transcript_amendments : [],
     last_state_diff: binding === undefined || case_state?.intervention_history?.length ? record.last_state_diff : null
   };
-  views.set(view, binding);
+  // Vault expiry still erases an old plan on schedule. Its date is held only for the expiration check.
+  const keptAt = (record.runner_kept_plans ?? []).find(({ deleted_at }) => deleted_at == null)?.kept_at ?? null;
+  views.set(view, { binding, keptAt });
   return view;
 }

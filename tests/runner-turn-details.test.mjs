@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
+import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { JSDOM } from "jsdom";
 import { loadConfig } from "../src/core/config.mjs";
@@ -34,11 +35,16 @@ function transport(server) {
     req.method = method;
     req.url = url.pathname + url.search;
     req.headers = { host: url.host, ...headers };
-    const res = {
+    const res = Object.assign(new EventEmitter(), {
       headersSent: false, writableEnded: false,
       writeHead(status, fields) { this.status = status; this.fields = fields; this.headersSent = true; },
-      end(body = "") { this.writableEnded = true; resolve(new Response(body, { status: this.status, headers: this.fields })); }
-    };
+      end(body = "") {
+        this.writableEnded = true;
+        this.writableFinished = true;
+        this.emit("finish");
+        resolve(new Response(body, { status: this.status, headers: this.fields }));
+      }
+    });
     Promise.resolve(server.listeners("request")[0](req, res)).catch(reject);
   });
   return { base, request };

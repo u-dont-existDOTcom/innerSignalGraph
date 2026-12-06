@@ -94,9 +94,20 @@ test("kept-plan readers require a projected view and apply the carried minor and
 });
 
 const RUNNER = new URL("../src/runner-trial/", import.meta.url);
+test("an old plan's lines stay outside the epoch while their vault expiry still applies", () => {
+  const old = turn("expired-earlier-plan", BEFORE, { state: "DELIVERED" });
+  const keptAt = "2026-11-01T00:00:00Z";
+  const plan = { runtime_turn_id: old.id, kept_at: keptAt, deleted_at: null, lines: [STALE] };
+  const view = projectRunnerEpoch(CASE, { runtime_turns: [old], runner_kept_plans: [plan] }, AFTER);
+  assert.deepEqual(view.runner_kept_plans, []);
+  assert.equal(JSON.stringify(view).includes(keptAt), false);
+  assert.equal(hasExpiredKeptPlan(view, Date.parse("2026-11-30T23:59:59Z")), false);
+  assert.equal(hasExpiredKeptPlan(view, Date.parse("2026-12-01T00:00:00Z")), true);
+});
+
 const FIELDS = new Set(["runtime_turns", "protective_compatibility", "runner_kept_plans"]);
 const PLAN_READERS = new Set([
-  "currentKeptPlan", "earlierRepliesInConversation", "earlierTurnsInConversation", "hasExpiredKeptPlan",
+  "currentKeptPlan", "earlierRepliesInConversation", "earlierTurnsInConversation", "hasExpiredKeptPlan", "keptPlanKeptAt",
   "keepPlanBasis", "keptPlanContextOf", "keptPlanForPackets", "keptPlanNeverAllowed"
 ]);
 const FUNCTION_NODES = new Set(["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"]);

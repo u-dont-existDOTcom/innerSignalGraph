@@ -1,4 +1,4 @@
-import { requireEpochView } from "./epoch-view.mjs";
+import { keptPlanKeptAt, requireEpochView } from "./epoch-view.mjs";
 import { runnerAnswerPublished } from "./reply-publication.mjs";
 import { ValidationError } from "../core/errors.mjs";
 import { foldWhitespace } from "./program-checks.mjs";
@@ -122,7 +122,9 @@ export function currentKeptPlan(record, nowMs) {
 }
 
 export function hasExpiredKeptPlan(record, nowMs) {
-  return (requireEpochView(record).runner_kept_plans ?? []).some((plan) => keptPlanExpired(plan, nowMs));
+  requireEpochView(record);
+  const keptAt = keptPlanKeptAt(record);
+  return keptAt !== null && keptPlanExpired({ kept_at: keptAt, deleted_at: null }, nowMs);
 }
 
 // A deleted plan keeps only when it was kept and when and why it was deleted: its lines are removed from the record.

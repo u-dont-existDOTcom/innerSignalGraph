@@ -298,6 +298,15 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
       return workGate.run("deletion", async () => {
         const fenced = Boolean(journalAccess);
         const attempt = { generation: null, completed: !fenced };
+        if (journalAccess && input.epoch !== undefined) {
+          // Reject an already stale page before raising the local Delete mark. The
+          // durable write checks again, and a pending Delete can always be retried.
+          const current = await journalAccess.caseEpoch(input.caseId).catch((error) => {
+            if (error?.code !== "RUNNER_JOURNAL_CASE_DELETING") throw error;
+            return null;
+          });
+          if (current && current.epoch !== input.epoch) throw epochChanged();
+        }
         const mark = fenced ? async () => {
           await privateCaseSource.authorizeCase?.(input.caseId, input.authContext, PRIVATE_CASE_SCOPES.WRITE);
           attempt.generation = await journalAccess.beginDeletion(input.caseId, { waitMs: DELETE_LOCK_WAIT_MS, expectedEpoch: input.epoch });

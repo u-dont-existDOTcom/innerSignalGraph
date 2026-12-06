@@ -92,8 +92,15 @@ async function fixture(t, { failure = false, dir = null, keptPlan = false, check
   pendingLogs.set(dir, () => trial.flushLogs());
   await listen(t, server);
   const base = `http://127.0.0.1:${server.address().port}`;
-  return { dir, store, trial, base, run: async ({ exchangeId = "synthetic-exchange", userMessage = MARKERS[0] } = {}) => {
-    const response = await fetch(`${base}/v1/therapy/respond`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ caseId: CASE, exchangeId, userMessage }) });
+  const initial = await fetch(`${base}/v1/runner/reconcile`, {
+    method: "POST", headers: { origin: base, "content-type": "application/json" },
+    body: JSON.stringify({ caseId: CASE, conversation: "current" })
+  });
+  assert.equal(initial.status, 200, await initial.clone().text());
+  const { epoch } = await initial.json();
+  assert.match(epoch, /^[A-Za-z0-9_-]{43}$/u);
+  return { dir, store, trial, base, epoch, run: async ({ exchangeId = "synthetic-exchange", userMessage = MARKERS[0] } = {}) => {
+    const response = await fetch(`${base}/v1/therapy/respond`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ caseId: CASE, epoch, exchangeId, userMessage }) });
     assert.equal(response.status, 200, await response.clone().text());
     return response.json();
   } };
@@ -113,9 +120,15 @@ test("an HTTP reply registers its run-log update before publishing under the fol
   await f.trial.logWriter.flush();
   const unlocking = Promise.withResolvers(), release = Promise.withResolvers();
   const { rm } = fs;
+  const { end } = http.ServerResponse.prototype;
+  let replySent = false;
+  t.mock.method(http.ServerResponse.prototype, "end", function (...args) {
+    if (this.req.url === "/v1/therapy/respond") replySent = true;
+    return end.apply(this, args);
+  });
   const folderLock = path.join(f.dir, TRIAL_FOLDER_LOCK_FILE);
   t.mock.method(fs, "rm", async (file, ...args) => {
-    if (file === folderLock) {
+    if (file === folderLock && replySent) {
       unlocking.resolve();
       await release.promise;
     }
@@ -146,12 +159,17 @@ test("a stand-in repair run has exact totals, one receipt per call, fixed findin
   const response = await fetch(`${f.base}/v1/runner/log?caseId=${CASE}`, { headers: { origin: f.base } });
   assert.equal(response.status, 200);
   const api = await response.json();
-  assert.deepEqual(api, log);
+  const { epoch, ...projection } = api;
+  assert.equal(epoch, f.epoch);
+  assert.deepEqual(projection, log);
   const turn = log.turns[0];
   assert.equal(turn.duration_ms, 600);
-  assert.equal(turn.first_words_ms, 200);
+  const { created_at: started, provisional, runner_reading: reading } = record.runtime_turns[0];
+  assert.equal(turn.first_words_ms, Date.parse(provisional.shown_at) - Date.parse(started));
   assert.equal(turn.workers.length, 6);
-  assert.deepEqual(turn.workers.map((call) => call.duration_ms), [200, 100, 100, 100, 100, 100]);
+  // The readers run concurrently and each acquires the epoch lock before its call.
+  const readerDurations = ["crisis", "protection"].map((reader) => reading.readers[reader].receipts[0].duration_ms);
+  assert.deepEqual(turn.workers.map((call) => call.duration_ms), [...readerDurations, 100, 100, 100, 100]);
   assert.equal(turn.repair_rounds, 1);
   assert.deepEqual(turn.outcome, { status: "delivered", kind: null, reason_code: null });
   assert.equal(turn.crisis_level, "acted_or_about_to");
@@ -187,7 +205,7 @@ test("a stand-in repair run has exact totals, one receipt per call, fixed findin
   assert.equal(await fs.readFile(file, "utf8"), jsonl);
   f.trial.controller.startRunLog(null); await f.trial.logWriter.flush();
   assert.equal(await fs.readFile(file, "utf8"), jsonl);
-  const deleted = await fetch(`${f.base}/v1/case/delete`, { method: "POST", headers: { origin: f.base, "content-type": "application/json" }, body: JSON.stringify({ caseId: CASE, confirmation: "DELETE" }) });
+  const deleted = await fetch(`${f.base}/v1/case/delete`, { method: "POST", headers: { origin: f.base, "content-type": "application/json" }, body: JSON.stringify({ caseId: CASE, epoch: f.epoch, confirmation: "DELETE" }) });
   assert.equal(deleted.status, 200);
   await assert.rejects(fs.stat(file), { code: "ENOENT" });
 });

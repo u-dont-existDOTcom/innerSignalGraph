@@ -127,7 +127,11 @@ test("an injected runner controller without journal steps still lists the config
   const get = () => fetch(listener.ipv4Url + "/v1/runner/clients", { headers: { origin: listener.ipv4Url } });
   const good = await get();
   assert.equal(good.status, 200);
-  assert.deepEqual(await good.json(), { cases: [
+  const choices = await good.json();
+  const epochs = choices.cases.map(({ epoch }) => epoch);
+  assert.equal(new Set(epochs).size, 2);
+  for (const epoch of epochs) assert.match(epoch, /^[A-Za-z0-9_-]{43}$/u);
+  assert.deepEqual({ ...choices, cases: choices.cases.map(({ epoch, ...row }) => row) }, { cases: [
     { caseId, kind: "own", number: null, label: null, journal: null },
     { caseId: clientId, kind: "client", number: 1, label: "Invented granted client", journal: { consent: "none", copied: false, coldTestPassed: false } }
   ], clientsAwaitingRestart: 1 });
@@ -144,7 +148,7 @@ test("an injected runner controller without journal steps still lists the config
   } finally { await fs.unlink(lock); }
   const restored = await get();
   assert.equal(restored.status, 200);
-  assert.equal((await restored.json()).clientsAwaitingRestart, 1);
+  assert.deepEqual(await restored.json(), choices);
 });
 
 async function trialWithPausedCase(privateCaseSource, trialDir) {
@@ -230,10 +234,13 @@ async function pausedResumeRoute(t) {
   const { caseId: ownCaseId } = await prepareTrialFolder({ home: trialDir, provider: "codex" });
   await addClient({ home: trialDir, label: "Invented client with a reply" });
   const { case_id: clientId } = (await readRunnerClients(trialDir)).clients[0];
-  const atResume = Promise.withResolvers(), resume = Promise.withResolvers();
-  let reads = 0, removed = false, reconciling = false;
+  const { binding, epoch } = await createJournalAccess({ trialDir }).caseEpoch(clientId);
+  const atCaseRead = Promise.withResolvers(), resume = Promise.withResolvers();
+  let held = false, removed = false, reconciling = false;
   const record = { runtime_turns: [{
     id: "invented-turn", exchange_id: "invented-exchange", state: "DELIVERED",
+    user_turn_id: "invented-user", assistant_turn_id: "invented-assistant",
+    journal_reply_binding: binding,
     created_at: "2026-11-30T10:00:00.000Z", runner_reading: { conversation_id: "invented-conversation" },
     inbound: { exact_text: "Invented private question." }, delivery: { exact_text: "Invented private reply.", kind: "candidate" }
   }] };
@@ -242,7 +249,8 @@ async function pausedResumeRoute(t) {
   const privateCaseSource = {
     async loadPrivateRuntimeCase(caseId) {
       if (caseId !== clientId || removed) return null;
-      if (reconciling && ++reads === 2) { atResume.resolve(); await resume.promise; }
+      // Reconcile and resume status share this case read.
+      if (reconciling && !held) { held = true; atCaseRead.resolve(); await resume.promise; }
       return record;
     },
     async deletePrivateCase(caseId) {
@@ -259,15 +267,15 @@ async function pausedResumeRoute(t) {
   reconciling = true;
   t.after(async () => { resume.resolve(); await listener.close(); await trial.flushLogs(); });
   const post = (route, body) => fetch(listener.ipv4Url + route, {
-    method: "POST", headers: { "content-type": "application/json", origin: listener.ipv4Url }, body: JSON.stringify({ caseId: clientId, ...body })
+    method: "POST", headers: { "content-type": "application/json", origin: listener.ipv4Url }, body: JSON.stringify({ caseId: clientId, epoch, ...body })
   });
   const request = post("/v1/runner/reconcile", { conversation: "current" });
   void request.catch(() => {});
-  await Promise.race([atResume.promise, request.then(() => assert.fail("resume status was never reached"))]);
-  return { trialDir, clientId, post, request, resume, listener, trial };
+  await Promise.race([atCaseRead.promise, request.then(() => assert.fail("reconcile never reached the shared case read"))]);
+  return { trialDir, clientId, epoch, post, request, resume, listener, trial };
 }
 
-test("Delete wins over an HTTP reconcile paused while obtaining kept-plan resume status", { timeout: 10_000 }, async (t) => {
+test("Delete wins over an HTTP reconcile paused at the case read shared with kept-plan resume status", { timeout: 10_000 }, async (t) => {
   const { trialDir, clientId, post, request, resume } = await pausedResumeRoute(t);
   const deletionMarked = Promise.withResolvers();
   const rename = fs.rename.bind(fs);
@@ -281,7 +289,7 @@ test("Delete wins over an HTTP reconcile paused while obtaining kept-plan resume
   finally { resume.resolve(); }
   const reply = await request;
   assert.equal(reply.status, 409);
-  assert.deepEqual(await reply.json(), { code: "RUNNER_JOURNAL_CASE_DELETED", error: "This case was deleted meanwhile: nothing more of it is written." });
+  assert.deepEqual(await reply.json(), { code: "RUNNER_JOURNAL_CASE_DELETING", error: "This case is being deleted. Retry Delete to finish it." });
   const deleted = await deleteRequest;
   assert.equal(deleted.status, 200);
   assert.equal((await deleted.json()).caseId, clientId);
@@ -296,7 +304,7 @@ test("a changed durable deletion generation fences HTTP reconcile even when no l
   } finally { resume.resolve(); }
   const reply = await request;
   assert.equal(reply.status, 409);
-  assert.deepEqual(await reply.json(), { code: "RUNNER_JOURNAL_CASE_DELETED", error: "This case was deleted meanwhile: nothing more of it is written." });
+  assert.deepEqual(await reply.json(), { code: "RUNNER_CASE_EPOCH_CHANGED", error: "This conversation changed: reload." });
 });
 
 test("HTTP reconcile rechecks the local Delete mark after reading its durable fence under lock", { timeout: 10_000 }, async (t) => {
@@ -330,7 +338,7 @@ test("HTTP reconcile rechecks the local Delete mark after reading its durable fe
 });
 
 test("loopback shutdown waits through kept-plan resume and publication of the real HTTP reconcile response", { timeout: 10_000 }, async (t) => {
-  const { trial, listener, clientId, request, resume } = await pausedResumeRoute(t);
+  const { trial, listener, clientId, epoch, request, resume } = await pausedResumeRoute(t);
   const reply = request.then(async (response) => [response.status, await response.json()]);
   void reply.catch(() => {});
   const shutdown = listener.close();
@@ -343,6 +351,7 @@ test("loopback shutdown waits through kept-plan resume and publication of the re
   const [status, payload] = await reply;
   assert.equal(status, 200);
   assert.equal(payload.caseId, clientId);
+  assert.equal(payload.epoch, epoch);
   assert.deepEqual(payload.turns.map((turn) => turn.answer), ["Invented private reply."]);
   assert.equal(payload.resume.hasConversation, true);
   await shutdown;
