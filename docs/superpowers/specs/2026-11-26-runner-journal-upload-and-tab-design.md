@@ -831,6 +831,12 @@ tool in `tests/runner-cold-questions.test.mjs`, those marked the command's in `t
 
 ## 10. How it ships
 
+**Owner decision i98 1b (6 December 2026).** The closed draft #259 is being rebuilt from main in three smaller pull requests.
+A adds People, client creation and both consent records. B adds Add journal, preview and copy without model calls. A and B change no
+reply paths. C adds journal use in replies and the round-9 withdrawal rule: pause conversations on withdrawal and require a fresh
+start after re-confirming, when journal material from this build first exists in replies to hold back. Until C, a withdrawal acts
+as it does on main. The owner's case stays on main's conversation code in all three.
+
 Six pull requests, then the graph's own design and build (4b, the owner's i84 1c), each with a second review (GPT's; for pull request
 1, a separate Claude reviewer's, GPT's week being kept for the owner's daily news check), the full test gate and its table of rules
 taken out, and each merge brought to the owner.

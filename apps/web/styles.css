@@ -191,3 +191,9 @@ footer { color: var(--muted); font-size: .82rem; border-top: 1px solid var(--lin
 .runner-resume p { margin: 0 0 .5rem; font-weight: 700; }
 .runner-resume button.selected { outline: 2px solid var(--accent-strong); }
 .runner-kept-plan-status { margin: .25rem 0 0; }
+
+.runner-people-list { list-style: none; padding: 0; }
+.runner-people-list > li, .runner-consent-form { border: 1px solid var(--line); border-radius: .75rem; padding: .85rem; margin-block: .75rem; overflow-wrap: anywhere; }
+.runner-people-list h3, .runner-consent-form h3 { margin-block: 0 .5rem; }
+.runner-consent-row { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; margin-top: .5rem; }
+.runner-add-client { display: grid; justify-items: start; gap: .5rem; margin-top: 1rem; }

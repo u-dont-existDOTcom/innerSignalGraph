@@ -48,7 +48,8 @@ import { OWNER_FALLBACK_SETTING } from "../src/core/config.mjs";
 import { RESPONSE_EVIDENCE_SETTING } from "../src/core/on-off-setting.mjs";
 import { isOutside } from "../src/core/private-path.mjs";
 import { RUNNER_ROLES, validateRunnerTrialSettings } from "../src/runner-trial/settings.mjs";
-import { MAX_RUNNER_CLIENTS, journalConsentCurrent, journalConsentState, readRunnerClients, syncFolder, validateClientLabel, writeRunnerClients } from "../src/runner-trial/clients.mjs";
+import { JOURNAL_CONSENT_WORDS, JOURNAL_CONSENT_WORDS_VERSION, journalConsentCurrent, journalConsentState, readRunnerClients } from "../src/runner-trial/clients.mjs";
+import { CREDENTIALS_FILE, RUNNER_TRIAL_PRINCIPAL as PRINCIPAL, addRunnerClientLocked, newCaseKeys, readTrialCredentials, recordRunnerConsentLocked, validCaseKeys, writePrivateFile } from "../src/runner-trial/people.mjs";
 import { TrialFolderLockError, acquireTrialFolderLock as acquireFolderLock, folderLockLeftNotice, releaseAfterFailure, withTrialFolderLock as withFolderLock } from "../src/runner-trial/folder-lock.mjs";
 import {
   RUNNER_RULES_ROOT,
@@ -73,7 +74,6 @@ const serveEntry = path.join(repositoryRoot, "src/cli/serve.mjs");
 export const DEFAULT_PORT = 8797;
 export const defaultTrialHome = () => path.join(os.homedir(), ".local", "share", "inner-signal-runner-trial");
 export const defaultClaudeConfigDir = () => path.join(os.homedir(), ".config", "claude-innersignal");
-const PRINCIPAL = "runner-trial-local-owner";
 // The runtime needs all three (docs/PRIVATE-CASE-CONTINUITY.md); "Delete this case" is a write.
 const SCOPES = Object.freeze(["case:read", "case:write", "case:audit"]);
 // What the session-use journal reader needs of a client's grant beyond reading the case (pull request 241): given only once the
@@ -257,26 +257,7 @@ export async function privateFolder(folder, name) {
   await fsp.chmod(folder, 0o700);
 }
 
-// Writes a file only you can read (mode 0600) whole or not at all: a new file beside it, then renamed over it.
-export async function writePrivateFile(file, text) {
-  const temporary = `${file}.${randomUUID()}.tmp`;
-  const handle = await fsp.open(temporary, "wx", 0o600);
-  try {
-    await handle.writeFile(text, "utf8");
-    await handle.sync();
-  } catch (error) {
-    await handle.close().catch(() => {});
-    await fsp.rm(temporary, { force: true });
-    throw error;
-  }
-  await handle.close();
-  try { await fsp.rename(temporary, file); } catch (error) {
-    await fsp.rm(temporary, { force: true });
-    throw error;
-  }
-  // Durable only once the folder is synced, so a power cut can't keep a newer client list beside older credentials.
-  await syncFolder(path.dirname(file));
-}
+export { writePrivateFile };
 
 // One command at a time changes the trial folder's credentials and client list, and a withdrawal of consent lands wholly before or
 // after each journal output of the server: the folder's one lock (src/runner-trial/folder-lock.mjs; Codex's reviews 1 to 4). A
@@ -291,33 +272,6 @@ export async function withTrialFolderLock(home, operation, { pid = process.pid, 
   try { return await withFolderLock(home, operation, { pid, waitMs }); } catch (error) { throw asStartError(error); }
 }
 
-const newCaseKeys = () => ({ routine_kek_base64: randomBytes(32).toString("base64"), recovery_secret_base64: randomBytes(32).toString("base64") });
-const validKeys = (keys) => Boolean(keys) && typeof keys === "object" && typeof keys.routine_kek_base64 === "string" && typeof keys.recovery_secret_base64 === "string";
-
-// The first grant is the owner's own case's, as this script has always made it; any further grants are the clients', which every
-// start makes anew from the client list, so they aren't checked here. Every case's keys stay as they were made.
-function existingCredentials(text, file, vault) {
-  let value;
-  try { value = JSON.parse(text); } catch { throw new StartError(`${file} isn't valid JSON; it was left as it is.`); }
-  const grant = Array.isArray(value?.grants) && value.grants.length >= 1 ? value.grants[0] : null;
-  const caseId = Array.isArray(grant?.case_ids) && grant.case_ids.length === 1 ? grant.case_ids[0] : null;
-  const keys = typeof caseId === "string" && value?.case_keys && typeof value.case_keys === "object" && !Array.isArray(value.case_keys) ? value.case_keys[caseId] : null;
-  if (value?.schema_version !== 1 || grant?.principal_id !== PRINCIPAL || typeof caseId !== "string" || !validKeys(keys)
-    || Object.values(value.case_keys).some((entry) => !validKeys(entry))) {
-    throw new StartError(`${file} wasn't made by this script; it was left as it is. Use another --dir for the trial.`);
-  }
-  if (value.root_dir !== vault) throw new StartError(`${file} names another vault folder; it was left as it is. Start with the --dir it was made for.`);
-  return value;
-}
-
-async function readCredentialsFile(file, vault) {
-  const info = await lstatOrNull(file);
-  if (info === null) return null;
-  if (!info.isFile()) throw new StartError(`${file} must be a file, not a link or a folder.`);
-  if ((info.mode & 0o077) !== 0) throw new StartError(`${file} can be read by others (it must be mode 0600); it was left as it is.`);
-  return existingCredentials(await fsp.readFile(file, "utf8"), file, vault);
-}
-
 const newToken = () => {
   const token = randomBytes(32).toString("base64url");
   return { token, digest: createHash("sha256").update(token, "utf8").digest("hex") };
@@ -330,7 +284,8 @@ const newToken = () => {
 // point 2). A client on the list whose case has no keys stops the start. Returns the tokens for the server's environment, and the
 // owner's case.
 export async function prepareCredentials(file, vault, clients = []) {
-  let credentials = await readCredentialsFile(file, vault);
+  let credentials;
+  try { credentials = await readTrialCredentials(file, vault); } catch (error) { throw new StartError(error.message); }
   if (credentials === null) {
     // New keys can't open cases made with lost ones, so a vault that already holds anything gets no new credentials.
     const held = (await fsp.readdir(vault)).filter((name) => name !== ".journal-writer.lock");
@@ -344,7 +299,7 @@ export async function prepareCredentials(file, vault, clients = []) {
   const own = newToken();
   const clientTokens = {};
   const clientGrants = clients.map((client, index) => {
-    if (client.case_id === caseId || !validKeys(credentials.case_keys[client.case_id])) {
+    if (client.case_id === caseId || !validCaseKeys(credentials.case_keys[client.case_id])) {
       throw new StartError(`Client ${index + 1} on the client list has no keys in ${file}; nothing was changed.`);
     }
     const grant = newToken();
@@ -376,7 +331,7 @@ export async function prepareTrialFolder({ home, provider, locked = false, lockW
   await privateFolder(resolved, "The trial folder");
   const vault = path.join(resolved, "vault");
   await privateFolder(vault, "The trial's vault");
-  const credentialsPath = path.join(resolved, "credentials.json");
+  const credentialsPath = path.join(resolved, CREDENTIALS_FILE);
   const underLock = locked ? (operation) => operation() : (operation) => withTrialFolderLock(resolved, operation, { waitMs: lockWaitMs });
   return underLock(async () => {
     const { clients } = await readClientList(resolved);
@@ -392,58 +347,28 @@ export async function prepareTrialFolder({ home, provider, locked = false, lockW
 // are compared without regard to case, so two clients can't be told apart only by capitals. Returns the new client's number.
 export async function addClient({ home, label, now = () => new Date(), lockWaitMs = COMMAND_LOCK_WAIT_MS }) {
   const resolved = checkTrialHome(home);
-  try { await fsp.access(path.join(resolved, "credentials.json")); } catch { throw new StartError(`The trial folder ${resolved} isn't ready: start the trial once (or use --prepare-only) before adding a client.`); }
-  return withTrialFolderLock(resolved, () => addClientLocked({ resolved, label, now }), { waitMs: lockWaitMs });
+  try { await fsp.access(path.join(resolved, CREDENTIALS_FILE)); } catch { throw new StartError(`The trial folder ${resolved} isn't ready: start the trial once (or use --prepare-only) before adding a client.`); }
+  return withTrialFolderLock(resolved, async () => {
+    try {
+      const { number } = await addRunnerClientLocked({ trialDir: resolved, label, now });
+      return { number };
+    } catch (error) { throw new StartError(error.message); }
+  }, { waitMs: lockWaitMs });
 }
 
-async function addClientLocked({ resolved, label, now }) {
-  const vault = path.join(resolved, "vault");
-  const credentialsPath = path.join(resolved, "credentials.json");
-  const credentials = await readCredentialsFile(credentialsPath, vault);
-  if (credentials === null) throw new StartError(`The trial folder ${resolved} isn't ready: start the trial once (or use --prepare-only) before adding a client.`);
-  let checked;
-  try { checked = validateClientLabel(label); } catch (error) { throw new StartError(error.message); }
-  const list = await readClientList(resolved);
-  if (list.clients.length >= MAX_RUNNER_CLIENTS) throw new StartError(`The client list holds at most ${MAX_RUNNER_CLIENTS} clients.`);
-  if (list.clients.some((client) => client.label.toLocaleLowerCase("en") === checked.toLocaleLowerCase("en"))) throw new StartError("Another client already has that label; choose another.");
-  let caseId;
-  do { caseId = `case-${randomUUID()}`; } while (Object.hasOwn(credentials.case_keys, caseId));
-  // The keys first, then the list: a list that names a case always has its keys, and keys that no list names open nothing.
-  credentials.case_keys[caseId] = newCaseKeys();
-  await writePrivateFile(credentialsPath, `${JSON.stringify(credentials, null, 2)}\n`);
-  const added = { case_id: caseId, label: checked, added_at: now().toISOString(), journal: { corpus_id: null, consent: null } };
-  try { await writeRunnerClients(resolved, { schema_version: 1, clients: [...list.clients, added] }); }
-  catch (error) { throw new StartError(`The client list couldn't be written: ${error.message}`); }
-  return { number: list.clients.length + 1 };
-}
-
-// --journal-consent (design, point 5a): the owner confirms that a client consented to their journal being used in these sessions,
-// with their words and journal excerpts going to the companies that run the workers, or records that they withdrew it. A
-// withdrawal holds at once (the server reads the list at every retrieval and before every delivery) and the next start drops the
-// purpose from the client's grant; a consent gives the grant its purpose from the next start. Confirming again after a withdrawal
-// starts a new consent.
+// Start and the running page record consent through the same list writer and lock.
 export async function setJournalConsent({ home, number, action, now = () => new Date(), lockWaitMs = COMMAND_LOCK_WAIT_MS }) {
   const resolved = checkTrialHome(home);
   if (!["confirm", "withdraw"].includes(action)) throw new StartError("--journal-consent must be confirm or withdraw.");
-  return withTrialFolderLock(resolved, () => setJournalConsentLocked({ resolved, number, action, now }), { waitMs: lockWaitMs });
-}
-
-async function setJournalConsentLocked({ resolved, number, action, now }) {
-  const list = await readClientList(resolved);
-  const client = Number.isSafeInteger(number) && number >= 1 ? list.clients[number - 1] : null;
-  if (!client) throw new StartError("There's no client with that number.");
-  const at = now().toISOString();
-  const state = journalConsentState(client);
-  if (action === "confirm") {
-    if (state === "confirmed") return { changed: false, state };
-    client.journal = { ...client.journal, consent: { confirmed_at: at, withdrawn_at: null } };
-  } else {
-    if (state !== "confirmed") return { changed: false, state };
-    client.journal = { ...client.journal, consent: { ...client.journal.consent, withdrawn_at: at } };
-  }
-  try { await writeRunnerClients(resolved, list); }
-  catch (error) { throw new StartError(`The client list couldn't be written: ${error.message}`); }
-  return { changed: true, state: journalConsentState(client) };
+  return withTrialFolderLock(resolved, async () => {
+    if (!Number.isSafeInteger(number) || number < 1) throw new StartError("There's no client with that number.");
+    try {
+      const { changed, state } = await recordRunnerConsentLocked({
+        trialDir: resolved, number, part: "journal", action, words: JOURNAL_CONSENT_WORDS_VERSION, now
+      });
+      return { changed, state };
+    } catch (error) { throw new StartError(error.message); }
+  }, { waitMs: lockWaitMs });
 }
 
 const CONSENT_WORDS = Object.freeze({ none: "no journal consent", confirmed: "journal consent confirmed", withdrawn: "journal consent withdrawn" });
@@ -611,7 +536,7 @@ async function runListCommand(options, home) {
   console.log("Clients (their labels are on the runner page, beside the same numbers):");
   clients.forEach((client, index) => console.log(`  ${index + 1}. added ${client.added_at.slice(0, 10)}, ${CONSENT_WORDS[journalConsentState(client)]}`));
   const answer = (await ask(options.journalConsent === "confirm"
-    ? "Number of the client who consented to their journal being used in these sessions, their words and excerpts going to the companies running the workers: "
+    ? `${JOURNAL_CONSENT_WORDS}\nNumber of the client who agreed to these words: `
     : "Number of the client who withdrew their journal consent: ")).trim();
   if (!/^[1-9][0-9]{0,2}$/u.test(answer)) throw new StartError("That isn't a client's number; nothing was changed.");
   const result = await setJournalConsent({ home, number: Number(answer), action: options.journalConsent });

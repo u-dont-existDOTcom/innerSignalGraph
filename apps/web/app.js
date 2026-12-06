@@ -540,6 +540,7 @@ function applyRunnerTrial(on) {
     }
   }
   $("#runner-tabs-note").hidden = !on;
+  $("#runner-people-tab").hidden = !on;
   // The usual app's pipeline sentences and its reasoning-depth menu don't apply to the trial; "not emergency care" stays.
   $("#therapy-pipeline-description").hidden = on;
   $("#therapy-processing-mode-label").hidden = on;
@@ -1469,6 +1470,7 @@ async function exportDiagnosticZip(button) {
 }
 
 function activateTab(id) {
+  if (id === "runner-people" && !runnerTrial.on) return;
   if (runnerTrial.on && ["hypnosis", "guides", "supervisor", "data"].includes(id)) return;
   if (id !== "hypnosis") speechPlayback.stop();
   for (const button of $$(".tab")) button.classList.toggle("active", button.dataset.tab === id);
@@ -1478,6 +1480,123 @@ function activateTab(id) {
     panel.classList.toggle("active", active);
   }
 }
+
+// People owns its own display and requests. Its updates never refresh the conversation's case menu.
+let peopleBusy = false;
+let peopleListing = null;
+let peopleConsent = null;
+const peopleConsentNames = Object.freeze({ journal: "Journal consent", tab: "Journal-tab consent" });
+
+function renderRunnerPeople() {
+  const rows = (peopleListing?.people ?? []).map((person) => {
+    const item = document.createElement("li");
+    const name = document.createElement("h3");
+    name.textContent = person.kind === "own" ? person.label : `${person.number}. ${person.label}`;
+    item.append(name);
+    if (person.kind === "own") return item;
+    if (!person.ready) {
+      const waiting = document.createElement("p");
+      waiting.textContent = "You can choose this client after the next Restart.";
+      item.append(waiting);
+    }
+    for (const [part, state] of [["journal", person.journalConsent], ["tab", person.tabConsent]]) {
+      const row = document.createElement("div");
+      row.className = "runner-consent-row";
+      const label = document.createElement("span");
+      const legacy = part === "journal" && state === "confirmed" && person.journalConsentWords < peopleListing.words.version;
+      label.textContent = `${peopleConsentNames[part]}: ${state}${legacy ? " (version 1)" : ""}`;
+      row.append(label);
+      for (const action of (state === "confirmed" ? (legacy ? ["confirm", "withdraw"] : ["withdraw"]) : ["confirm"])) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "secondary";
+        button.textContent = action === "withdraw" ? "Withdraw" : legacy ? "Ask again in the new words" : "Record";
+        button.setAttribute("aria-label", `${button.textContent} ${peopleConsentNames[part]} for client ${person.number}`);
+        button.disabled = peopleBusy || (part === "tab" && action === "confirm" && person.journalConsent !== "confirmed");
+        button.addEventListener("click", () => showRunnerConsent(person, part, action, button));
+        row.append(button);
+      }
+      if (part === "tab" && state !== "confirmed" && person.journalConsent !== "confirmed") {
+        const help = document.createElement("span");
+        help.textContent = "Record the journal consent first.";
+        row.append(help);
+      }
+      item.append(row);
+    }
+    return item;
+  });
+  $("#runner-people-list").replaceChildren(...rows);
+  $("#runner-people-refresh").disabled = peopleBusy;
+  $("#runner-add-client-label").disabled = peopleBusy || !peopleListing;
+  $("#runner-add-client-button").disabled = peopleBusy || !peopleListing;
+}
+
+function closeRunnerConsent({ restoreFocus = false } = {}) {
+  if (restoreFocus) peopleConsent?.button.focus();
+  peopleConsent = null;
+  $("#runner-consent-form").hidden = true;
+}
+
+function showRunnerConsent(person, part, action, button) {
+  if (peopleBusy) return;
+  const confirming = action === "confirm";
+  peopleConsent = { caseId: person.caseId, part, action, words: peopleListing.words.version, button };
+  $("#runner-consent-heading").textContent = `${confirming ? "Record" : "Withdraw"} ${peopleConsentNames[part].toLowerCase()} for ${person.number}. ${person.label}`;
+  $("#runner-consent-words").textContent = confirming ? peopleListing.words[part] : "";
+  $("#runner-consent-effect").textContent = confirming ? "Confirming takes effect at the next start." : "A withdrawal holds at once.";
+  $("#runner-consent-record").textContent = confirming ? "Record consent" : "Withdraw consent";
+  $("#runner-consent-form").hidden = false;
+  $("#runner-consent-heading").focus();
+}
+
+async function updateRunnerPeople(change = null) {
+  if (peopleBusy) return;
+  closeRunnerConsent();
+  peopleBusy = true;
+  renderRunnerPeople();
+  const status = $("#runner-people-status");
+  status.textContent = change ? "Saving…" : "Loading people…";
+  let saved = "";
+  try {
+    if (change) saved = await change();
+    try {
+      peopleListing = await getJson("/v1/runner/people");
+      status.textContent = saved;
+    } catch (error) {
+      peopleListing = null;
+      status.textContent = [saved, error.message].filter(Boolean).join(" ");
+    }
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    peopleBusy = false;
+    renderRunnerPeople();
+  }
+}
+
+$("#runner-people-tab").addEventListener("click", () => {
+  if (runnerTrial.on) void updateRunnerPeople();
+});
+$("#runner-people-refresh").addEventListener("click", () => void updateRunnerPeople());
+$("#runner-add-client").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const input = $("#runner-add-client-label");
+  void updateRunnerPeople(async () => {
+    await postJson("/v1/runner/people/add", { label: input.value });
+    input.value = "";
+    return "Client added. You can choose them after the next Restart.";
+  });
+});
+$("#runner-consent-cancel").addEventListener("click", () => closeRunnerConsent({ restoreFocus: true }));
+$("#runner-consent-record").addEventListener("click", () => {
+  if (!peopleConsent) return;
+  const { caseId, part, action, words } = peopleConsent;
+  void updateRunnerPeople(async () => {
+    const { changed } = await postJson("/v1/runner/consent", { caseId, part, action, ...(action === "confirm" ? { words } : {}) });
+    if (!changed) return "The consent was already in this state.";
+    return action === "confirm" ? "Consent recorded. It takes effect at the next start." : "Consent withdrawn. The withdrawal holds at once.";
+  });
+});
 
 // The menu of cases (design, point 3), the line at the top of the conversation saying whose case it is, and whether Send works:
 // with the trial on, only once a case is chosen.

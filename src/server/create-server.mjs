@@ -45,6 +45,8 @@ import { runnerTurnDetailsFromRecord } from "../runner-trial/turn-details.mjs";
 import { runnerArrangement } from "../runner-trial/settings.mjs";
 import { RUNNER_TRIAL_CASE_ID_PATTERN, RUNNER_TRIAL_CASE_ID_SETTING } from "../runner-trial/switch.mjs";
 import { readColdTestReceipt, readRunnerClients, runnerCasesView } from "../runner-trial/clients.mjs";
+import { withTrialFolderLock } from "../runner-trial/folder-lock.mjs";
+import { addRunnerClientLocked, recordRunnerConsentLocked, runnerPeopleView } from "../runner-trial/people.mjs";
 import { COLD_TEST_RULE } from "../runner-trial/cold-test-rule.mjs";
 import { runnerTrialDirectory } from "../runner-trial/released-rules.mjs";
 import { isRunnerLauncherLink } from "../runner-trial/launcher-link.mjs";
@@ -232,6 +234,22 @@ async function readJson(req, maxBytes = 2_000_000) {
 const SUPERVISOR_PATH = /^\/v1\/case\/supervisor\/(prepare|submit|export|report-sent)$/u;
 const RUNNER_PAGE_ROUTES = new Set(["/v1/runner/clients", "/v1/runner/log", "/v1/runner/turn-details", "/v1/runner/reconcile", "/v1/case/delete", "/v1/runner/kept-plan/delete"]);
 const RUNNER_PAGE_GETS = Object.freeze(["/v1/runner/clients", "/v1/runner/log", "/v1/runner/turn-details"]);
+const RUNNER_PEOPLE_METHODS = Object.freeze({
+  "/v1/runner/people": "GET",
+  "/v1/runner/people/add": "POST",
+  "/v1/runner/consent": "POST"
+});
+const RUNNER_PEOPLE_FAILURES = Object.freeze({
+  RUNNER_FOLDER_LOCKED: [409, "The trial folder is busy. Try again when the other command has finished."],
+  RUNNER_FOLDER_LOCK_LEFT: [409, "A runner-trial command ended and left the trial folder's lock. Once no runner-trial command is running, remove .trial-folder.lock from the trial folder and try again."],
+  RUNNER_CLIENTS_INVALID: [400],
+  RUNNER_CLIENTS_FULL: [409],
+  RUNNER_CLIENT_LABEL_TAKEN: [409],
+  RUNNER_CASE_UNKNOWN: [404],
+  RUNNER_CONSENT_WORDS_OUTDATED: [409],
+  RUNNER_TAB_CONSENT_NEEDS_JOURNAL: [409],
+  RUNNER_CLIENTS_UNWRITTEN: [500]
+});
 // The page's Restart and Stop (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, sections 4.1 and 10), each
 // a JSON object of at most this many bytes that confirms it.
 const RUNNER_CONTROL_ROUTES = Object.freeze({ "/v1/runner/restart": "restart", "/v1/runner/stop": "stop" });
@@ -708,6 +726,46 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           return send(res, 503, { error: "The launcher couldn't be reached: nothing was restarted or stopped.", code: "RUNNER_LAUNCHER_UNREACHABLE" });
         }
         return send(res, 202, { action, accepted: true });
+      }
+      // People reads and writes the same list as the terminal. The conversation routes never acquire this lock for People.
+      if (Object.hasOwn(RUNNER_PEOPLE_METHODS, url.pathname)) {
+        res.setHeader("Cache-Control", "no-store");
+        const trialDir = runnerTrialDirectory(config);
+        if (!runnerEvents || runnerCaseId === null || !trialDir || req.method !== RUNNER_PEOPLE_METHODS[url.pathname]) {
+          return send(res, 404, { error: "Not found" });
+        }
+        if (supervisorChannelFor(req) !== "owner_ui") throw supervisorError("SUPERVISOR_ORIGIN_REFUSED", "This action is only available from the application on this machine.");
+        assertOwnerChannelRequest(req, { pageGet: req.method === "GET" });
+        const input = req.method === "POST" ? await readRunnerControlBody(req, res) : null;
+        const adding = url.pathname === "/v1/runner/people/add";
+        if (adding && (Object.keys(input).length !== 1 || !Object.hasOwn(input, "label"))) {
+          return send(res, 400, { error: "Give the client label.", code: "VALIDATION_ERROR" });
+        }
+        if (url.pathname === "/v1/runner/consent" &&
+          (!RUNNER_TRIAL_CASE_ID_PATTERN.test(typeof input.caseId === "string" ? input.caseId : "") ||
+            Object.keys(input).some((key) => !["caseId", "part", "action", "words"].includes(key)))) {
+          return send(res, 400, { error: "Give a client case and the consent to change.", code: "VALIDATION_ERROR" });
+        }
+        try {
+          const body = await withTrialFolderLock(trialDir, async () => {
+            if (req.method === "GET") {
+              const { clients } = await readRunnerClients(trialDir);
+              return runnerPeopleView({ clients, grantedCaseIds: privateCaseAuthContexts });
+            }
+            if (adding) {
+              const { number } = await addRunnerClientLocked({ trialDir, label: input.label });
+              return { number };
+            }
+            const { caseId, part, action, words } = input;
+            return recordRunnerConsentLocked({ trialDir, caseId, part, action, words });
+          });
+          return send(res, adding ? 201 : 200, body);
+        } catch (error) {
+          if (error.code === "VALIDATION_ERROR") throw error;
+          const [status, message] = Object.hasOwn(RUNNER_PEOPLE_FAILURES, error.code) ? RUNNER_PEOPLE_FAILURES[error.code] : [];
+          if (status) return send(res, status, { error: message ?? error.message, code: error.code });
+          return send(res, 500, { error: "People could not finish the request. Refresh People to check what was saved." });
+        }
       }
       // The runner trial page's own routes (docs/superpowers/specs/2026-11-21-runner-trial-design.md, sections 6, 8 and 9): its
       // reconcile when it loads, "Delete this case" and, with the kept plan on, "Delete the kept plan". Only with the trial on (the

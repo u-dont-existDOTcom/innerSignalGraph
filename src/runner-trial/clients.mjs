@@ -26,6 +26,17 @@ export const QUESTIONS_HELD_BACK_FILE = "questions-held-back.json";
 export const MAX_RUNNER_CLIENTS = 50;
 export const CLIENT_LABEL_MAX = 80;
 
+// The list's version (docs/superpowers/specs/2026-11-26-runner-journal-upload-and-tab-design.md, 4.3): version 2 adds the words a journal
+// consent was confirmed in and the Journal-tab consent. A version 1 file is read as version 2, its consents confirmed in version 1's
+// words. Every write is version 2 with a null own_journal field for compatibility with earlier draft builds.
+export const RUNNER_CLIENTS_VERSION = 2;
+// The journal consent's words, version 2, exactly as the design gives them (4.3): what a person agrees to, read out by the owner. Version
+// 1 was the command's ("their words and excerpts going to the companies running the workers"), which names neither the reading nor OpenAI.
+export const JOURNAL_CONSENT_WORDS_VERSION = 2;
+export const JOURNAL_CONSENT_WORDS = "InnerSignal may use my journal in these sessions. When it is added, the whole journal goes to OpenAI, whose model (GPT) reads all of it before it is copied in; in the sessions and their tests, my words and excerpts of my journal go to Anthropic and OpenAI, whose models answer, check and write the test's questions.";
+// The owner approved these exact Journal-tab consent words on 1 December 2026 (i93 2a).
+export const TAB_CONSENT_WORDS = "The person who runs these sessions may see my Journal tab on their computer: the days I wrote on, and short passages of my journal in my own words, with their dates.";
+
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
 const CORPUS_ID = /^[A-Za-z0-9:_-]{1,160}$/u;
 const ID = /^[A-Za-z0-9:._-]{1,160}$/u;
@@ -50,9 +61,10 @@ export function validateClientLabel(value) {
   return label;
 }
 
-function validateConsent(value, name) {
+function validateConsent(value, name, { words = false } = {}) {
   if (value === null) return null;
-  exactKeys(value, ["confirmed_at", "withdrawn_at"], name);
+  exactKeys(value, words ? ["confirmed_at", "withdrawn_at", "words"] : ["confirmed_at", "withdrawn_at"], name);
+  if (words && ![1, JOURNAL_CONSENT_WORDS_VERSION].includes(value.words)) invalid(`${name} names words of an unknown version.`);
   timestamp(value.confirmed_at, `${name}.confirmed_at`);
   if (value.withdrawn_at !== null) {
     timestamp(value.withdrawn_at, `${name}.withdrawn_at`);
@@ -61,9 +73,22 @@ function validateConsent(value, name) {
   return value;
 }
 
+// A journal's fields on the list: the copy the list names, the consent, a client's tab consent (version 2) and, once a first import has
+// touched the vault, the server case its copies come from.
+function validateJournalFields(journal, name, version) {
+  const fields = ["corpus_id", "consent", ...(version === 2 ? ["tab_consent"] : [])];
+  const optional = Object.hasOwn(journal ?? {}, "source_sha256") ? ["source_sha256"] : [];
+  exactKeys(journal, [...fields, ...optional], `${name}.journal`);
+  if (Object.hasOwn(journal, "source_sha256") && !/^[0-9a-f]{64}$/u.test(journal.source_sha256 ?? "")) invalid(`${name}'s journal source is invalid.`);
+  if (journal.corpus_id !== null && (typeof journal.corpus_id !== "string" || !CORPUS_ID.test(journal.corpus_id))) invalid(`${name}'s journal corpus id is invalid.`);
+  validateConsent(journal.consent, `${name}'s journal consent`, { words: version === 2 });
+  if (version === 2) validateConsent(journal.tab_consent, `${name}'s Journal-tab consent`);
+}
+
 export function validateRunnerClients(value) {
-  exactKeys(value, ["schema_version", "clients"], "The client list");
-  if (value.schema_version !== 1) invalid("The client list's version is unknown.");
+  exactKeys(value, value?.schema_version === 1 ? ["schema_version", "clients"] : ["schema_version", "own_journal", "clients"], "The client list");
+  if (![1, RUNNER_CLIENTS_VERSION].includes(value.schema_version)) invalid("The client list's version is unknown.");
+  const version = value.schema_version;
   if (!Array.isArray(value.clients) || value.clients.length > MAX_RUNNER_CLIENTS) invalid(`The client list holds at most ${MAX_RUNNER_CLIENTS} clients.`);
   const caseIds = new Set();
   const labels = new Set();
@@ -81,21 +106,40 @@ export function validateRunnerClients(value) {
     // `source_sha256`: a digest of the server case the client's copies come from (scripts/runner-trial-journal.mjs, --import), written
     // before the first import touches the vault and kept until a Delete of theirs that the vault finishes: no other server case can be
     // imported for them, and this one for no other client. Absent before a first import.
-    exactKeys(client.journal, Object.hasOwn(client.journal ?? {}, "source_sha256") ? ["corpus_id", "consent", "source_sha256"] : ["corpus_id", "consent"], `${name}.journal`);
-    if (Object.hasOwn(client.journal, "source_sha256") && !/^[0-9a-f]{64}$/u.test(client.journal.source_sha256 ?? "")) invalid(`${name}'s journal source is invalid.`);
-    if (client.journal.corpus_id !== null && (typeof client.journal.corpus_id !== "string" || !CORPUS_ID.test(client.journal.corpus_id))) invalid(`${name}'s journal corpus id is invalid.`);
-    validateConsent(client.journal.consent, `${name}'s journal consent`);
+    validateJournalFields(client.journal, name, version);
   });
-  return value;
+  // Stages 1 and 2 use only client journals. A draft's own-journal field is inert and cannot make the client list unavailable.
+  return version === 2 && value.own_journal !== null ? { ...value, own_journal: null } : value;
 }
 
-export const emptyRunnerClients = () => ({ schema_version: 1, clients: [] });
+// A list of either version as version 2: a version 1 consent was confirmed in version 1's words, and no tab consent or own journal was
+// recorded under version 1.
+export function upgradeRunnerClients(value) {
+  const list = validateRunnerClients(value);
+  if (list.schema_version === RUNNER_CLIENTS_VERSION) return list;
+  return {
+    schema_version: RUNNER_CLIENTS_VERSION,
+    own_journal: null,
+    clients: list.clients.map((client) => ({
+      ...client,
+      journal: { ...client.journal, consent: client.journal.consent === null ? null : { ...client.journal.consent, words: 1 }, tab_consent: null }
+    }))
+  };
+}
+
+export const emptyRunnerClients = () => ({ schema_version: RUNNER_CLIENTS_VERSION, own_journal: null, clients: [] });
 
 // Whether the owner has confirmed this client's consent and not withdrawn it (design, point 5a). Read at every journal retrieval
 // and again before every delivery, because a grant is read only once, when the server starts.
 export function journalConsentCurrent(client) {
   const consent = client?.journal?.consent;
   return Boolean(consent && typeof consent.confirmed_at === "string" && consent.withdrawn_at === null);
+}
+
+export function tabConsentState(client) {
+  const consent = client?.journal?.tab_consent;
+  if (!consent) return "none";
+  return consent.withdrawn_at === null ? "confirmed" : "withdrawn";
 }
 
 export function journalConsentState(client) {
@@ -132,12 +176,12 @@ export async function readRunnerClients(trialDir) {
   if (text === null) return emptyRunnerClients();
   let value;
   try { value = JSON.parse(text); } catch { invalid(`${RUNNER_CLIENTS_FILE} isn't valid JSON.`); }
-  return validateRunnerClients(value);
+  return upgradeRunnerClients(value);
 }
 
 // Written whole or not at all, mode 0600: a new file beside it, synced, then renamed over it.
 export async function writeRunnerClients(trialDir, value) {
-  validateRunnerClients(value);
+  value = upgradeRunnerClients(value);
   const file = runnerClientsPath(trialDir);
   const temporary = `${file}.${randomUUID()}.tmp`;
   const handle = await fs.open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -167,7 +211,7 @@ export async function forgetClientCopy(trialDir, caseId, { keepSource = false } 
   const client = list.clients.find((entry) => entry.case_id === caseId);
   const tied = Boolean(client) && Object.hasOwn(client.journal, "source_sha256");
   if (!client || (client.journal.corpus_id === null && (keepSource || !tied))) return syncFolder(trialDir);
-  client.journal = { corpus_id: null, consent: client.journal.consent, ...(keepSource && tied ? { source_sha256: client.journal.source_sha256 } : {}) };
+  client.journal = { corpus_id: null, consent: client.journal.consent, tab_consent: client.journal.tab_consent, ...(keepSource && tied ? { source_sha256: client.journal.source_sha256 } : {}) };
   await writeRunnerClients(trialDir, list);
 }
 
