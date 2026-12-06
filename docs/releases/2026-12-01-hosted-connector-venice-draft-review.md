@@ -27,9 +27,10 @@ review of the proposed release and activation procedure. Activation requires a
 verified predecessor image archive and deployment inputs. Verification covers
 Venice readiness and spending caps, the persistent spend lock, the full OAuth
 protected-resource document, the existing protocol and tools, and the five
-new tool definitions. A single bounded Venice provider call checks the
-credential and records HTTP status and cost before reconnect. The first real
-review after reconnect is the end-to-end check.
+new tool definitions. The activation makes one small, bounded Venice call
+through the connector's own provider code (the kit does not retry it) to
+check the key, the reply and the reported cost; it is outside the case-review
+spending ledger. The first real review after reconnect is the end-to-end check.
 
 Rollback restores the retained predecessor image and original Compose inputs,
 read-only case mount and case grant. It removes the optional ChatGPT client
