@@ -860,17 +860,18 @@ export function createEncryptedPrivateCaseStore({
     if (!record) throw new ValidationError(`Private case ${caseId} was not found.`, { code: "PRIVATE_CASE_NOT_FOUND" });
     return record;
   };
-  // An interrupted approved runner turn closes without sending its draft. For a failed check, close only when its reply may no longer be sent
+  // An interrupted approved runner turn closes only when the runner retired it at withdrawal or an epoch change.
+  // For a failed check, close only when its reply may no longer be sent
   // (the design for clients, point 6): response evidence no longer admits it at delivery, checked here again; or the trial holds it
   // back because the case's journal gate is closed (`journalHold`), allowed only in a case that has read its client's journal (one of
   // its evidence snapshots holds journal quotations). The gate itself (the owner's confirmation of consent, the cold-test receipt,
   // the grant) is the trial's own record outside the case, so the store can't evaluate it: the hold is the trial runtime's word,
   // given only right after its own check of the gate, and its effect is the safe one (a reply not sent, never one sent). Journal
   // quotations alone, without the hold, never close an approved reply. Otherwise the reply stays to be delivered.
-  const approvedReplyMayNotBeSent = (record, runtimeTurn, reasonCode, journalHold) => {
+  const approvedReplyMayNotBeSent = (record, runtimeTurn, reasonCode, journalHold, retired) => {
     const candidate = record.candidate_responses.find((entry) => entry.id === runtimeTurn.current_candidate_id);
     if (!candidate) return false;
-    if (reasonCode === "interrupted") return !journalHold;
+    if (reasonCode === "interrupted") return retired === true && !journalHold;
     if (reasonCode !== "checks_failed") return false;
     if (journalHold === true) return (record.response_evidence_snapshots ?? []).some((entry) => entry.source_items.some((item) => item.kind === "journal_quotation"));
     return !assessResponseEvidenceAdmission(record, candidate, { policy: responseEvidencePolicy, point: "deliverPrivateRuntimeCandidate" }).admissible;
@@ -1859,14 +1860,14 @@ export function createEncryptedPrivateCaseStore({
     },
     // Close a turn the runner trial can't answer, in one write: the person's turn if the transcript doesn't hold it yet, the case
     // state computed from the stored readings, the active draft superseded, and the fixed text as the exchange's assistant turn.
-    async closeRuntimeTurnUnanswered(caseId, runtimeTurnId, { kind, reasonCode, assistantTurnId, caseState = null, stateDiff = null, diffId = null, eventId, journalHold = false }) {
+    async closeRuntimeTurnUnanswered(caseId, runtimeTurnId, { kind, reasonCode, assistantTurnId, caseState = null, stateDiff = null, diffId = null, eventId, journalHold = false, retired = false }) {
       return mutate(caseId, (record) => {
         const runtimeTurn = runtimeTurnIn(record, runtimeTurnId);
         if (runtimeTurn.state === "UNANSWERED") {
           if (runtimeTurn.closure.kind === kind && runtimeTurn.closure.assistant_turn_id === assistantTurnId) return null;
           throw new ValidationError("This turn is already closed differently.");
         }
-        if (runtimeTurn.state === "DELIVERED" || (runtimeTurn.state === "APPROVED" && !approvedReplyMayNotBeSent(record, runtimeTurn, reasonCode, journalHold))) {
+        if (runtimeTurn.state === "DELIVERED" || (runtimeTurn.state === "APPROVED" && !approvedReplyMayNotBeSent(record, runtimeTurn, reasonCode, journalHold, retired))) {
           throw new ValidationError("A delivered or approved turn is not closed without a reply.");
         }
         if (record.raw_transcript.some((entry) => entry.id === assistantTurnId)) throw new ValidationError("Runtime assistant turn identifier already exists.");

@@ -115,8 +115,10 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   }
   const trialDirectory = runnerTrialDirectory(config);
   const clientCases = new Set(clientCaseIds);
+  const ownCase = (caseId) => caseId === config.runnerTrialCaseId && !clientCases.has(caseId);
   const folderLocks = createTrialFolderLockTracker();
   const journalAccess = trialDirectory ? createTrackedRunnerJournalAccess(trialDirectory, folderLocks) : null;
+  const journalFor = (caseId) => ownCase(caseId) ? null : journalAccess;
   // The gate exists whenever there are clients, so a case that read its journal stops when the gate closes even with response
   // evidence off; the reader is attached only when both evidence and journal use are on.
   const journalGate = clientCases.size > 0 && trialDirectory && typeof privateCaseSource.inspectJournalCorpus === "function"
@@ -170,12 +172,13 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
   // has the vault's part alone.
   const deletionScope = new AsyncLocalStorage();
   const deletingSource = Object.create(privateCaseSource, { deletePrivateCase: { value: async (caseId, ...rest) => {
-    if (!trialDirectory) return deleteFromVault(caseId, ...rest);
+    const access = journalFor(caseId);
+    if (!access) return deleteFromVault(caseId, ...rest);
     const attempt = deletionScope.getStore();
     let deleted;
     const left = [];
     try {
-      await journalAccess.finishDeletion(caseId, attempt.generation, async (retire) => {
+      await access.finishDeletion(caseId, attempt.generation, async (retire) => {
         deleted = await deleteFromVault(caseId, ...rest);
         const keepSource = deleted?.cleanup_left?.includes("VAULT_CLEANUP") === true;
         if (clientCases.has(caseId)) {
@@ -214,12 +217,9 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     return logWriters.get(fileName);
   };
   const logWriter = logWriterFor(config.runnerTrialCaseId ?? null);
-  const runReply = (input, operation, { publish, forMessage = false } = {}) => workGate.run("reply", () => {
-    // An owner's message has no journal consent to check. It can reach the crisis
-    // reader even if a journal command left the trial folder locked.
-    const ownerMessage = forMessage && input.caseId === config.runnerTrialCaseId && !clientCases.has(input.caseId);
-    const access = ownerMessage ? null : journalAccess;
-    const admission = journalSteps?.admit(input.caseId);
+  const runReply = (input, operation, { publish } = {}) => workGate.run("reply", () => {
+    const access = journalFor(input.caseId);
+    const admission = access ? journalSteps.admit(input.caseId) : null;
     const checkAdmission = admission ? () => journalSteps.check(admission) : undefined;
     return subprocesses.run({ caseId: input.caseId, kind: "reply" }, async () => {
       let logScheduled = false;
@@ -232,7 +232,7 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
         logWriterFor(input.caseId).schedule(input.caseId, input.authContext);
       });
       try {
-        const request = { ...input, checkAdmission, ...(ownerMessage ? { admittedJournalTicket: null } : {}) };
+        const request = { ...input, checkAdmission, ...(access ? {} : { admittedJournalTicket: null }) };
         if (access || publish) {
           // A withdrawal and reconfirmation cannot interleave between the
           // deletion generation and the page's original consent ticket.
@@ -275,22 +275,23 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     });
   });
   const readForPage = async ({ caseId, authContext }, project, publish) => {
+    const access = journalFor(caseId);
     const read = async () => {
-      const current = await journalAccess?.caseEpoch(caseId);
+      const current = await access?.caseEpoch(caseId);
       const record = current?.withdrawn ? null : await loadExisting(caseId, authContext);
       const result = project(projectRunnerEpoch(caseId, record, current?.binding));
       if (!publish) return result;
       return publish(result && current ? { ...result, epoch: current.epoch } : result);
     };
-    return journalAccess ? journalAccess.lock(read) : read();
+    return access ? access.lock(read) : read();
   };
   const loggedController = Object.freeze({
     ...controller,
     workGate,
     tracksPagePublication,
-    run: (input) => runReply(input, (request) => controller.run(request), { forMessage: true }),
+    run: (input) => runReply(input, (request) => controller.run(request)),
     reconcile: (input) => runReply(input, (request) => controller.reconcile(request)),
-    runForPage: (input, publish) => runReply(input, (request) => controller.run(request), { publish, forMessage: true }),
+    runForPage: (input, publish) => runReply(input, (request) => controller.run(request), { publish }),
     // Includes the queue wait, kept-plan expiry and the page's actual publication.
     reconcileForPage: (input, publish) => runReply(input, (request) => controller.reconcile(request), { publish }),
     shutdown() {
@@ -302,22 +303,22 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
     // the case's queue is taken, and none is admitted until the deletion is over.
     async deleteCase(input) {
       return workGate.run("deletion", async () => {
-        const fenced = Boolean(journalAccess);
-        const attempt = { generation: null, completed: !fenced };
-        if (journalAccess && input.epoch !== undefined) {
+        const access = journalFor(input.caseId);
+        const attempt = { generation: null, completed: !access };
+        if (access && input.epoch !== undefined) {
           // Reject an already stale page before raising the local Delete mark. The
           // durable write checks again, and a pending Delete can always be retried.
-          const current = await journalAccess.caseEpoch(input.caseId).catch((error) => {
+          const current = await access.caseEpoch(input.caseId).catch((error) => {
             if (error?.code !== "RUNNER_JOURNAL_CASE_DELETING") throw error;
             return null;
           });
           if (current && current.epoch !== input.epoch) throw epochChanged();
         }
-        const mark = fenced ? async () => {
+        const mark = access ? async () => {
           await privateCaseSource.authorizeCase?.(input.caseId, input.authContext, PRIVATE_CASE_SCOPES.WRITE);
-          attempt.generation = await journalAccess.beginDeletion(input.caseId, { waitMs: DELETE_LOCK_WAIT_MS, expectedEpoch: input.epoch });
+          attempt.generation = await access.beginDeletion(input.caseId, { waitMs: DELETE_LOCK_WAIT_MS, expectedEpoch: input.epoch });
         } : undefined;
-        const release = journalSteps ? await journalSteps.stopForDeletion(input?.caseId, mark) : () => {};
+        const release = access ? await journalSteps.stopForDeletion(input.caseId, mark) : () => {};
         try {
           if (!journalSteps) await subprocesses.drain({ caseId: input?.caseId });
           const deleted = await deletionScope.run(attempt, () => controller.deleteCase(input));
@@ -329,13 +330,17 @@ export function createRunnerTrialController({ privateCaseSource, config = {}, cl
       });
     },
     journalSteps,
-    caseEpoch: journalAccess?.caseEpoch,
-    withCaseEpoch: journalAccess?.withCaseEpoch,
+    caseEpoch: journalAccess ? (caseId, options) => journalFor(caseId)?.caseEpoch(caseId, options) : undefined,
+    withCaseEpoch: journalAccess ? (caseId, expected, operation) => {
+      const access = journalFor(caseId);
+      return access ? access.withCaseEpoch(caseId, expected, operation) : operation();
+    } : undefined,
     // Only with the kept plan on, as the server asks of a controller (src/server/create-server.mjs).
     ...(typeof controller.deleteKeptPlan === "function" ? {
       deleteKeptPlan: (input) => workGate.run("deletion", () => {
-        if (!input.requireEpoch || !journalAccess) return controller.deleteKeptPlan(input);
-        return controller.inCaseQueue(input.caseId, () => journalAccess.withCaseEpoch(input.caseId, input.epoch,
+        const access = journalFor(input.caseId);
+        if (!input.requireEpoch || !access) return controller.deleteKeptPlan(input);
+        return controller.inCaseQueue(input.caseId, () => access.withCaseEpoch(input.caseId, input.epoch,
           () => runtime.deleteKeptPlans(input)));
       })
     } : {}),

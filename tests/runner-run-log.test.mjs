@@ -111,7 +111,8 @@ async function fixture(t, { failure = false, dir = null, client = false, keptPla
   });
   assert.equal(initial.status, 200, await initial.clone().text());
   const { epoch } = await initial.json();
-  assert.match(epoch, /^[A-Za-z0-9_-]{43}$/u);
+  if (client) assert.match(epoch, /^[A-Za-z0-9_-]{43}$/u);
+  else assert.equal(epoch, undefined);
   return { dir, store, trial, base, epoch, run: async ({ exchangeId = "synthetic-exchange", userMessage = MARKERS[0] } = {}) => {
     const response = await fetch(`${base}/v1/therapy/respond`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ caseId, epoch, exchangeId, userMessage }) });
     assert.equal(response.status, 200, await response.clone().text());

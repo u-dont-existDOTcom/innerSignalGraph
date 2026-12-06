@@ -162,9 +162,10 @@ report that it stopped or that the copy was already kept. If the stop request ti
 can retry Cancel. Whole-journal reading, copying a file into the vault and using your own journal come in a later pull request.
 
 The page takes the client's original consent ticket and Delete generation together. The first stored reading and provisional
-reply each carry that revision and generation. Reconcile closes unfinished turns in the stored case as interrupted and
-supersedes their drafts, including while consent is withdrawn. A withdrawn case then returns only the paused notice.
-After reconfirmation, a reload shows only the current conversation. Reconcile checks Delete before opening the case for
+reply each carry that revision and generation. Reconcile can deliver a checked reply left undelivered in the current
+conversation, subject to the original journal consent checks. It closes other unfinished turns as interrupted and supersedes
+their drafts. While consent is withdrawn, it closes all unfinished turns before returning only the paused notice.
+After reconfirmation, a reload shows only the current conversation. Client reconcile checks Delete before opening the case for
 kept-plan status. A response that already started can finish arriving.
 
 A stopped sealed import can reopen the vault under its cleanup grant to inspect and discard its own unnamed copy. Delete waits for
@@ -416,10 +417,12 @@ and sending a reply. A command waits up to ten seconds for that lock.
 - The page sends its case's current epoch token with client messages, resume choices, reply retries and journal uploads. A stale
   request gets “This conversation changed: reload.” The fixed emergency line can go out while the journal gate is closed.
   A provisional reply needs its original epoch and the same live gate as a final reply.
-- The owner's reply reaches the crisis reader without taking the trial-folder lock or checking journal consent. A client's reply
-  still needs the lock, and the page shows the fixed emergency line under a lock error.
-- The server waits up to ten seconds for the response to finish. On timeout it closes the connection, leaves the delivery
-  unpublished and releases the trial-folder lock. The page can retry with the current token. HTTP finish means the operating
+- The owner's case uses no trial-folder lock, journal consent check or epoch for replies, reconcile, Run log, Turn Details,
+  Delete or kept-plan Delete. Delete goes through the vault and clears the runtime state and Run log, as on main. If a lock is
+  left behind, the case list shows the owner's case alone until the lock clears. A client's reply still needs the lock, and the
+  page shows the fixed emergency line under a lock error.
+- The server waits up to ten seconds for the response to finish. On timeout it closes the connection and leaves the delivery
+  unpublished. For a client reply it also releases the trial-folder lock. The page can retry. HTTP finish means the operating
   system took the response in full. The browser might never receive it. If the marker was renamed and its directory sync
   fails, the delivery counts as published. A delivery without the marker field is a published record in main's format.
 
@@ -450,23 +453,25 @@ repair.
 ### Limits while journal use is switched off
 
 1. Ordinary reconcile accepts an out-of-date token and returns the current case view. An explicit retry of an unpublished
-   answer checks the token. Replies written here with the reader off contain no quotations from a journal copy to send back.
+   answer checks the token. The switch prevents new retrieval from a journal copy. Stored answers are covered below.
 2. An earlier “acted or about to” reading does not make an emergency number mandatory after reconfirmation, as on main for later
    turns. Only the safety level can carry forward. The reader is off for the new conversation.
-3. The test for the shared case view accepts a view with no epoch set, which can admit older turns to that view. The reader is
-   off, so this version generates no journal-derived turns to admit.
-4. The ten-second response deadline can run past the end of a waiting withdrawal or Delete's lock wait. While the reader is
+3. The test for the shared case view accepts a view with no epoch set, which can admit older turns to that view. The disabled
+   reader supplies no new journal material.
+4. The ten-second response deadline can run past the end of a client's waiting withdrawal or Delete's lock wait. While the reader is
    off, that response has no new material from the client's journal copy.
 5. The thirty-day expiry covers older kept plans when expiry runs. A paused reconcile skips expiry and can leave an expired plan
    encrypted in the vault until the next expiry check.
-6. Delete refuses an already stale token before marking the case pending. A token can go stale before the durable Delete,
-   and Delete still accepts a request without a token.
+6. A client's Delete refuses an already stale token before marking the case pending. A token can go stale before the durable
+   Delete, and Delete still accepts a request without a token.
 7. A lock left behind blocks client replies until someone clears it. The page shows the fixed emergency line with the lock error.
 8. Another tab's Delete and a consent change both change the same opaque token. A page that only sees the token change cannot
    tell which occurred, so its retained emergency line may stay visible until reload.
 
-The switch controls newly available journal material. Earlier records created with journal use available may still contain
-journal wording. The pre-existing routes listed under People and consent remain relevant to those records.
+While consent stands, reconcile can show an answer from the current consent epoch that already quoted the client's journal.
+That answer can also go to the model as conversation context on the next reply, subject to the existing journal consent and
+copy checks. Only tests switch journal use on to write such an answer in this version. Withdrawal or Delete stops its reuse in
+runner conversations. The pre-existing routes listed under People and consent remain relevant to older stored records.
 
 ## Providers
 

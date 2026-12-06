@@ -1474,7 +1474,7 @@ test("once the vault has deleted a client's case, Delete is done: what can't be 
   await assert.rejects(alone.copier(alone.prepared.caseId).loadPrivateRuntimeCase(alone.prepared.caseId, { bearerToken: "synthetic" }), { code: "PRIVATE_CASE_NOT_FOUND" });
   assert.equal(Object.hasOwn(await deleting(alone)(alone.prepared.caseId), "cleanup_left"), false);
 
-  // A vault that doesn't delete is told as it is. Admission advances the case's epoch, including for the owner.
+  // A vault that doesn't delete is told as it is. Client admission advances the case's epoch.
   // The vault's error also names a lock that could not be released. A fresh vault read, or that read's failure, decides whether the case is known gone.
   const refusing = (error, change = {}) => deleting(trial, (source) => ({ ...source, ...change, deletePrivateCase: async () => { throw error; } }));
   const generationFile = "case-deletion-generations.json";
@@ -1502,7 +1502,7 @@ test("once the vault has deleted a client's case, Delete is done: what can't be 
   await ownRecord(trial);
   await fs.writeFile(logOf(null), "{}\n", { mode: 0o600 });
   for (const caseId of [clientOne, prepared.caseId]) {
-    for (const code of ["SYNTHETIC_VAULT_ERROR", "PRIVATE_CASE_NOT_FOUND"]) await untouchedBy(refusing(refuse(code)), code, caseId);
+    for (const code of ["SYNTHETIC_VAULT_ERROR", "PRIVATE_CASE_NOT_FOUND"]) await untouchedBy(refusing(refuse(code)), code, caseId, caseId === clientOne);
   }
   const before = await snapshot();
   const vaultError = refuse("SYNTHETIC_VAULT_ERROR");

@@ -1260,12 +1260,13 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
       });
     },
 
-    async reconciledTurns({ caseId, turns, record, authContext, retryUnpublished, publish }) {
+    async reconciledTurns({ caseId, turns, recovered, record, authContext, retryUnpublished, publish }) {
       const respond = (visible, options) => publish ? publish(visible, options) : Object.assign(visible, options);
       if (!record) return respond(turns);
       requireEpochView(record);
       const byExchange = new Map(record.runtime_turns.map((turn) => [turn.exchange_id, turn]));
       const used = usedJournal(caseId, record);
+      const firstRecovery = new Set(recovered.map(({ id }) => id));
       const reconcile = async () => {
         const publications = [];
         let retry = false;
@@ -1274,7 +1275,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
         for (const turn of turns) {
           const stored = byExchange.get(turn.exchangeId);
           const pending = stored.runner_published_at === null;
-          let sendAnswer = pending && gateOpen && Boolean(retryUnpublished) && Boolean(publish);
+          let sendAnswer = pending && gateOpen && (retryUnpublished || firstRecovery.has(stored.id)) && Boolean(publish);
           if (sendAnswer && used) {
             try { await checkStoredReplyConsent(caseId, stored, { record, required: true, authContext }); }
             catch (error) {
@@ -1389,9 +1390,15 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
       for (const turn of stored.runtime_turns) {
         if (turn.id === keepRuntimeTurnId || isFinishedRuntimeTurn(turn)) continue;
         const assistantTurnId = `${turn.exchange_id}-assistant`;
+        const closeEventId = `runtime-event:${sha256(turn.id).slice(0, 24)}:closed-after-interruption`;
+        const retired = withdrawn || !current.has(turn.id);
+        if (turn.state === "APPROVED" && !retired) {
+          await deliverApproved({ caseId, runtimeTurn: turn, assistantTurnId,
+            eventId: `runtime-event:${sha256(turn.id).slice(0, 24)}:candidate:delivered-after-interruption`, closeEventId, authContext });
+          continue;
+        }
         await closeTurn({ caseId, runtimeTurn: turn, reasonCode: "interrupted", assistantTurnId,
-          eventId: `runtime-event:${sha256(turn.id).slice(0, 24)}:closed-after-interruption`, authContext,
-          quiet: withdrawn || !current.has(turn.id) });
+          eventId: closeEventId, authContext, retired });
       }
     }
   });
@@ -1478,7 +1485,7 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
 
   // An approved reply on the trial's path (the design for clients, points 5a and 6): one written with a client's journal in view goes
   // out only while that client's consent stands, and one that response evidence no longer admits is closed instead of being retried
-  // at every message; everything else is delivered as before.
+  // at every message; everything else is delivered as before, including at a restart's reconcile.
   async function deliverApproved({ caseId, runtimeTurn, assistantTurnId, eventId, closeEventId, authContext }) {
     const record = await load(caseId, authContext);
     const turn = record.runtime_turns.find((entry) => entry.id === runtimeTurn.id);
@@ -1501,15 +1508,15 @@ export function createRunnerTrialRuntime({ privateCaseSource, parts, settings = 
 
   // `journalHold`: an approved reply held back because the journal gate closed (deliverApproved); the store closes an approved turn
   // for it only when the turn read the journal.
-  async function closeTurn({ caseId, runtimeTurn, reasonCode, assistantTurnId, eventId, authContext, journalHold = false, quiet = false }) {
-      const record = quiet ? null : await load(caseId, authContext);
-      const turn = quiet ? runtimeTurn : record.runtime_turns.find((entry) => entry.id === runtimeTurn.id);
+  async function closeTurn({ caseId, runtimeTurn, reasonCode, assistantTurnId, eventId, authContext, journalHold = false, retired = false }) {
+      const record = retired ? null : await load(caseId, authContext);
+      const turn = retired ? runtimeTurn : record.runtime_turns.find((entry) => entry.id === runtimeTurn.id);
       if (!turn || isFinishedRuntimeTurn(turn)) return;
       const close = (kind, state = {}) => source("closeRuntimeTurnUnanswered", [caseId, turn.id, {
         kind, reasonCode, assistantTurnId, ...state, diffId: `diff:runner:${sha256(turn.id).slice(0, 16)}`, eventId,
-        ...(journalHold ? { journalHold: true } : {})
+        ...(journalHold ? { journalHold: true } : {}), ...(retired ? { retired: true } : {})
       }], authContext);
-      if (quiet) {
+      if (retired) {
         const finish = () => close("runner_unavailable");
         const withEpoch = replyConsent.getStore()?.withEpoch;
         return withEpoch ? withEpoch(finish) : finish();

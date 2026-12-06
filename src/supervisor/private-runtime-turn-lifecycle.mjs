@@ -41,7 +41,7 @@ const TRANSITIONS = Object.freeze({
   RECEIVED: new Set(["CANDIDATE_PENDING_AUDIT", "UNANSWERED"]),
   CANDIDATE_PENDING_AUDIT: new Set(["AUDITING", "UNANSWERED"]),
   AUDITING: new Set(["APPROVED", "REPAIR_REQUIRED", "DISCRIMINATING_QUESTION_REQUIRED", "UNANSWERED"]),
-  // An interrupted turn or a reply that fails its final admission check can close without delivery (closeRuntimeTurnUnanswered).
+  // A retired turn or a reply that fails its final admission check can close without delivery (closeRuntimeTurnUnanswered).
   APPROVED: new Set(["DELIVERED", "UNANSWERED"]),
   DELIVERED: new Set(),
   REPAIR_REQUIRED: new Set(["RECONSTRUCTING", "UNANSWERED"]),

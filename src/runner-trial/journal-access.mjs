@@ -130,6 +130,7 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
 
   async function caseListWithEpoch(view, key, list) {
     const rows = await Promise.all(view[key].map(async (row) => {
+      if (key === "cases" && row.kind === "own") return row;
       try { return { ...row, epoch: (await caseEpoch(row.caseId, { list })).epoch }; }
       catch (error) { if (error?.code === "RUNNER_JOURNAL_CASE_DELETING") return row; throw error; }
     }));
@@ -416,19 +417,28 @@ export function createJournalAccess({ trialDir, readList = () => readRunnerClien
       const list = await readList();
       return caseListWithEpoch(runnerPeopleView({ ...input, list }), "people", list);
     }),
-    conversationCases({ ownCaseId, grantedCaseIds }, publish) {
-      return lock(async () => {
-        const list = await readList();
-        const { clients } = list;
-        const passed = new Set();
-        for (const client of clients) {
-          if (!grantedCaseIds.includes(client.case_id) || client.journal.corpus_id === null) continue;
-          const ticket = await admit(client.case_id, { optional: true }).catch(() => null);
-          const receipt = await ticket?.readColdTestReceipt().catch(() => null);
-          if (receipt?.rule === COLD_TEST_RULE.version && receipt.corpus_id === client.journal.corpus_id) passed.add(client.case_id);
-        }
-        return publish(await caseListWithEpoch(runnerCasesView({ ownCaseId, clients, grantedCaseIds, receiptsFor: (caseId) => passed.has(caseId) }), "cases", list));
-      });
+    async conversationCases({ ownCaseId, grantedCaseIds }, publish) {
+      let entered = false;
+      try {
+        return await lock(async () => {
+          entered = true;
+          const list = await readList();
+          const { clients } = list;
+          const passed = new Set();
+          for (const client of clients) {
+            if (!grantedCaseIds.includes(client.case_id) || client.journal.corpus_id === null) continue;
+            const ticket = await admit(client.case_id, { optional: true }).catch(() => null);
+            const receipt = await ticket?.readColdTestReceipt().catch(() => null);
+            if (receipt?.rule === COLD_TEST_RULE.version && receipt.corpus_id === client.journal.corpus_id) passed.add(client.case_id);
+          }
+          return publish(await caseListWithEpoch(runnerCasesView({ ownCaseId, clients, grantedCaseIds, receiptsFor: (caseId) => passed.has(caseId) }), "cases", list));
+        });
+      } catch (error) {
+        // An acquisition refusal must not hide the owner or expose a client list
+        // read outside the lock. A release failure has already sent its response.
+        if (!ownCaseId || entered || !["RUNNER_FOLDER_LOCKED", "RUNNER_FOLDER_BUSY", "RUNNER_FOLDER_LOCK_LEFT"].includes(error?.code)) throw error;
+        return publish(runnerCasesView({ ownCaseId, clients: [], grantedCaseIds: [] }));
+      }
     },
     addClient: (input) => lock(() => addRunnerClientLocked({ ...input, trialDir })),
     recordConsent: (input, afterCommit) => lock(async () => {

@@ -18,6 +18,7 @@ import { createEncryptedPrivateCaseStore } from "../src/storage/private-case-sto
 import { PRIVATE_CASE_SCOPES, createPrivateCaseAccessService } from "../src/storage/private-case-access.mjs";
 import { REPAIR_INDUCED_ERROR_CHECKS } from "../src/supervisor/private-candidate-lifecycle.mjs";
 import { cutRuleParts } from "../src/runner-trial/rule-parts.mjs";
+import { TRIAL_FOLDER_LOCK_FILE } from "../src/runner-trial/folder-lock.mjs";
 import { CLOSING_REASONS, EMERGENCY_LINE, PROVISIONAL_PREFIX, RUNNER_UNAVAILABLE_NOTICE, THINKING_LINE } from "../src/runner-trial/notices.mjs";
 import { OWNER_FALLBACK_MESSAGE } from "../src/supervisor/owner-fallback-message.mjs";
 import { SealedClaudeWorker } from "../src/runner-trial/sealed-claude.mjs";
@@ -901,7 +902,7 @@ test("the page's reconcile closes a turn a restart left unfinished and returns t
   assert.deepEqual((await ownerPost(base, "/v1/runner/reconcile", { caseId: "synthetic-case-with-no-turns" })).json.turns, [], "a case with no turns stays as it was");
 });
 
-test("the page's reconcile closes an approved unfinished turn, and waits for a turn still running", async (t) => {
+test("the page's reconcile delivers an approved turn a failure left undelivered, and waits for a turn still running", async (t) => {
   const store = await makeStore(t);
   let failDelivery = true;
   const flaky = {
@@ -921,11 +922,9 @@ test("the page's reconcile closes an approved unfinished turn, and waits for a t
   const failed = await respond(base, { exchangeId: "exchange-a1", userMessage: "Something synthetic." }, { stream: false });
   assert.equal(failed.status, 500, "the delivery failed");
   assert.equal((await store.load(CASE_ID)).runtime_turns[0].state, "APPROVED");
-  const reconciled = await ownerPost(base, "/v1/runner/reconcile", { caseId: CASE_ID });
-  assert.deepEqual(reconciled.json.turns.map((turn) => [turn.exchangeId, turn.answer, turn.closing.reason_code]), [["exchange-a1", RUNNER_UNAVAILABLE_NOTICE, "interrupted"]]);
-  const closed = await store.load(CASE_ID);
-  assert.equal(closed.runtime_turns[0].state, "UNANSWERED");
-  assert.equal(closed.candidate_responses[0].status, "superseded");
+  const delivered = await ownerPost(base, "/v1/runner/reconcile", { caseId: CASE_ID });
+  assert.deepEqual(delivered.json.turns.map((turn) => [turn.exchangeId, turn.answer, turn.deliveryKind]), [["exchange-a1", "A synthetic reply 1.", "candidate"]]);
+  assert.equal((await store.load(CASE_ID)).runtime_turns[0].state, "DELIVERED", "delivered, not closed");
 
   // A turn still running in this server is waited for, never closed under it.
   const running = respond(base, { exchangeId: "exchange-a2", userMessage: "Something else synthetic." }, { stream: false });
@@ -944,6 +943,50 @@ test("the page's reconcile closes an approved unfinished turn, and waits for a t
     // A failed check must not leave the writer held, or the server could never close.
     release();
     await running.catch(() => {});
+  }
+});
+
+test("a new owner message delivers the earlier approved turn before it begins the new turn", async (t) => {
+  const store = await makeStore(t);
+  const trialDir = await tempDir(t, "runner-owner-recovery");
+  const owner = SYNTHETIC_TRIAL_CASE;
+  await store.loadOrCreate(owner);
+  const operations = [];
+  let failDelivery = true;
+  const flaky = {
+    ...store,
+    async beginPrivateRuntimeTurn(caseId, input, ...rest) {
+      const result = await store.beginPrivateRuntimeTurn(caseId, input, ...rest);
+      operations.push(["begin", input.runtimeTurnId]);
+      return result;
+    },
+    async deliverPrivateRuntimeCandidate(caseId, turnId, ...rest) {
+      if (failDelivery) { failDelivery = false; throw Object.assign(new Error("synthetic"), { code: "SYNTHETIC_DELIVERY_FAILURE" }); }
+      const result = await store.deliverPrivateRuntimeCandidate(caseId, turnId, ...rest);
+      operations.push(["deliver", turnId]);
+      return result;
+    }
+  };
+  const script = baseScript({ W: (count) => ({ reply: `Synthetic answer ${count}.`, answered_level: "none", quotes: [] }) });
+  const workers = fakeWorkers(script);
+  const config = trialConfig({ runnerTrialDir: trialDir, runnerTrialCaseId: owner });
+  const trial = createRunnerTrialController({ privateCaseSource: flaky, config, settings: validateRunnerTrialSettings({}), parts, workerFor: workers.workerFor });
+  const base = await listen(t, createInnerSignalServer({ config, providers: createProviders(config), privateCaseStore: store,
+    privateTherapyController: trial.controller, runnerTrialEvents: trial.events }));
+  try {
+    const interrupted = await respond(base, { caseId: owner, exchangeId: "earlier", userMessage: "Earlier synthetic message." }, { stream: false });
+    assert.equal(interrupted.status, 500);
+    assert.equal((await store.load(owner)).runtime_turns[0].state, "APPROVED");
+    operations.length = 0;
+
+    const next = await respond(base, { caseId: owner, exchangeId: "next", userMessage: "Next synthetic message." }, { stream: false });
+    assert.equal(next.status, 200, next.text);
+    assert.equal(next.json.answer, "Synthetic answer 2.");
+    assert.deepEqual(operations, [["deliver", "runtime:earlier"], ["begin", "runtime:next"], ["deliver", "runtime:next"]]);
+    assert.deepEqual((await store.load(owner)).runtime_turns.map((turn) => [turn.state, turn.delivery.exact_text]),
+      [["DELIVERED", "Synthetic answer 1."], ["DELIVERED", "Synthetic answer 2."]]);
+  } finally {
+    await trial.flushLogs();
   }
 });
 
@@ -1307,7 +1350,7 @@ test("with the trial on, the badge shows who reads, writes and checks, from /hea
 // The page's health check and its case choice (checkHealth, loadRunnerCases, chooseRunnerCase and the case buckets), run in the
 // page's own markup with the runner-trial block, the page's empty state and its turn (beginRunnerTurn and the message form), and
 // the rest of the page stood in for: what it shows on its badge, which case it takes, and where each case's answers go.
-async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingRestart: 0 }, initial = {}, holdStates = false, reconcile = ({ caseId }) => ({ caseId, turns: [] }), streamedReply = null, readCases = null }) {
+async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingRestart: 0 }, initial = {}, holdStates = false, reconcile = ({ caseId }) => ({ caseId, turns: [] }), streamedReply = null, readCases = null, pageFetch = null }) {
   const { html, app } = await pageSource();
   const dom = new JSDOM(html, { url: "http://127.0.0.1/" });
   t.after(() => dom.window.close());
@@ -1332,6 +1375,7 @@ async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingR
     state: {},
     $: (selector) => document.querySelector(selector),
     fetch: async (url, init) => {
+      if (pageFetch) return pageFetch(url, init);
       if (streamedReply && url === "/v1/therapy/respond") {
         calls.push(["fetch", url]);
         return streamedReply;
@@ -1361,6 +1405,7 @@ async function casePickingPage(t, { health, view = { cases: [], clientsAwaitingR
     // A case's saved state can be held until the test lets it go (holdStates).
     getJson: async (url) => {
       calls.push(["getJson", url]);
+      if (pageFetch) return (await pageFetch(url)).json();
       if (!holdStates) return {};
       return new Promise((resolve) => { stateRequests.push({ url, answer: (value) => resolve(value) }); });
     },
@@ -1441,6 +1486,40 @@ test("when it loads with the trial on, the page takes no case from /health: with
   assert.equal(off.badge(), "mock-anthropic + mock-openai · synthetic-graph");
   assert.deepEqual(off.calls.map(([name, detail]) => `${name} ${detail}`), ["fetch /health", `getJson /v1/case/state?caseId=${SYNTHETIC_PAGE_CASE}`]);
   assert.equal(off.context.state.caseId, SYNTHETIC_PAGE_CASE);
+});
+
+test("a fresh page can choose the owner's case and enable Send while the trial-folder lock is left behind", async (t) => {
+  const trialDir = await tempDir(t, "runner-page-left-lock");
+  const lockFile = path.join(trialDir, TRIAL_FOLDER_LOCK_FILE);
+  const stale = "2147483647 abandoned-trial-lock\n";
+  await fs.writeFile(lockFile, stale, { mode: 0o600 });
+  const store = await makeStore(t);
+  await store.loadOrCreate(SYNTHETIC_TRIAL_CASE);
+  const config = trialConfig({ runnerTrialDir: trialDir, runnerTrialCaseId: SYNTHETIC_TRIAL_CASE });
+  const trial = createRunnerTrialController({ privateCaseSource: store, config, settings: validateRunnerTrialSettings({}), parts,
+    workerFor: () => assert.fail("opening the page must not call a worker") });
+  const base = await listen(t, createInnerSignalServer({ config, providers: createProviders(config), privateCaseStore: store,
+    privateTherapyController: trial.controller, runnerTrialEvents: trial.events }));
+  const responses = new Map();
+  try {
+    const page = await casePickingPage(t, { initial: { caseId: SYNTHETIC_PAGE_CASE }, async pageFetch(route, init) {
+      const response = await fetch(base + route, { ...init, headers: { ...init?.headers, origin: base } });
+      responses.set(route, { status: response.status, json: await response.clone().json() });
+      return response;
+    } });
+    assert.deepEqual(responses.get("/v1/runner/clients"), {
+      status: 200,
+      json: { cases: [{ caseId: SYNTHETIC_TRIAL_CASE, kind: "own", number: null, label: null, journal: null }], clientsAwaitingRestart: 0 }
+    });
+    const reconcile = responses.get("/v1/runner/reconcile");
+    assert.deepEqual([reconcile.status, reconcile.json.caseId, reconcile.json.turns], [200, SYNTHETIC_TRIAL_CASE, []]);
+    assert.equal(Object.hasOwn(reconcile.json, "epoch"), false);
+    assert.equal(page.document.querySelector("#runner-client").value, SYNTHETIC_TRIAL_CASE);
+    assert.equal(page.document.querySelector("#therapy-send").disabled, false);
+    assert.equal(await fs.readFile(lockFile, "utf8"), stale, "opening the case does not clear the lock");
+  } finally {
+    await trial.flushLogs();
+  }
 });
 
 test("with clients, the page chooses no case until the owner picks one, asks before the first message after each pick, and keeps each case's answers to that case", async (t) => {

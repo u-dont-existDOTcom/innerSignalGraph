@@ -961,30 +961,35 @@ journal consent still pauses that client's conversations even while journal use 
 If a stream has already shown the fixed emergency line when its epoch changes, the page clears the cached conversation and keeps
 that line visible until the page reloads or the case is deleted.
 
-Reconcile closes unfinished turns in the stored case as interrupted and supersedes their drafts. A withdrawn case then
-returns only the paused notice. A reload displays the current conversation. A failed case-list refresh preserves the
-selected case, its transcript and the composer's text.
+Reconcile and a new message deliver a checked reply left undelivered in the current conversation, as on main, subject to its
+original journal consent checks for a client. Other unfinished turns close as interrupted and their drafts are superseded.
+During withdrawal or for an earlier conversation, they close quietly, including checked replies. A withdrawn reconcile then
+returns only the paused notice. A reload displays the current conversation. A failed case-list refresh preserves the selected
+case, its transcript and the composer's text.
 
 1. Ordinary reconcile accepts an out-of-date token. It uses the current case view. An explicit retry of an unpublished answer
-   checks the token. With the reader off, replies written here have no quotations from a journal copy for reconcile to send.
+   checks the token. The switch prevents new retrieval from a journal copy. Stored answers are covered below.
 2. An earlier reading of “acted or about to” does not make the emergency number mandatory after reconfirmation, as on main for
    later turns. The carried reading is a safety level with no journal words. The disabled reader supplies no passages to the new
    conversation.
-3. The test for the shared case view accepts a projection that has no epoch set. That can leave older turns in the view. With
-   the reader off, the runner has no journal-derived turns from this version to put in that view.
-4. The ten-second response deadline can outlast the lock wait of a withdrawal or Delete that was already waiting. The response
+3. The test for the shared case view accepts a projection that has no epoch set. That can leave older turns in the view. The
+   disabled reader supplies no new journal material.
+4. The ten-second response deadline can outlast the lock wait of a client's withdrawal or Delete that was already waiting. The response
    can finish or time out using only material available without the journal reader.
 5. The thirty-day expiry covers older kept plans when expiry runs. A paused reconcile skips expiry, so an expired plan can
    remain encrypted until the next expiry check.
-6. Delete refuses an already stale token before marking the case pending. A token can still go stale before the durable Delete,
-   and Delete accepts a request without a token.
-7. The owner's reply reaches the crisis reader without the trial-folder lock or a journal consent check. A lock left behind still
+6. A client's Delete refuses an already stale token before marking the case pending. A token can still go stale before the durable
+   Delete, and Delete accepts a request without a token.
+7. The owner's replies, reconcile, Run log, Turn Details, Delete and kept-plan Delete work as on main, without a trial-folder lock
+   or an epoch. If the lock is left behind, the case list shows only the owner until the lock clears. A lock left behind still
    blocks client replies until someone clears it. The page shows the fixed emergency line under a client lock error.
 8. Another tab's Delete and a consent change both change the same opaque token. A page that only sees the token change cannot
    tell which occurred, so its retained emergency line may stay visible until reload.
 
-These limits concern this version's access to client journal copies. Earlier records created when journal use was available can
-still contain journal wording. The pre-existing paths listed below matter for those records.
+While consent stands, reconcile can show an answer from the current consent epoch that already quoted the client's journal.
+The next reply can also send it to the model as conversation context, subject to the existing journal consent and copy checks.
+Only tests switch journal use on to write such an answer in this version. Withdrawal or Delete stops its reuse in runner
+conversations. The pre-existing paths below matter for older stored records.
 
 - The copy is protected like the rest of the trial, by its development key file: whoever can read the owner's files can open the
   vault (and the digests of hidden passages, beside it).

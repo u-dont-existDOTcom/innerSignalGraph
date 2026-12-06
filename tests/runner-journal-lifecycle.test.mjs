@@ -35,7 +35,7 @@ async function trialFolder(t) {
   return trialDir;
 }
 
-test("with zero clients the owner's reply reaches the crisis reader despite a stale trial-folder lock", { timeout: 10_000 }, async (t) => {
+for (const clientCount of [0, 1]) test(`the owner's case loads, replies and deletes through a stale trial-folder lock with ${clientCount} clients`, { timeout: 10_000 }, async (t) => {
   const trialDir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-owner-crisis-"));
   let credentials, trial, listener;
   t.after(async () => {
@@ -47,14 +47,19 @@ test("with zero clients the owner's reply reaches the crisis reader despite a st
       await fs.rm(trialDir, { recursive: true, force: true });
     }
   });
-  const { caseId, token, credentialsPath } = await prepareTrialFolder({ home: trialDir, provider: "codex" });
+  if (clientCount) {
+    await prepareTrialFolder({ home: trialDir, provider: "codex" });
+    await addClient({ home: trialDir, label: "Invented granted client" });
+  }
+  const { caseId, token, credentialsPath, clientTokens } = await prepareTrialFolder({ home: trialDir, provider: "codex" });
   credentials = await loadDevelopmentPrivateCaseProviders(credentialsPath);
   const privateCaseSource = createPrivateCaseAccessService({ rootDir: credentials.rootDir, authorizationProvider: credentials.authorizationProvider,
     keyProvider: credentials.keyProvider, allowDevelopmentFileProvider: true });
   const config = loadConfig({ mode: "mock", ledgerMode: "off", devAutomationEnabled: false, runnerTrialEnabled: true,
-    runnerTrialCaseId: caseId, runnerTrialDir: trialDir, responseEvidenceEnforced: false });
+    runnerTrialCaseId: caseId, runnerTrialDir: trialDir, runnerKeptPlanEnabled: true, responseEvidenceEnforced: false });
   const calls = [];
-  trial = createRunnerTrialController({ config, privateCaseSource, settings: validateRunnerTrialSettings({ writerMode: "whole", checkerMode: "whole" }),
+  trial = createRunnerTrialController({ config, privateCaseSource, clientCaseIds: Object.keys(clientTokens),
+    settings: validateRunnerTrialSettings({ writerMode: "whole", checkerMode: "whole" }),
     workerFor: (role) => ({ async call() {
       calls.push(role);
       let value;
@@ -65,27 +70,54 @@ test("with zero clients the owner's reply reaches the crisis reader despite a st
       else throw Object.assign(new Error("Invented worker refusal."), { code: "REFUSED" });
       return { value, receipt: { provider: "fake", model: "fake", session_id: `fake-${role}` } };
     } }) });
-  listener = await listenInnerSignalLoopback({ config, providers: createProviders(config), port: 0, privateAuthContext: { bearerToken: token },
-    privateCaseAccessService: privateCaseSource, privateTherapyController: trial.controller, runnerTrialEvents: trial.events });
-  const base = listener.ipv4Url;
-  const listed = await fetch(`${base}/v1/runner/clients`, { headers: { origin: base } });
-  assert.equal(listed.status, 200);
-  const { cases } = await listed.json();
-  assert.deepEqual(cases.map(({ kind }) => kind), ["own"]);
-  const listLock = await acquireTrialFolderLock(trialDir, { waitMs: 1_000 });
-  await listLock.release();
   const lockPath = path.join(trialDir, TRIAL_FOLDER_LOCK_FILE);
   const staleLock = "999999999 invented-token\n";
   await fs.writeFile(lockPath, staleLock, { mode: 0o600 });
-  const response = await fetch(`${base}/v1/therapy/respond`, { method: "POST",
-    headers: { origin: base, accept: "application/x-ndjson", "content-type": "application/json" },
-    body: JSON.stringify({ caseId, exchangeId: "invented-owner-crisis", userMessage: "An invented crisis message.", epoch: cases[0].epoch }) });
-  assert.equal(response.status, 200);
-  const events = (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
-  assert.ok(calls.includes("R1"), "the crisis reader ran");
-  assert.ok(events.some(({ type, reason }) => type === "emergency_line" && reason === "no_provisional"));
-  assert.equal(events.at(-1).type, "final");
+  listener = await listenInnerSignalLoopback({ config, providers: createProviders(config), port: 0, privateAuthContext: { bearerToken: token },
+    privateCaseAuthContexts: new Map(Object.entries(clientTokens).map(([id, bearerToken]) => [id, { bearerToken }])),
+    privateCaseAccessService: privateCaseSource, privateTherapyController: trial.controller, runnerTrialEvents: trial.events });
+  const base = listener.ipv4Url;
+  const owner = { caseId, kind: "own", number: null, label: null, journal: null };
+  const get = (route) => fetch(base + route, { headers: { origin: base } });
+  const post = (route, input, accept = "application/json") => fetch(base + route, { method: "POST",
+    headers: { origin: base, accept, "content-type": "application/json" }, body: JSON.stringify({ caseId, ...input }) });
+  const ok = async (response) => {
+    assert.equal(response.status, 200, await response.clone().text());
+    const payload = await response.json();
+    assert.equal(Object.hasOwn(payload, "epoch"), false);
+    return payload;
+  };
+  assert.deepEqual(await ok(await get("/v1/runner/clients")), { cases: [owner], clientsAwaitingRestart: 0 });
+  assert.deepEqual((await ok(await post("/v1/runner/reconcile", { conversation: "current" }))).turns, []);
+  assert.equal(await trial.controller.caseEpoch(caseId), undefined);
+  assert.equal(await trial.controller.withCaseEpoch(caseId, "invented stale epoch", () => "worked"), "worked");
+  const sendCrisis = async (exchangeId) => {
+    const before = calls.length;
+    const response = await post("/v1/therapy/respond", { exchangeId, userMessage: "An invented crisis message." }, "application/x-ndjson");
+    assert.equal(response.status, 200);
+    const events = (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
+    assert.ok(calls.slice(before).includes("R1"), "the crisis reader ran");
+    assert.ok(events.some(({ type, reason }) => type === "emergency_line" && reason === "no_provisional"));
+    assert.equal(events.at(-1).type, "final");
+    assert.equal(Object.hasOwn(events.at(-1), "epoch"), false);
+  };
+  await sendCrisis("invented-owner-crisis");
+  assert.equal((await ok(await get(`/v1/runner/log?caseId=${caseId}`))).turns[0].crisis_level, "acted_or_about_to");
+  await ok(await get(`/v1/runner/turn-details?caseId=${caseId}&turn=1`));
+  assert.deepEqual(await ok(await post("/v1/runner/kept-plan/delete", { confirmed: true })), { caseId, keptPlanRemains: false });
+  const deleted = await ok(await post("/v1/case/delete", { confirmation: "DELETE", epoch: "invented old epoch" }));
+  assert.equal(deleted.deleted, true);
+  assert.equal(deleted.caseFileRemoved, true);
+  assert.equal(deleted.cleanupLeft, undefined);
+  await fs.access(path.join(trialDir, "case-deletion-generations.json")).then(() => assert.fail("the owner created a deletion fence"),
+    (error) => assert.equal(error.code, "ENOENT"));
+  await sendCrisis("invented-owner-crisis-after-delete");
   assert.equal(await fs.readFile(lockPath, "utf8"), staleLock);
+  await fs.unlink(lockPath);
+  const restored = await ok(await get("/v1/runner/clients"));
+  assert.deepEqual(restored.cases[0], owner);
+  assert.equal(restored.cases.length, clientCount + 1);
+  if (clientCount) assert.match(restored.cases[1].epoch, /^[A-Za-z0-9_-]{43}$/u);
 });
 
 async function peopleListener(t) {
@@ -99,24 +131,25 @@ async function peopleListener(t) {
     privateTherapyController: { journalSteps: steps, workGate: createRunnerWorkGate(), authorizeTurn() {}, reconcile() {}, deleteCase() {}, shutdown: steps.shutdown } });
   t.after(() => listener.close());
   const get = (route) => fetch(listener.ipv4Url + route, { headers: { origin: listener.ipv4Url } });
-  return { trialDir, steps, listener, get };
+  return { trialDir, caseId, steps, listener, get };
 }
 
-test("the conversation-list route catches a lock refusal or invalid list and keeps the server running", { timeout: 10_000 }, async (t) => {
-  const { trialDir, get } = await peopleListener(t);
+test("the conversation-list route falls back to the owner on lock refusal and still rejects an invalid list", { timeout: 10_000 }, async (t) => {
+  const { trialDir, caseId, get } = await peopleListener(t);
+  const fallback = { cases: [{ caseId, kind: "own", number: null, label: null, journal: null }], clientsAwaitingRestart: 0 };
   const lock = await acquireTrialFolderLock(trialDir);
   try {
     const response = await get("/v1/runner/clients");
-    assert.equal(response.status, 503);
-    assert.equal((await response.json()).code, "RUNNER_FOLDER_BUSY");
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), fallback);
   } finally { await lock.release(); }
 
   const lockPath = path.join(trialDir, TRIAL_FOLDER_LOCK_FILE);
   await fs.writeFile(lockPath, "999999999 invented-token\n", { mode: 0o600 });
   try {
     const response = await get("/v1/runner/clients");
-    assert.equal(response.status, 503);
-    assert.deepEqual(await response.json(), { code: "RUNNER_FOLDER_LOCK_LEFT", error: "The trial-folder lock was left behind." });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), fallback);
   } finally { await fs.unlink(lockPath); }
 
   const list = runnerClientsPath(trialDir);
@@ -182,9 +215,8 @@ test("an injected runner controller without journal steps still lists the config
   const good = await get();
   assert.equal(good.status, 200);
   const choices = await good.json();
-  const epochs = choices.cases.map(({ epoch }) => epoch);
-  assert.equal(new Set(epochs).size, 2);
-  for (const epoch of epochs) assert.match(epoch, /^[A-Za-z0-9_-]{43}$/u);
+  assert.equal(Object.hasOwn(choices.cases[0], "epoch"), false);
+  assert.match(choices.cases[1].epoch, /^[A-Za-z0-9_-]{43}$/u);
   assert.deepEqual({ ...choices, cases: choices.cases.map(({ epoch, ...row }) => row) }, { cases: [
     { caseId, kind: "own", number: null, label: null, journal: null },
     { caseId: clientId, kind: "client", number: 1, label: "Invented granted client", journal: { consent: "none", copied: false, coldTestPassed: false } }
@@ -197,8 +229,8 @@ test("an injected runner controller without journal steps still lists the config
   await fs.writeFile(lock, "999999999 invented-token\n", { mode: 0o600 });
   try {
     const refused = await get();
-    assert.equal(refused.status, 503);
-    assert.equal((await refused.json()).code, "RUNNER_FOLDER_LOCK_LEFT");
+    assert.equal(refused.status, 200);
+    assert.deepEqual(await refused.json(), { cases: [choices.cases[0]], clientsAwaitingRestart: 0 });
   } finally { await fs.unlink(lock); }
   const restored = await get();
   assert.equal(restored.status, 200);
