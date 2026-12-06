@@ -5,8 +5,10 @@ import { RuntimeError, ValidationError } from "../core/errors.mjs";
 import { withOpenedRegularFile } from "../core/opened-regular-file.mjs";
 import {
   JOURNAL_CONSENT_WORDS, JOURNAL_CONSENT_WORDS_VERSION, MAX_RUNNER_CLIENTS, TAB_CONSENT_WORDS,
-  journalConsentState, readRunnerClients, syncFolder, tabConsentState, validateClientLabel, writeRunnerClients
+  journalConsentState, readRunnerClients, validateClientLabel, writeRunnerClients
 } from "./clients.mjs";
+
+import { readConsentRecords, sameConsentRecord, writeConsentRecords, writePrivateFile } from "./consent-records.mjs";
 
 // The page and the terminal share these writes. The caller holds the trial folder lock before reading or changing the list.
 export const RUNNER_TRIAL_PRINCIPAL = "runner-trial-local-owner";
@@ -20,26 +22,7 @@ const unwritten = (error) => fail("RUNNER_CLIENTS_UNWRITTEN", `The client list m
 export const newCaseKeys = () => ({ routine_kek_base64: randomBytes(32).toString("base64"), recovery_secret_base64: randomBytes(32).toString("base64") });
 export const validCaseKeys = (keys) => Boolean(keys) && typeof keys === "object" && typeof keys.routine_kek_base64 === "string" && typeof keys.recovery_secret_base64 === "string";
 
-// Writes a file only you can read (mode 0600) whole or not at all: a new file beside it, then renamed over it.
-export async function writePrivateFile(file, text) {
-  const temporary = `${file}.${randomUUID()}.tmp`;
-  const handle = await fsp.open(temporary, "wx", 0o600);
-  try {
-    await handle.writeFile(text, "utf8");
-    await handle.sync();
-  } catch (error) {
-    await handle.close().catch(() => {});
-    await fsp.rm(temporary, { force: true });
-    throw error;
-  }
-  await handle.close();
-  try { await fsp.rename(temporary, file); } catch (error) {
-    await fsp.rm(temporary, { force: true });
-    throw error;
-  }
-  // Durable only once the folder is synced, so a power cut can't keep a newer client list beside older credentials.
-  await syncFolder(path.dirname(file));
-}
+export { writePrivateFile };
 
 // The trial's credentials as the start script makes them (docs/PRIVATE-CASE-CONTINUITY.md): the owner's own case's grant first, every
 // case's keys made once and never changed. Null when the file isn't there; a file the script didn't make is refused and left as it is.
@@ -85,60 +68,93 @@ export async function addRunnerClientLocked({ trialDir, label, now = () => new D
   if (list.clients.some((client) => client.label.toLocaleLowerCase("en") === checked.toLocaleLowerCase("en"))) throw fail("RUNNER_CLIENT_LABEL_TAKEN", "Another client already has that label; choose another.");
   let caseId;
   do { caseId = `case-${randomUUID()}`; } while (Object.hasOwn(credentials.case_keys, caseId));
+  const records = await readConsentRecords(trialDir);
+  if (Object.keys(records).some((id) => !list.clients.some((client) => client.case_id === id))) {
+    await writeConsentRecords(trialDir, records, list.clients);
+  }
   credentials.case_keys[caseId] = newCaseKeys();
   await writePrivateFile(credentialsPath, `${JSON.stringify(credentials, null, 2)}\n`);
-  const added = { case_id: caseId, label: checked, added_at: now().toISOString(), journal: { corpus_id: null, consent: null, tab_consent: null } };
+  const added = { case_id: caseId, label: checked, added_at: now().toISOString(), journal: { corpus_id: null, consent: null } };
   try { await writeRunnerClients(trialDir, { ...list, clients: [...list.clients, added] }); }
   catch (error) { throw unwritten(error); }
   return { number: list.clients.length + 1, caseId };
 }
 
 
-// The People listing is independent of the conversations list. A client without a grant is visible only here until the next start.
-export function runnerPeopleView({ clients, grantedCaseIds }) {
+// The list and records can be read independently while a reply or a writer holds the folder lock.
+export async function runnerPeopleView({ trialDir, grantedCaseIds }) {
+  const [{ clients }, records] = await Promise.all([readRunnerClients(trialDir), readConsentRecords(trialDir)]);
   return {
     words: { version: JOURNAL_CONSENT_WORDS_VERSION, journal: JOURNAL_CONSENT_WORDS, tab: TAB_CONSENT_WORDS },
     people: [
       { kind: "own", label: "You" },
-      ...clients.map((client, index) => ({
-        kind: "client", caseId: client.case_id, number: index + 1, label: client.label,
-        ready: grantedCaseIds.has(client.case_id),
-        journalConsent: journalConsentState(client),
-        journalConsentWords: client.journal.consent?.words ?? null,
-        tabConsent: tabConsentState(client)
-      }))
+      ...clients.map((client, index) => {
+        const extra = records[client.case_id];
+        const journalRecord = client.journal.consent;
+        const tabRecord = extra?.tab ?? null;
+        return {
+          kind: "client", caseId: client.case_id, number: index + 1, label: client.label,
+          ready: grantedCaseIds.has(client.case_id),
+          journalConsent: journalConsentState(client),
+          journalConsentWords: journalWordsVersion(journalRecord, extra),
+          tabConsent: consentState(tabRecord),
+          journalRecord, tabRecord
+        };
+      })
     ]
   };
 }
 
-// A Journal-tab consent can be recorded while the journal consent stands. Withdrawing one part preserves the other's record.
-export async function recordRunnerConsentLocked({ trialDir, caseId, number, part, action, words, now = () => new Date() }) {
+function journalWordsVersion(record, extra) {
+  if (!record) return null;
+  return record.confirmed_at === extra?.journal?.confirmed_at ? extra.journal.words : 1;
+}
+
+const consentState = (record) => record === null ? "none" : record.withdrawn_at === null ? "confirmed" : "withdrawn";
+
+// The terminal and page share the writer. Only the page supplies the record shown when its form was opened.
+export async function recordRunnerConsentLocked({ trialDir, caseId, number, part, action, words, expected, now = () => new Date() }) {
   if (part !== "journal" && part !== "tab") throw new ValidationError("Choose the journal or Journal-tab consent.");
   if (action !== "confirm" && action !== "withdraw") throw new ValidationError("Choose whether to confirm or withdraw the consent.");
-  if (action === "confirm" && words !== JOURNAL_CONSENT_WORDS_VERSION) {
-    throw fail("RUNNER_CONSENT_WORDS_OUTDATED", "Reload People and read the current consent words before recording.");
-  }
   const list = await readRunnerClients(trialDir);
   const client = caseId === undefined ? list.clients[number - 1] : list.clients.find((entry) => entry.case_id === caseId);
   if (!client) throw fail("RUNNER_CASE_UNKNOWN", caseId === undefined ? "There's no client with that number." : "This case isn't one of the runner trial's clients.");
+  const records = await readConsentRecords(trialDir);
+  const extra = records[client.case_id] ?? { journal: null, tab: null };
   const isJournal = part === "journal";
-  const field = isJournal ? "consent" : "tab_consent";
-  const stateOf = isJournal ? journalConsentState : tabConsentState;
-  const record = client.journal[field];
-  const state = stateOf(client);
+  const record = isJournal ? client.journal.consent : extra.tab;
+  if (expected !== undefined && !sameConsentRecord(expected, record)) {
+    throw fail("RUNNER_CONSENT_CHANGED", "The consent changed since this form was opened. Reload People before trying again.");
+  }
+  if (action === "confirm" && words !== JOURNAL_CONSENT_WORDS_VERSION) {
+    throw fail("RUNNER_CONSENT_WORDS_OUTDATED", "Reload People and read the current consent words before recording.");
+  }
+  const state = consentState(record);
   if (action === "withdraw" && state !== "confirmed") return { changed: false, state };
   if (action === "confirm") {
     if (!isJournal && journalConsentState(client) !== "confirmed") {
       throw fail("RUNNER_TAB_CONSENT_NEEDS_JOURNAL", "The Journal-tab consent can be recorded only while the journal consent stands.");
     }
-    if (state === "confirmed" && (!isJournal || record.words === words)) return { changed: false, state };
+    if (state === "confirmed" && (!isJournal || journalWordsVersion(record, extra) === words)) return { changed: false, state };
   }
+
   const latest = Math.max(Date.parse(record?.confirmed_at) || 0, Date.parse(record?.withdrawn_at) || 0);
   const time = now().getTime();
-  client.journal[field] = action === "confirm"
-    ? { confirmed_at: new Date(record && time <= latest ? latest + 1 : time).toISOString(), withdrawn_at: null, ...(isJournal ? { words } : {}) }
+  const updated = action === "confirm"
+    ? { confirmed_at: new Date(record && time <= latest ? latest + 1 : time).toISOString(), withdrawn_at: null }
     : { ...record, withdrawn_at: new Date(Math.max(time, latest)).toISOString() };
-  try { await writeRunnerClients(trialDir, list); }
-  catch (error) { throw unwritten(error); }
-  return { changed: true, state: stateOf(client) };
+  if (isJournal) {
+    if (action === "confirm") extra.journal = { confirmed_at: updated.confirmed_at, words };
+    client.journal.consent = updated;
+  } else {
+    extra.tab = updated;
+  }
+  records[client.case_id] = extra;
+  // Stage the words before their matching confirmation. If the list write does not land, its older timestamp cannot use them.
+  await writeConsentRecords(trialDir, records, list.clients);
+  if (isJournal) {
+    try { await writeRunnerClients(trialDir, list); }
+    catch (error) { throw unwritten(error); }
+  }
+  return { changed: true, state: consentState(updated) };
 }

@@ -46,6 +46,7 @@ import { runnerArrangement } from "../runner-trial/settings.mjs";
 import { RUNNER_TRIAL_CASE_ID_PATTERN, RUNNER_TRIAL_CASE_ID_SETTING } from "../runner-trial/switch.mjs";
 import { readColdTestReceipt, readRunnerClients, runnerCasesView } from "../runner-trial/clients.mjs";
 import { withTrialFolderLock } from "../runner-trial/folder-lock.mjs";
+import { isConsentRecord } from "../runner-trial/consent-records.mjs";
 import { addRunnerClientLocked, recordRunnerConsentLocked, runnerPeopleView } from "../runner-trial/people.mjs";
 import { COLD_TEST_RULE } from "../runner-trial/cold-test-rule.mjs";
 import { runnerTrialDirectory } from "../runner-trial/released-rules.mjs";
@@ -247,6 +248,8 @@ const RUNNER_PEOPLE_FAILURES = Object.freeze({
   RUNNER_CLIENT_LABEL_TAKEN: [409],
   RUNNER_CASE_UNKNOWN: [404],
   RUNNER_CONSENT_WORDS_OUTDATED: [409],
+  RUNNER_CONSENT_CHANGED: [409],
+  RUNNER_CONSENT_RECORDS_INVALID: [500],
   RUNNER_TAB_CONSENT_NEEDS_JOURNAL: [409],
   RUNNER_CLIENTS_UNWRITTEN: [500]
 });
@@ -727,7 +730,7 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
         }
         return send(res, 202, { action, accepted: true });
       }
-      // People reads and writes the same list as the terminal. The conversation routes never acquire this lock for People.
+      // People reads the atomic files directly. Only mutations need the folder lock.
       if (Object.hasOwn(RUNNER_PEOPLE_METHODS, url.pathname)) {
         res.setHeader("Cache-Control", "no-store");
         const trialDir = runnerTrialDirectory(config);
@@ -743,21 +746,21 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
         }
         if (url.pathname === "/v1/runner/consent" &&
           (!RUNNER_TRIAL_CASE_ID_PATTERN.test(typeof input.caseId === "string" ? input.caseId : "") ||
-            Object.keys(input).some((key) => !["caseId", "part", "action", "words"].includes(key)))) {
+            !isConsentRecord(input.expected) ||
+            Object.keys(input).some((key) => !["caseId", "part", "action", "words", "expected"].includes(key)))) {
           return send(res, 400, { error: "Give a client case and the consent to change.", code: "VALIDATION_ERROR" });
         }
         try {
+          if (req.method === "GET") {
+            return send(res, 200, await runnerPeopleView({ trialDir, grantedCaseIds: privateCaseAuthContexts }));
+          }
           const body = await withTrialFolderLock(trialDir, async () => {
-            if (req.method === "GET") {
-              const { clients } = await readRunnerClients(trialDir);
-              return runnerPeopleView({ clients, grantedCaseIds: privateCaseAuthContexts });
-            }
             if (adding) {
               const { number } = await addRunnerClientLocked({ trialDir, label: input.label });
               return { number };
             }
-            const { caseId, part, action, words } = input;
-            return recordRunnerConsentLocked({ trialDir, caseId, part, action, words });
+            const { caseId, part, action, words, expected } = input;
+            return recordRunnerConsentLocked({ trialDir, caseId, part, action, words, expected });
           });
           return send(res, adding ? 201 : 200, body);
         } catch (error) {

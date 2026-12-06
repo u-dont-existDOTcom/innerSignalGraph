@@ -52,7 +52,7 @@
     </section>
     <nav class="tabs" aria-label="Inner Signal modes">
       <button class="tab active" data-tab="therapy" type="button">Therapy dialogue</button>
-      <button id="runner-people-tab" class="tab" data-tab="runner-people" type="button" hidden>People</button>
+      <button id="runner-people-tab" class="secondary" type="button" aria-expanded="false" aria-controls="runner-people" hidden>People</button>
       <button class="tab" data-tab="hypnosis" type="button">Structured hypnosis</button>
       <button class="tab" data-tab="guides" type="button">Guide Packet</button>
       <button class="tab" data-tab="supervisor" type="button">Supervisor drafts</button>
@@ -77,6 +77,28 @@
           <button id="runner-delete-case" class="danger" type="button" hidden>Delete this case</button>
         </div>
       </div>
+      <section id="runner-people" class="runner-people-panel" aria-labelledby="runner-people-heading" hidden>
+        <div class="panel-heading">
+          <h2 id="runner-people-heading">People</h2>
+          <button id="runner-people-refresh" class="secondary" type="button">Refresh</button>
+        </div>
+        <ul id="runner-people-list" class="runner-people-list"></ul>
+        <section id="runner-consent-form" class="runner-consent-form" aria-labelledby="runner-consent-heading" hidden>
+          <h3 id="runner-consent-heading" tabindex="-1"></h3>
+          <p id="runner-consent-words"></p>
+          <p id="runner-consent-effect"></p>
+          <div class="actions">
+            <button id="runner-consent-record" type="button"></button>
+            <button id="runner-consent-cancel" class="secondary" type="button">Cancel</button>
+          </div>
+        </section>
+        <form id="runner-add-client" class="runner-add-client">
+          <label for="runner-add-client-label">Client label (initials or a code word)</label>
+          <input id="runner-add-client-label" type="text" autocomplete="off" spellcheck="false" required disabled>
+          <button id="runner-add-client-button" type="submit" disabled>Add client</button>
+        </form>
+        <p id="runner-people-status" class="small" role="status"></p>
+      </section>
       <section id="runner-log-panel" class="runner-log-panel" aria-label="Run log" hidden></section>
       <section id="runner-details-panel" class="runner-details-panel" aria-label="Turn details" tabindex="-1" hidden></section>
       <p id="runner-trial-banner" class="runner-trial-banner" hidden>Runner trial</p>
@@ -118,29 +140,6 @@
         </div>
         <p id="runner-emergency-line" class="runner-emergency-line" role="note" hidden></p>
       </form>
-    </section>
-
-    <section id="runner-people" class="panel" aria-labelledby="runner-people-heading" hidden>
-      <div class="panel-heading">
-        <h2 id="runner-people-heading">People</h2>
-        <button id="runner-people-refresh" class="secondary" type="button">Refresh</button>
-      </div>
-      <ul id="runner-people-list" class="runner-people-list"></ul>
-      <section id="runner-consent-form" class="runner-consent-form" aria-labelledby="runner-consent-heading" hidden>
-        <h3 id="runner-consent-heading" tabindex="-1"></h3>
-        <p id="runner-consent-words"></p>
-        <p id="runner-consent-effect"></p>
-        <div class="actions">
-          <button id="runner-consent-record" type="button"></button>
-          <button id="runner-consent-cancel" class="secondary" type="button">Cancel</button>
-        </div>
-      </section>
-      <form id="runner-add-client" class="runner-add-client">
-        <label for="runner-add-client-label">Client label (initials or a code word)</label>
-        <input id="runner-add-client-label" type="text" autocomplete="off" spellcheck="false" required disabled>
-        <button id="runner-add-client-button" type="submit" disabled>Add client</button>
-      </form>
-      <p id="runner-people-status" class="small" role="status"></p>
     </section>
 
     <section id="hypnosis" class="panel" aria-labelledby="hypnosis-heading" hidden>

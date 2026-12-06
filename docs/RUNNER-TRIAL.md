@@ -109,13 +109,16 @@ are never opened or changed.
 Open **People** to see **You** and each client's number, label, journal consent and Journal-tab consent. Add a client by entering
 their label and choosing **Add client**. Choose **Restart** to make the new client selectable in a conversation. People keeps its own
 list. Opening it, adding a client, changing a consent or encountering a folder lock leaves the current conversation as it was.
-People changes no reply code.
+People changes no reply code. Its list reads both files without taking the trial folder lock.
+
+`clients.json` keeps the same version 1 format as main so a rollback or an already running server can still read it. The journal
+consent itself remains in `clients.json`. The wording version and Journal-tab consent are kept separately in `consents.json`.
 
 To record consent, choose **Record**, read the exact words shown to the client, and record their answer only if they agree. A
 standing journal consent recorded in the earlier words offers **Ask again in the new words**. Record the Journal-tab consent
-only while the journal consent stands. Confirming takes effect at the next start. Choose **Withdraw** to record a withdrawal of
-either consent at once. The two records are kept separately. The current journal gate handles a journal withdrawal just as it does
-when the command records one.
+only while the journal consent stands. If the journal consent stood at the last start, confirming it again can take effect at once.
+Otherwise it takes effect at the next start. Choose **Withdraw** to record a withdrawal of either consent at once. The current
+journal gate handles a journal withdrawal just as it does when the command records one.
 
 ```bash
 node scripts/runner-trial-start.mjs --add-client
