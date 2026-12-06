@@ -1233,7 +1233,9 @@ test("Add journal refuses an earlier epoch before reading a request body", async
   assert.equal(reads, 0, "a stale upload leaves the request body unread");
   assert.equal(stale.status, 409);
   assert.deepEqual(await stale.json(), { code: "RUNNER_CASE_EPOCH_CHANGED", error: "This conversation changed: reload." });
-  assert.equal((await upload(trial.base, caseId, "text", inventedText)).status, 200, "the confirmed epoch can preview");
+  const valid = await upload(trial.base, caseId, "text", inventedText);
+  assert.equal(valid.status, 200, "the confirmed epoch can preview");
+  assert.equal(valid.headers.get("x-runner-epoch"), (await fromPeople()).epoch);
 });
 
 test("preview slot and HTTP response publication hold the withdrawal lock", async (t) => {

@@ -1474,7 +1474,7 @@ test("once the vault has deleted a client's case, Delete is done: what can't be 
   await assert.rejects(alone.copier(alone.prepared.caseId).loadPrivateRuntimeCase(alone.prepared.caseId, { bearerToken: "synthetic" }), { code: "PRIVATE_CASE_NOT_FOUND" });
   assert.equal(Object.hasOwn(await deleting(alone)(alone.prepared.caseId), "cleanup_left"), false);
 
-  // A vault that doesn't delete is told as it is. The admitted client's deletion fence still advances, and the lock is released.
+  // A vault that doesn't delete is told as it is. Admission advances the case's epoch, including for the owner.
   // The vault's error also names a lock that could not be released. A fresh vault read, or that read's failure, decides whether the case is known gone.
   const refusing = (error, change = {}) => deleting(trial, (source) => ({ ...source, ...change, deletePrivateCase: async () => { throw error; } }));
   const generationFile = "case-deletion-generations.json";
@@ -1493,7 +1493,7 @@ test("once the vault has deleted a client's case, Delete is done: what can't be 
     }
     assert.deepEqual(after.files, before.files, reason);
   };
-  const untouchedBy = async (using, code, caseId = clientOne, advance = caseId === clientOne) => {
+  const untouchedBy = async (using, code, caseId = clientOne, advance = true) => {
     const before = await snapshot();
     await assert.rejects(using(caseId), (error) => error.code === code && !Object.hasOwn(error, "folderLockLeft"));
     await assertUntouched(before, caseId, advance, code);

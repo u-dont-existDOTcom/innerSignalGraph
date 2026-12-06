@@ -290,7 +290,6 @@ const RUNNER_STATUS = Object.freeze({
   RUNNER_CLIENT_LABEL_TAKEN: 409,
   RUNNER_CONSENT_WORDS_OUTDATED: 409,
   RUNNER_CONSENT_CHANGED: 409,
-  RUNNER_CASE_EPOCH_CHANGED: 409,
   RUNNER_TAB_CONSENT_NEEDS_JOURNAL: 409,
   JOURNAL_GATE_CLOSED: 409
 });
@@ -845,10 +844,13 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           res.once("close", disconnect);
           res.once("error", disconnect);
           if (res.destroyed) disconnect();
-          const publish = (data) => {
+          const publish = (data, epoch) => {
             result = data;
             if (res.destroyed || res.writableEnded || request.signal.aborted) return disconnect();
-            try { send(res, 200, data); }
+            try {
+              if (epoch) res.setHeader("x-runner-epoch", epoch);
+              send(res, 200, data);
+            }
             catch { disconnect(); res.destroy(); }
             if (res.writableFinished) cleanup();
           };
@@ -869,8 +871,11 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
         }
         const caseId = readCaseId(input.caseId);
         if (url.pathname === JOURNAL_PREVIEW_STATUS_ROUTE) {
-          await steps.previewStatus({ caseId, previewId: input.previewId },
-            (status) => send(res, 200, status));
+          await steps.previewStatus({ caseId, previewId: input.previewId }, async (status) => {
+            const epoch = (await automaticPrivateTherapy.caseEpoch?.(caseId))?.epoch;
+            if (epoch) res.setHeader("x-runner-epoch", epoch);
+            return send(res, 200, status);
+          });
           return;
         }
         if (url.pathname === "/v1/runner/journal/cancel") {

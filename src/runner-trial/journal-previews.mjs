@@ -208,13 +208,13 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
     }
   }
 
-  async function publishSealedOutcome(consent, result, publish) {
+  async function publishSealedOutcome(consent, result, publish, publishCurrent) {
     let sent = false;
     if (result.warning !== "lock_left") {
       try {
-        await consent.commitNamedResult(() => {
+        await consent.commitNamedResult(async () => {
+          await publishCurrent(result);
           sent = true;
-          publish(result);
         }, { signal: AbortSignal.timeout(1_500) });
       } catch { /* An unverifiable count disclosure falls back to a fixed acknowledgment. */ }
     }
@@ -235,6 +235,11 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
     const slot = { controller, preview: null, expires: 0, timer: null };
     let admitted = false;
     const guard = () => { check(ticket); uploadSignal.throwIfAborted(); };
+    const publishCurrent = async (data) => {
+      const current = requireEpoch ? await journalAccess.caseEpoch(caseId) : null;
+      if (kind !== "sealed") guard();
+      return publish(data, current?.epoch);
+    };
     if (uploadId !== undefined) requests.set(uploadId, { caseId, controller });
     try {
       const result = await track(ticket, async () => {
@@ -285,7 +290,7 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
             await rereadConsent();
             return await runCopy(async () => {
               const result = await importSealed(ticket, consent, bytes, guard, uploadSignal);
-              return publishSealedOutcome(consent, result, publish);
+              return publishSealedOutcome(consent, result, publish, publishCurrent);
             });
           } catch (failure) {
             if (failure?.code === "RUNNER_CLOSING" || Object.hasOwn(JOURNAL_UPLOAD_STATUS, failure?.code) || /^RUNNER_(FOLDER|JOURNAL_CASE)_/u.test(failure?.code ?? "")) throw failure;
@@ -346,7 +351,7 @@ export function createJournalPreviews({ trialDir, granted, admit, track, inQueue
           slot.expires = now() + JOURNAL_PREVIEW_TTL_MS;
           slot.timer = expireAfterDelay(caseId, slot);
           const result = { previewId, ...inventory.summary };
-          publish(result);
+          await publishCurrent(result);
           return result;
         }));
       }, { kind: "preview", stop: () => controller.abort() });
