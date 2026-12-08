@@ -267,7 +267,7 @@ test("damaged People records refuse only tab changes and leave all main operatio
       for (const action of ["withdraw", "confirm"]) {
         const said = await terminal(s, ["--journal-consent", action], "1");
         assert.match(said, /Recorded: client 1/u);
-        if (action === "confirm") assert.match(said, /Saving the version of the words it was given in may not have finished, so the People list on the runner's page may show it in the earlier words\./u);
+        if (action === "confirm") assert.match(said, /Saving the version of the words it was given in may not have finished, so the People list on the runner's page may show it in the earlier words or say its words version is unknown\./u);
         const { clients } = validateRunnerClients(await readJson(clientFile(s)));
         assert.deepEqual(Object.keys(clients[0].journal.consent).sort(), ["confirmed_at", "withdrawn_at"]);
         assert.equal(clients[0].journal.consent.withdrawn_at === null, action === "confirm");
@@ -1078,10 +1078,23 @@ test("the terminal reports a new confirmation and the current state when the wor
     };
   ` });
   assert.match(said, /Recorded: client 1's journal consent\./u);
-  assert.match(said, /Saving the version of the words it was given in may not have finished, so the People list on the runner's page may show it in the earlier words\./u);
+  assert.match(said, /Saving the version of the words it was given in may not have finished, so the People list on the runner's page may show it in the earlier words or say its words version is unknown\./u);
   assert.match(said, /Client 1 now has journal consent confirmed\./u);
   assert.equal((await peopleClient(s)).journalConsent, "confirmed");
   await assert.rejects(fs.stat(consentFile(s)), { code: "ENOENT" });
+});
+
+test("the terminal's new confirmation warning accounts for unreadable People consent records", async (t) => {
+  const s = await runnerPeopleServer(t, { labels: ["Client"] });
+  await fs.mkdir(peopleDir(s), { mode: 0o700 });
+  await fs.writeFile(consentFile(s), "{", { mode: 0o600 });
+  const said = await terminal(s, ["--journal-consent", "confirm"], "1");
+  assert.match(said, /Recorded: client 1's journal consent\./u);
+  assert.match(said, /the People list on the runner's page may show it in the earlier words or say its words version is unknown\./u);
+  const current = await peopleClient(s);
+  assert.equal(current.journalConsent, "confirmed");
+  assert.equal(current.journalConsentWords, null);
+  assert.equal(await fs.readFile(consentFile(s), "utf8"), "{");
 });
 
 test("People messages describe the request and the list shows the stored state after a words save fails", { timeout: 25000 }, async (t) => {
