@@ -113,8 +113,13 @@ function documentText(xml) {
         if (para?.word && para.local === "p") para.joinNext = true;
       }
     }
-    const skip = parent?.skip || (word && OMITTED.has(local)) || (uri === COMPATIBILITY && local === "Fallback");
+    const compatibility = uri === COMPATIBILITY;
+    const choice = compatibility && local === "Choice" && parent?.alternateContent;
+    const skipChoice = choice && parent.choiceSeen;
+    if (choice) parent.choiceSeen = true;
+    const skip = parent?.skip || (word && OMITTED.has(local)) || (compatibility && local === "Fallback") || skipChoice;
     const frame = { name, local, word, inBody, inText: inBody && word && local === "t", skip: !inBody && stack.length > 0 || skip,
+      alternateContent: compatibility && local === "AlternateContent",
       namespace: (key) => namespaces.get(key) ?? parent?.namespace(key) };
     if (word && (local === "tr" || local === "tc")) {
       frame.partStart = parts.length;

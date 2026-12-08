@@ -4,8 +4,9 @@ import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
-import { crc32, createStoredZip } from "../src/core/zip.mjs";
+import { crc32, createStoredZip, readZipEntries } from "../src/core/zip.mjs";
 import { parseSourceFile, sourceFormatForPath, sourceParserCapabilities } from "../src/journal-import/parsers/index.mjs";
+import { splitQuoteUnits } from "../src/journal-import/quote-index.mjs";
 
 const main = "word/document.xml";
 const word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -28,6 +29,19 @@ function deflatedDocument(xml, advertisedSize = Buffer.byteLength(xml)) {
   archive.writeUInt32LE(advertisedSize, 22);
   archive.writeUInt32LE(advertisedSize, central + 24);
   return archive;
+}
+
+function documentWithDataDescriptor(xml) {
+  const archive = zip(xml);
+  const central = archive.readUInt32LE(archive.length - 6);
+  const descriptor = Buffer.alloc(16);
+  descriptor.writeUInt32LE(0x08074b50, 0);
+  archive.copy(descriptor, 4, 14, 26);
+  archive.fill(0, 14, 26);
+  archive.writeUInt16LE(archive.readUInt16LE(6) | 0x0008, 6);
+  archive.writeUInt16LE(archive.readUInt16LE(central + 8) | 0x0008, central + 8);
+  archive.writeUInt32LE(central + descriptor.length, archive.length - 6);
+  return Buffer.concat([archive.subarray(0, central), descriptor, archive.subarray(central)]);
 }
 
 test("the permission-restricted Word parser returns only the body text in reading order", async () => {
@@ -76,6 +90,26 @@ test("Word preview opens only word/document.xml", async () => {
   });
 });
 
+test("Word reads only the first choice in each alternate rendering", async () => {
+  const alternate = (first, second) => `
+    <mc:AlternateContent>
+      <mc:Choice Requires="w">${first}</mc:Choice>
+      <mc:Choice Requires="w">${second}</mc:Choice>
+      <mc:Fallback>${paragraph("Fallback text")}</mc:Fallback>
+    </mc:AlternateContent>`;
+  const firstDay = paragraph("Date: 4 April 2020");
+  const nextDay = paragraph("Date: 5 April 2020");
+  const xml = document(alternate(
+    firstDay + paragraph("A single rendering") + alternate(nextDay, nextDay + paragraph("Nested duplicate")),
+    firstDay + paragraph("Alternate duplicate")
+  ));
+  const result = await parse(zip(xml));
+  const representation = result.representations[0];
+  assert.equal(representation.text, "Date: 4 April 2020\n\nA single rendering\n\nDate: 5 April 2020");
+  const units = splitQuoteUnits({ representationId: representation.representation_id, text: representation.text });
+  assert.equal(units.filter((unit) => unit.entry_line).length, 2);
+});
+
 test("Word preview refuses document type and entity declarations in the real child", async () => {
   const xml = document(paragraph("Journal body"));
   await assert.rejects(parse(zip(`<!DOCTYPE w:document>${xml}`)), { code: "DOCX_XML_DECLARATION" });
@@ -97,6 +131,24 @@ test("Word preview bounds the advertised entry size and stops inflation at the c
   assert.equal(result.representations[0].text, "Journal body");
   await assert.rejects(parse(deflatedDocument(xml, 32 * 1024 * 1024 + 1)), { code: "DOCX_INVALID" });
   await assert.rejects(parse(deflatedDocument(xml, 1)), { code: "DOCX_ENTRY_TOO_LARGE" });
+});
+
+test("Word preview checks local ZIP CRC, sizes and descriptor flag against the directory", async () => {
+  const xml = document(paragraph("Journal body"));
+  for (const offset of [14, 18, 22]) {
+    const archive = zip(xml);
+    archive.writeUInt32LE(archive.readUInt32LE(offset) === 0 ? 1 : 0, offset);
+    await assert.rejects(parse(archive), { code: "DOCX_INVALID" });
+    assert.equal(readZipEntries(archive).get(main).toString(), xml);
+  }
+
+  const archive = documentWithDataDescriptor(xml);
+  const result = await parse(archive);
+  assert.equal(result.representations[0].text, "Journal body");
+  const central = archive.readUInt32LE(archive.length - 6);
+  archive.writeUInt16LE(archive.readUInt16LE(central + 8) & ~0x0008, central + 8);
+  await assert.rejects(parse(archive), { code: "DOCX_INVALID" });
+  assert.equal(readZipEntries(archive).get(main).toString(), xml);
 });
 
 test("Word preview keeps the ordinary file import formats and is available only for bytes", async () => {

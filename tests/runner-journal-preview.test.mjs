@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import childProcesses from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs/promises";
 import http from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import test from "node:test";
-import { setImmediate } from "node:timers/promises";
 import { format } from "node:util";
-import { queryObjects } from "node:v8";
 import workerThreads from "node:worker_threads";
 import { createStoredZip } from "../src/core/zip.mjs";
 import { MockProvider } from "../src/providers/mock.mjs";
 import { readRunnerClients, writeRunnerClients } from "../src/runner-trial/clients.mjs";
+import { createRunnerPeopleWrites } from "../src/runner-trial/people.mjs";
 import { createEncryptedPrivateCaseStore } from "../src/storage/private-case-store.mjs";
 import { runnerPeopleServer } from "./helpers/runner-people-server.mjs";
 
@@ -82,13 +83,14 @@ function assertResponse(response, status, code) {
   assert.ok(!response.raw.includes(MARKER));
 }
 
-function observePreviewWorkers(t, onStart = () => {}) {
+function observePreviewWorkers(t, onStart = () => {}, changeOptions = null) {
   const { Worker } = workerThreads;
   let calls = 0;
   workerThreads.Worker = class extends Worker {
     constructor(url, options) {
       assert.match(String(url), /\/journal-preview-counts\.mjs$/u);
-      super(url, options);
+      if (changeOptions) super("setInterval(() => {}, 1000);", changeOptions(options));
+      else super(url, options);
       calls += 1;
       onStart(this, options.workerData);
     }
@@ -99,6 +101,49 @@ function observePreviewWorkers(t, onStart = () => {}) {
     syncBuiltinESMExports();
   });
   return { callCount: () => calls };
+}
+
+function observeParserForks(t, onStart = () => {}, changeOptions = (options) => options) {
+  const { fork } = childProcesses;
+  let calls = 0;
+  childProcesses.fork = (script, args, options) => {
+    if (!String(script).endsWith("/journal-import/parsers/parser-child.mjs")) return fork(script, args, options);
+    calls += 1;
+    const child = fork(script, args, changeOptions(options, calls));
+    onStart(child, calls);
+    return child;
+  };
+  syncBuiltinESMExports();
+  t.after(() => {
+    childProcesses.fork = fork;
+    syncBuiltinESMExports();
+  });
+  return { callCount: () => calls };
+}
+
+function stalledPreviewParser(t, { reply = false } = {}) {
+  const started = Promise.withResolvers();
+  const script = String.raw`
+    process.on("message", ({ inputBytes }) => {
+      if (!inputBytes.byteLength) process.exit(3);
+      ${reply ? 'process.send({ ok: false, error: { code: "PARSER_FAILED" } });' : ""}
+      process.stdout.write("parsing\n");
+      setInterval(() => {}, 1000);
+    });
+  `;
+  observeParserForks(t, (child, count) => {
+    if (count !== 1) return;
+    t.after(() => child.kill("SIGKILL"));
+    const exit = once(child, "exit");
+    const parsing = once(child.stdout, "data");
+    const replied = reply ? once(child, "message") : Promise.resolve();
+    void Promise.all([parsing, replied]).then(() => started.resolve({ child, exit }));
+  }, (options, count) => count === 1 ? {
+    ...options, execArgv: ["--eval", script], stdio: ["ignore", "pipe", "ignore", "ipc"]
+  } : options);
+  return (preview) => Promise.race([
+    started.promise, preview.then((response) => assert.fail(`The parser did not stall: ${response.raw}`))
+  ]);
 }
 
 function pausePreviewWorker(t) {
@@ -134,7 +179,7 @@ const reading = (body) => ({
 });
 
 const shortEstimate = Object.freeze({
-  readingPages: 1, unreadablePages: 0, readingCalls: 2, readingSecondsMin: 60, readingSecondsMax: 180, coldTestPossible: false
+  readingPages: 1, unreadablePages: 0, readingCalls: 2, readingSecondsMin: 30, readingSecondsMax: 90, coldTestPossible: false
 });
 
 function streamObject(content, dictionary = "") {
@@ -142,21 +187,16 @@ function streamObject(content, dictionary = "") {
   return Buffer.concat([Buffer.from(`<< ${dictionary} /Length ${bytes.length} >>\nstream\n`), bytes, Buffer.from("\nendstream")]);
 }
 
-function inventedPdf() {
+function pdfWithPageStreams(streams) {
   const page = (contents) => `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]
     /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 4 0 R >> >> /Contents ${contents} 0 R >>`;
-  const image = "q 40 0 0 40 72 500 cm /Im1 Do Q";
-  const lines = (day, body, top = 700) => `BT /F1 12 Tf 72 ${top} Td (Date: ${day} March 2019) Tj 0 -30 Td (${body}) Tj ET`;
+  const kids = streams.map((_, index) => `${5 + index * 2} 0 R`).join(" ");
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Kids [5 0 R 7 0 R 9 0 R 11 0 R 13 0 R] /Count 5 >>",
+    `<< /Type /Pages /Kids [${kids}] /Count ${streams.length} >>`,
     "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     streamObject([255, 0, 0], "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8"),
-    page(6), streamObject(lines(3, "First invented note.")),
-    page(8), streamObject(""),
-    page(10), streamObject(`${image}\n${lines(4, "The illustrated entry.")}`),
-    page(12), streamObject(`${lines(5, "Lower invented lines.", 140)}\nBT /F1 12 Tf 72 690 Td (Higher line read later.) Tj ET`),
-    page(14), streamObject(image)
+    ...streams.flatMap((stream, index) => [page(6 + index * 2), streamObject(stream)])
   ];
   const chunks = [Buffer.from("%PDF-1.7\n")];
   let offset = chunks[0].length;
@@ -169,6 +209,15 @@ function inventedPdf() {
   }
   xref.push("trailer", `<< /Size ${objects.length + 1} /Root 1 0 R >>`, "startxref", String(offset), "%%EOF", "");
   return Buffer.concat([...chunks, Buffer.from(xref.join("\n"))]);
+}
+
+function inventedPdf() {
+  const image = "q 40 0 0 40 72 500 cm /Im1 Do Q";
+  const lines = (day, body, top = 700) => `BT /F1 12 Tf 72 ${top} Td (Date: ${day} March 2019) Tj 0 -30 Td (${body}) Tj ET`;
+  return pdfWithPageStreams([
+    lines(3, "First invented note."), "", `${image}\n${lines(4, "The illustrated entry.")}`,
+    `${lines(5, "Lower invented lines.", 140)}\nBT /F1 12 Tf 72 690 Td (Higher line read later.) Tj ET`, image
+  ]);
 }
 
 function inventedWord() {
@@ -212,6 +261,34 @@ test("journal preview counts Text and both Markdown kinds using the quote index'
   }
 });
 
+test("journal preview counts writing beside a date or under a date-only heading", async (t) => {
+  const server = await runnerPeopleServer(t, { labels: ["Invented client"] });
+  const caseId = await setConsent(server, "confirm");
+  for (const [text, passages, writingDays] of [
+    ["3 March 2019 — I walked home.", 1, 1],
+    ["## 3 March 2019\n\nI walked home.", 2, 1],
+    ["## 3 March 2019", 1, 0],
+    ["2019-03-03T21:40:00+00:00", 1, 0]
+  ]) {
+    const response = await postPreview(server, caseId, "md", text);
+    assertResponse(response, 200);
+    assert.deepEqual(entries(response.body), {
+      entries: 1, passages, undatedEntries: 0, firstDate: "2019-03-03", lastDate: "2019-03-03",
+      writingDays, ambiguousDates: 0, numericDateOrder: "month-first"
+    }, text);
+  }
+});
+
+test("yearless date headings keep their clock separate from writing and recognize a required final dot", async (t) => {
+  const server = await runnerPeopleServer(t, { labels: ["Invented client"] });
+  const caseId = await setConsent(server, "confirm");
+  const journal = "2019\n\n3 March, 9:40 pm\n\n4 March, 21h30 — Waited.\n\n3.10. — Continued.";
+  const response = await postPreview(server, caseId, "txt", journal);
+  assertResponse(response, 200);
+  assert.equal(response.body.entries, 4);
+  assert.equal(response.body.writingDays, 2);
+});
+
 test("journal preview counts blank, illustrated and reading-order PDF pages and their union for the estimate", async (t) => {
   const server = await runnerPeopleServer(t, { labels: ["Invented client"] });
   const caseId = await setConsent(server, "confirm");
@@ -227,7 +304,20 @@ test("journal preview counts blank, illustrated and reading-order PDF pages and 
     writingDays: 3, ambiguousDates: 0, numericDateOrder: "month-first"
   });
   assert.deepEqual(reading(response.body), {
-    readingPages: 5, unreadablePages: 3, readingCalls: 3, readingSecondsMin: 90, readingSecondsMax: 270, coldTestPossible: false
+    readingPages: 5, unreadablePages: 3, readingCalls: 3, readingSecondsMin: 60, readingSecondsMax: 180, coldTestPossible: false
+  });
+});
+
+test("journal preview counts a text-only PDF page past 60,000 characters as unreadable", async (t) => {
+  const server = await runnerPeopleServer(t, { labels: ["Invented client"] });
+  const caseId = await setConsent(server, "confirm");
+  const streams = [60_000, 60_001].map((length) => `BT /F1 .01 Tf 72 700 Td (${"x".repeat(length)}) Tj ET`);
+  const response = await postPreview(server, caseId, "pdf", pdfWithPageStreams(streams));
+  assertResponse(response, 200);
+  assert.equal(response.body.pdfPagesWithoutText, 0);
+  assert.equal(response.body.pdfPagesWithPictures, 0);
+  assert.deepEqual(reading(response.body), {
+    readingPages: 2, unreadablePages: 1, readingCalls: 2, readingSecondsMin: 30, readingSecondsMax: 90, coldTestPossible: true
   });
 });
 
@@ -266,14 +356,14 @@ test("journal preview pins the 24-passage threshold, both reading-page caps, and
   assertResponse(long, 200);
   assert.equal(long.body.passages, 52);
   assert.deepEqual(reading(long.body), {
-    readingPages: 13, unreadablePages: 0, readingCalls: 15, readingSecondsMin: 450, readingSecondsMax: 1350, coldTestPossible: true
+    readingPages: 13, unreadablePages: 0, readingCalls: 15, readingSecondsMin: 390, readingSecondsMax: 1170, coldTestPossible: true
   });
 });
 
 test("journal preview refuses the wrong kind or bytes before it starts its parser", async (t) => {
   const server = await runnerPeopleServer(t, { labels: ["Invented client"] });
   const caseId = await setConsent(server, "confirm");
-  const workers = observePreviewWorkers(t);
+  const parsers = observeParserForks(t);
   await refuseBeforeBody(server, previewHeaders(server, caseId, MARKER), 400, "RUNNER_JOURNAL_PREVIEW_KIND");
   for (const [kind, bytes] of [
     ["pdf", Buffer.from(MARKER)], ["docx", Buffer.from(MARKER)], ["txt", Buffer.from(`%PDF-${MARKER}`)],
@@ -281,13 +371,29 @@ test("journal preview refuses the wrong kind or bytes before it starts its parse
   ]) {
     assertResponse(await postPreview(server, caseId, kind, bytes), 400, "RUNNER_JOURNAL_PREVIEW_KIND");
   }
-  assert.equal(workers.callCount(), 0);
+  assert.equal(parsers.callCount(), 0);
+});
+
+test("wrong file signatures are refused before a stalled body finishes", async (t) => {
+  const server = await runnerPeopleServer(t, { labels: ["Invented client"] });
+  const caseId = await setConsent(server, "confirm");
+  const parsers = observeParserForks(t);
+  for (const [kind, chunks] of [
+    ["pdf", ["X"]], ["docx", ["P", "DF"]], ["md", ["%P", "DF-"]], ["txt", [Buffer.from([0x50, 0x4b]), Buffer.from([0x03, 0x04])]]
+  ]) {
+    const pending = beginPreview(server, { ...previewHeaders(server, caseId, kind), "transfer-encoding": "chunked" });
+    try {
+      for (const chunk of chunks) pending.request.write(chunk);
+      assertResponse(await pending.result, 400, "RUNNER_JOURNAL_PREVIEW_KIND");
+    } finally { pending.request.destroy(); }
+  }
+  assert.equal(parsers.callCount(), 0);
 });
 
 test("journal preview checks trial and owner-channel access, the exact content type, and the current client consent before reading", async (t) => {
   const server = await runnerPeopleServer(t, { labels: ["Invented client"] });
   const { caseId } = await currentClient(server);
-  const workers = observePreviewWorkers(t);
+  const parsers = observeParserForks(t);
   const headers = previewHeaders(server, caseId);
   const denied = (changes, status, code) => refuseBeforeBody(server, { ...headers, ...changes }, status, code);
   await denied({ origin: "http://127.0.0.1:1" }, 403, "SUPERVISOR_ORIGIN_REFUSED");
@@ -317,13 +423,13 @@ test("journal preview checks trial and owner-channel access, the exact content t
 
   const disabled = await runnerPeopleServer(t, { enabled: false });
   await refuseBeforeBody(disabled, previewHeaders(disabled, caseId), 404);
-  assert.equal(workers.callCount(), 0);
+  assert.equal(parsers.callCount(), 0);
 });
 
 test("journal preview refuses an oversized length up front and a chunked body before its end", { timeout: 20_000 }, async (t) => {
   const server = await runnerPeopleServer(t, { labels: ["Invented client"] });
   const caseId = await setConsent(server, "confirm");
-  const workers = observePreviewWorkers(t);
+  const parsers = observeParserForks(t);
   const headers = previewHeaders(server, caseId);
   const oversized = beginPreview(server, { ...headers, "content-length": 64 * MIB + 1 });
   oversized.request.flushHeaders();
@@ -342,7 +448,7 @@ test("journal preview refuses an oversized length up front and a chunked body be
     chunked.request.write("x");
     assertResponse(await chunked.result, 413, "RUNNER_BODY_TOO_LARGE");
   } finally { chunked.request.destroy(); }
-  assert.equal(workers.callCount(), 0);
+  assert.equal(parsers.callCount(), 0);
 });
 
 test("journal preview admits one request across listeners and releases the slot after its answer", { timeout: 12_000 }, async (t) => {
@@ -364,29 +470,103 @@ test("journal preview admits one request across listeners and releases the slot 
   assert.equal(workers.callCount(), 2);
 });
 
-test("journal preview leaves Restart and Stop free and then refuses admission with the People closing words", { timeout: 18_000 }, async (t) => {
-  const scenarios = [
-    ["restart", "The runner is restarting: send it again once the page is back."],
-    ["stop", "The runner is stopping."]
-  ];
-  for (const [action, error] of scenarios) {
-    await t.test(action, async (t) => {
+test("a parser reply cannot release the slot or start a counting thread until its child exits", async (t) => {
+  const server = await runnerPeopleServer(t, { labels: ["Invented client"] });
+  const caseId = await setConsent(server, "confirm");
+  const waitForParser = stalledPreviewParser(t, { reply: true });
+  const workers = observePreviewWorkers(t);
+  const first = postPreview(server, caseId, "txt", MARKER);
+  const { child, exit } = await waitForParser(first);
+  try {
+    assert.equal(workers.callCount(), 0);
+    await refuseBeforeBody(server, previewHeaders(server, caseId), 409, "RUNNER_JOURNAL_PREVIEW_BUSY");
+    assert.equal(child.exitCode, null);
+    assert.equal(child.signalCode, null);
+  } finally { child.kill("SIGKILL"); }
+  assert.deepEqual(await exit, [null, "SIGKILL"]);
+  assertResponse(await first, 400, "RUNNER_JOURNAL_PREVIEW_PARSE");
+  assertResponse(await postPreview(server, caseId, "txt", MARKER), 200);
+  assert.equal(workers.callCount(), 1);
+});
+
+test("an abnormal counting-worker exit still waits for parser teardown and releases the slot", async (t) => {
+  const server = await runnerPeopleServer(t, { labels: ["Invented client"] });
+  const caseId = await setConsent(server, "confirm");
+  let parsedChild;
+  observeParserForks(t, (child) => { parsedChild = child; });
+  let workerCount = 0;
+  const workers = observePreviewWorkers(t, (worker) => {
+    assert.equal(parsedChild.exitCode, 0, "the parser child must have exited before counting starts");
+    if (++workerCount === 1) void worker.terminate();
+  });
+  assertResponse(await postPreview(server, caseId, "txt", MARKER), 400, "RUNNER_JOURNAL_PREVIEW_PARSE");
+  assertResponse(await postPreview(server, caseId, "txt", MARKER), 200);
+  assert.equal(workers.callCount(), 2);
+});
+
+test("runner closing cancels an admitted preview and lets the real loopback listeners close", { timeout: 25_000 }, async (t) => {
+  for (const phase of ["stalled upload", "stalled parse", "stalled count"]) {
+    await t.test(phase, { timeout: 8_000 }, async (t) => {
+      const peopleWrites = createRunnerPeopleWrites();
       const asked = [];
-      const server = await runnerPeopleServer(t, { labels: ["Invented client"], launcher: { ask: async (name) => { asked.push(name); } } });
+      let listenersClosed;
+      const server = await runnerPeopleServer(t, {
+        labels: ["Invented client"], loopback: true, runnerPeopleWrites: peopleWrites,
+        // Match the CLI path on Stop, and exercise the actual runner control gate on Restart.
+        launcher: { ask: async (action) => { asked.push(action); listenersClosed = server.closeListeners(); } }
+      });
       const caseId = await setConsent(server, "confirm");
-      const { workers, waitUntilWorking, resume } = pausePreviewWorker(t);
-      const first = postPreview(server, caseId, "txt", MARKER);
+      let first;
+      let parsing;
+      let request;
+      let countExited;
+      const countStarted = Promise.withResolvers();
+      if (phase === "stalled upload") {
+        const pending = beginPreview(server, { ...previewHeaders(server, caseId), "transfer-encoding": "chunked" });
+        request = pending.request;
+        first = pending.result;
+        request.write("3 March 2019");
+        // Wait until the incomplete request has acquired the slot.
+        let occupied = false;
+        for (let attempt = 0; attempt < 10 && !occupied; attempt += 1) {
+          const peer = await postPreview(server, caseId, "txt", "A second invented journal.");
+          occupied = peer.status === 409;
+        }
+        assert.ok(occupied, "The unfinished upload acquired the preview slot.");
+      } else if (phase === "stalled parse") {
+        const waitForParser = stalledPreviewParser(t);
+        first = postPreview(server, caseId, "txt", MARKER);
+        parsing = await waitForParser(first);
+      } else {
+        observePreviewWorkers(t, (worker) => {
+          countExited = once(worker, "exit");
+          worker.once("online", countStarted.resolve);
+        }, (options) => ({ ...options, eval: true }));
+        first = postPreview(server, caseId, "txt", MARKER);
+        await Promise.race([countStarted.promise, first.then(() => assert.fail("The count must be active."))]);
+      }
       try {
-        await waitUntilWorking(first);
-        const response = await server.request(`/v1/runner/${action}`, { confirmed: true });
-        assert.equal(response.status, 202, await response.text());
-        assert.deepEqual(asked, [action]);
-        assert.deepEqual(await refuseBeforeBody(server, previewHeaders(server, caseId), 503, "RUNNER_CLOSING"), {
-          code: "RUNNER_CLOSING", error
-        });
-        assert.equal(workers.callCount(), 1);
-      } finally { resume(); }
-      assertResponse(await first, 200);
+        if (phase === "stalled upload") {
+          peopleWrites.stop();
+          listenersClosed = server.closeListeners();
+        } else {
+          const control = await server.request("/v1/runner/restart", { confirmed: true });
+          assert.equal(control.status, 202);
+          await control.text();
+          assert.deepEqual(asked, ["restart"]);
+        }
+        const response = await first;
+        assertResponse(response, 503, "RUNNER_CLOSING");
+        assert.equal(response.body.error, phase === "stalled upload"
+          ? "The runner is stopping."
+          : "The runner is restarting: send it again once the page is back.");
+        if (parsing) {
+          assert.equal(parsing.child.signalCode, "SIGKILL");
+          assert.deepEqual(await parsing.exit, [null, "SIGKILL"]);
+        }
+        if (countExited) assert.deepEqual(await countExited, [1]);
+        await listenersClosed;
+      } finally { request?.destroy(); }
     });
   }
 });
@@ -457,31 +637,56 @@ test("journal preview answers with only counts and dates, leaks no marked conten
   assert.equal(provider.mock.callCount(), 0);
 });
 
-test("the journal preview module releases the actual upload buffer and parsed text after success and refusal", async (t) => {
-  class PreviewUpload extends Buffer {}
-  let taggedUploads = 0;
-  let exited = 0;
-  const messages = [];
-  const server = await runnerPeopleServer(t, { labels: ["Invented client"] });
-  const caseId = await setConsent(server, "confirm");
-
-  // V8 counts live tagged buffers after a full collection without the test holding a reference.
-  // Text stays in the one-use thread, which must exit before either answer.
-  observePreviewWorkers(t, (worker, { bytes }) => {
-    Object.setPrototypeOf(bytes, PreviewUpload.prototype);
-    taggedUploads += 1;
-    worker.on("message", (message) => messages.push(JSON.stringify(message)));
-    worker.once("exit", () => { exited += 1; });
+test("a completed preview leaves neither upload text nor its digest in the server heap", { timeout: 30_000 }, async (t) => {
+  const marker = `journal-preview-heap-${randomUUID()}`;
+  const upload = `3 March 2019\n\n${marker}\n`;
+  const sha256 = createHash("sha256").update(upload).digest("hex");
+  // The server gets these bytes only over HTTP. The search strings and the digest computed
+  // independently for the assertion live in the test process, outside the heap being checked.
+  const child = childProcesses.fork(new URL("./helpers/runner-preview-heap.mjs", import.meta.url), [], {
+    execArgv: ["--expose-gc"], stdio: ["ignore", "pipe", "pipe", "ipc"]
   });
+  t.after(() => child.kill("SIGKILL"));
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const exited = once(child, "exit");
+  const [address] = await Promise.race([
+    once(child, "message"), exited.then(() => assert.fail(stderr || "The heap test server exited before listening."))
+  ]);
+  assertResponse(await postPreview({ base: address.base }, address.caseId, "txt", upload), 200);
+  child.send("snapshot");
+  const targets = [Buffer.from(marker), Buffer.from(sha256)];
+  let overlap = Buffer.alloc(0);
+  let length = 0;
+  for await (const chunk of child.stdout) {
+    length += chunk.length;
+    const scan = Buffer.concat([overlap, chunk]);
+    assert.ok(!scan.includes(targets[0]), "The server heap still contains the journal marker.");
+    assert.ok(!scan.includes(targets[1]), "The server heap still contains the journal digest.");
+    overlap = scan.subarray(Math.max(0, scan.length - sha256.length + 1));
+  }
+  assert.ok(length > 1024, "The server produced a heap snapshot.");
+  assert.deepEqual(await exited, [0, null], stderr);
+});
 
-  assertResponse(await postPreview(server, caseId, "txt", MARKER), 200);
-  assert.deepEqual([taggedUploads, exited], [1, 1]);
-  await setImmediate();
-  assert.equal(queryObjects(PreviewUpload), 0, "the route still retains the file buffer");
-
-  assertResponse(await postPreview(server, caseId, "pdf", `%PDF-1.7\n${MARKER}`), 400, "RUNNER_JOURNAL_PREVIEW_PARSE");
-  assert.deepEqual([taggedUploads, exited], [2, 2]);
-  await setImmediate();
-  assert.equal(queryObjects(PreviewUpload), 0, "the route still retains a refused file buffer");
-  assert.ok(messages.length > 0 && messages.every((message) => !message.includes(MARKER)));
+test("the preview route and its parser launcher have only the declared module state", async () => {
+  const expected = {
+    "journal-preview.mjs": [
+      "const:RUNNER_JOURNAL_PREVIEW_PATH", "const:MAX_BYTES", "const:PDF_HEADER", "const:ZIP_HEADERS", "const:FORMATS",
+      "const:BAD_KIND", "const:refusal", "const:tooLarge", "const:unreadable", "const:badKind", "const:unknownCase",
+      "let:previewRunning"
+    ],
+    "journal-preview-parser.mjs": [
+      "const:parserDirectory", "const:projectRoot", "const:childModule", "const:zipModule", "const:dependencies", "const:defaults"
+    ]
+  };
+  for (const [filename, declarations] of Object.entries(expected)) {
+    const source = await fs.readFile(new URL(`../src/runner-trial/${filename}`, import.meta.url), "utf8");
+    // These modules use unindented top-level declarations and local state inside their functions.
+    // Treat adding even a const collection as a change to the state contract.
+    const actual = [...source.matchAll(/^(?:export )?(const|let|var|class)\s+([^\s=]+)/gmu)]
+      .map(([, kind, name]) => `${kind}:${name}`);
+    assert.deepEqual(actual, declarations, filename);
+    assert.doesNotMatch(source, /\bglobalThis\b/u, filename);
+  }
 });

@@ -1,9 +1,10 @@
 import { parentPort, workerData } from "node:worker_threads";
-import { parseSourceFile } from "../journal-import/parsers/index.mjs";
 import * as reader from "../journal-import/quote-index.mjs";
 
 const PAGE_BYTES = 4096;
 const PAGE_PASSAGES = 40;
+// The source reader limits a page's text length (reading-first-port-adapter.mjs).
+const READER_PAGE_CHARACTERS = 60_000;
 
 function readingPageCount(units) {
   let pages = 0;
@@ -64,7 +65,28 @@ function summarizeDates(sections, timeOrderRun) {
   return { entries, undatedEntries, ambiguousDates, firstDate, lastDate, writingDays: daysWithWriting.size, backward };
 }
 
-function scanJournal({ representations, pages }, numericOrder, { splitQuoteUnits, timeOrderRun }) {
+function entryHasWriting(text, line, entryDateLine, numericOrder) {
+  if (!line || text.includes("\n")) return true;
+  if (line.kind !== "yearless" && line.precision !== "day") return false;
+
+  // A quote heading can include its date and some prose. Find the first complete prefix
+  // the existing reader recognizes as this entry's date. A terminal mark isn't writing.
+  const dateBoundaries = /[\p{L}\p{M}\p{N}]+?(?=T\d{1,2}:|[^\p{L}\p{M}\p{N}]|$)|[^\p{L}\p{M}\p{N}]/giu;
+  for (const match of text.matchAll(dateBoundaries)) {
+    const end = match.index + match[0].length;
+    if (end === text.length) break;
+    const prefix = entryDateLine(text.slice(0, end), { numericOrder });
+    if (prefix?.kind !== line.kind || prefix.from !== line.from || prefix.month !== line.month || prefix.day !== line.day) continue;
+    const remainder = text.slice(end);
+    const writing = line.kind === "yearless"
+      ? remainder.replace(/^[\s,]*(?:(?:at|à)\s+)?\d{1,2}(?:[:.h]\d{2}|h)(?:\s*[ap]\.?m\.?)?(?=[\p{P}\s]|$)/iu, "")
+      : remainder.replace(/^T\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?/iu, "");
+    return /[^\p{P}\s]/u.test(writing);
+  }
+  return false;
+}
+
+function scanJournal({ representations, pages }, numericOrder, { splitQuoteUnits, entryDateLine, timeOrderRun }) {
   const sections = [];
   let section = [];
   let entry = null;
@@ -81,11 +103,11 @@ function scanJournal({ representations, pages }, numericOrder, { splitQuoteUnits
     const units = splitQuoteUnits({ representationId, text, numericOrder });
     passages += units.length;
     if (!pages.length) readingPages += readingPageCount(units);
-    for (const { entry_line: line, heading } of units) {
+    for (const { entry_line: line, text: unitText } of units) {
       if (line || !entry) {
-        entry = { line, writing: !heading };
+        entry = { line, writing: entryHasWriting(unitText, line, entryDateLine, numericOrder) };
         section.push(entry);
-      } else if (!heading) {
+      } else {
         entry.writing = true;
       }
     }
@@ -107,6 +129,9 @@ function previewCounts(parsed, kind, sizeBytes) {
   let unreadablePages = 0;
   let pdfCounts = {};
   if (kind === "pdf") {
+    const overlongPages = new Set(parsed.representations
+      .filter(({ text }) => text.length > READER_PAGE_CHARACTERS)
+      .map(({ page_index }) => page_index));
     let pdfPagesWithoutText = 0;
     let pdfPagesWithPictures = 0;
     let pdfPagesReadingOrderReview = 0;
@@ -115,7 +140,7 @@ function previewCounts(parsed, kind, sizeBytes) {
       const pictures = page.image_inventory.length > 0;
       if (noText) pdfPagesWithoutText += 1;
       if (pictures) pdfPagesWithPictures += 1;
-      if (noText || pictures) unreadablePages += 1;
+      if (noText || pictures || overlongPages.has(page.page_index)) unreadablePages += 1;
       if (page.reading_order.status === "review_required") pdfPagesReadingOrderReview += 1;
     }
     pdfCounts = { pdfPages: parsed.pages.length, pdfPagesWithoutText, pdfPagesWithPictures, pdfPagesReadingOrderReview };
@@ -125,14 +150,9 @@ function previewCounts(parsed, kind, sizeBytes) {
   return {
     kind, sizeBytes, ...counts, numericDateOrder: numericOrder.replace("_", "-"),
     coldTestPossible: counts.passages >= 24,
-    unreadablePages, readingCalls, readingSecondsMin: readingCalls * 30, readingSecondsMax: readingCalls * 90, ...pdfCounts
+    unreadablePages, readingCalls, readingSecondsMin: readablePages * 30, readingSecondsMax: readablePages * 90, ...pdfCounts
   };
 }
 
-const { bytes, byteLimit, format, kind } = workerData;
-try {
-  const parsed = await parseSourceFile({ inputBytes: bytes, byteLimit, format });
-  parentPort.postMessage({ counts: previewCounts(parsed, kind, bytes.byteLength) });
-} catch (error) {
-  parentPort.postMessage({ kindMismatch: error?.code === "DOCX_KIND_MISMATCH" });
-}
+const { parsed, kind, sizeBytes } = workerData;
+parentPort.postMessage(previewCounts(parsed, kind, sizeBytes));

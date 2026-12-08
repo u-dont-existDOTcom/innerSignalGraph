@@ -1492,11 +1492,28 @@ const tabConfirmationEffect = "Journal-tab consent counts only while the journal
 // The preview belongs to People. Its request and view never use the conversation's state.
 let journalPreview = null;
 let journalPreviewRequest = null;
+let journalPreviewReadStaleCases = null;
+const journalPreviewStalePeople = new WeakSet();
+const journalPreviewPendingDeletes = new Set();
 const journalPreviewKinds = Object.freeze({ pdf: "PDF", txt: "Text", md: "Markdown", markdown: "Markdown", docx: "Word" });
+
+function previewPerson(caseId) {
+  return peopleListing?.people.find((person) => person.caseId === caseId);
+}
 
 function canPreviewJournal(person) {
   return person?.kind === "client" && person.journalConsent === "confirmed" &&
-    person.journalConsentWords === peopleListing.words.version;
+    person.journalConsentWords === peopleListing.words.version &&
+    !journalPreviewStalePeople.has(person) && !journalPreviewPendingDeletes.has(person.caseId);
+}
+
+function invalidateJournalPreview(caseId) {
+  // This view is stale until a successful People read replaces it, even when the write fails.
+  journalPreviewReadStaleCases?.add(caseId);
+  const person = previewPerson(caseId);
+  if (person) journalPreviewStalePeople.add(person);
+  if (journalPreview === caseId) closeJournalPreview();
+  else syncJournalPreviewButtons();
 }
 
 function clearJournalPreviewResult() {
@@ -1508,7 +1525,8 @@ function clearJournalPreviewResult() {
 
 function syncJournalPreviewButtons() {
   for (const button of document.querySelectorAll("[data-journal-preview-case]")) {
-    button.disabled = peopleBusy || (journalPreview !== null && button.dataset.journalPreviewCase !== journalPreview);
+    const caseId = button.dataset.journalPreviewCase;
+    button.disabled = peopleBusy || !canPreviewJournal(previewPerson(caseId)) || (journalPreview !== null && caseId !== journalPreview);
   }
 }
 
@@ -1526,9 +1544,10 @@ function closeJournalPreview({ restoreFocus = false } = {}) {
   }
 }
 
-function openJournalPreview(person) {
-  if (journalPreview !== null && journalPreview !== person.caseId) return;
-  journalPreview = person.caseId;
+function openJournalPreview(caseId) {
+  const person = previewPerson(caseId);
+  if (!canPreviewJournal(person) || (journalPreview !== null && journalPreview !== caseId)) return;
+  journalPreview = caseId;
   $("#runner-journal-heading").textContent = `Journal preview for ${person.number}. ${person.label}`;
   $("#runner-journal-preview").hidden = false;
   syncJournalPreviewButtons();
@@ -1624,7 +1643,7 @@ $("#runner-journal-file").addEventListener("change", async (event) => {
 });
 
 function renderRunnerPeople() {
-  if (journalPreview !== null && peopleListing && !canPreviewJournal(peopleListing.people.find((person) => person.caseId === journalPreview))) {
+  if (journalPreview !== null && !canPreviewJournal(previewPerson(journalPreview))) {
     closeJournalPreview();
   }
   const rows = (peopleListing?.people ?? []).map((person) => {
@@ -1685,7 +1704,7 @@ function renderRunnerPeople() {
       add.textContent = "Add journal";
       add.dataset.journalPreviewCase = person.caseId;
       add.setAttribute("aria-label", `Add journal for client ${person.number}`);
-      add.addEventListener("click", () => openJournalPreview(person));
+      add.addEventListener("click", () => openJournalPreview(person.caseId));
       const row = document.createElement("div");
       row.className = "runner-consent-row";
       row.append(add);
@@ -1747,12 +1766,20 @@ async function updateRunnerPeople(change = null) {
   let saved;
   try {
     if (change) saved = await change();
+    const stalePreviewCases = new Set(journalPreviewPendingDeletes);
+    journalPreviewReadStaleCases = stalePreviewCases;
     try {
-      peopleListing = await requestRunnerPeople("/v1/runner/people");
+      const listing = await requestRunnerPeople("/v1/runner/people");
+      for (const person of listing.people) {
+        if (stalePreviewCases.has(person.caseId)) journalPreviewStalePeople.add(person);
+      }
+      peopleListing = listing;
       status.textContent = saved?.message ?? "";
     } catch (error) {
       peopleListing = null;
       status.textContent = [saved?.message, error.message].filter(Boolean).join(" ");
+    } finally {
+      journalPreviewReadStaleCases = null;
     }
   } catch (error) {
     status.textContent = error.message;
@@ -1777,6 +1804,12 @@ $("#runner-people-tab").addEventListener("click", () => {
   void updateRunnerPeople();
 });
 $("#runner-people-refresh").addEventListener("click", () => void updateRunnerPeople());
+$("#runner-people").addEventListener("runner-client-delete", ({ detail: { caseId, pending } }) => {
+  if (pending) journalPreviewPendingDeletes.add(caseId);
+  else journalPreviewPendingDeletes.delete(caseId);
+  // A People read during the deletion may have preceded the change to the client's entry.
+  invalidateJournalPreview(caseId);
+});
 $("#runner-add-client").addEventListener("submit", (event) => {
   event.preventDefault();
   const input = $("#runner-add-client-label");
@@ -1791,6 +1824,7 @@ $("#runner-consent-record").addEventListener("click", () => {
   if (!peopleConsent) return;
   const { caseId, part, action, words, expected } = peopleConsent;
   void updateRunnerPeople(async () => {
+    invalidateJournalPreview(caseId);
     const { changed, wordsNotSavedAt, consentChanged } = await requestRunnerPeople("/v1/runner/consent", { caseId, part, action, expected, ...(action === "confirm" ? { words } : {}) });
     if (consentChanged) {
       const lead = changed ? "Consent recorded, then it" : "The consent";
@@ -2189,10 +2223,18 @@ $("#runner-delete-case").addEventListener("click", async () => {
   if (typeof typed !== "string" || typed.trim() !== "DELETE") return;
   const button = $("#runner-delete-case");
   setBusy(button, true, "Deleting…");
+  const deleting = state.caseId;
+  const peoplePanel = $("#runner-people");
+  const tellPeopleAboutDelete = (pending) => {
+    if (choice.kind === "client") {
+      const { CustomEvent } = peoplePanel.ownerDocument.defaultView;
+      peoplePanel.dispatchEvent(new CustomEvent("runner-client-delete", { detail: { caseId: deleting, pending } }));
+    }
+  };
   try {
     // The answer belongs to the case it was asked for: when the owner switched meanwhile, that case's bucket goes, and the case on
     // the page stays as it is (Codex's review 1, finding 5).
-    const deleting = state.caseId;
+    tellPeopleAboutDelete(true);
     const response = await fetch("/v1/case/delete", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -2210,6 +2252,7 @@ $("#runner-delete-case").addEventListener("click", async () => {
     // Whether the case is still in the vault isn't known here (an earlier Delete may have removed it, or an answer may be lost).
     alert(`Delete didn't finish: ${error.message}`);
   } finally {
+    tellPeopleAboutDelete(false);
     setBusy(button, false);
   }
 });

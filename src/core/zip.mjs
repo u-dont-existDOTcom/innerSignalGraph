@@ -146,12 +146,20 @@ export function readZipEntries(buffer, {
     const dataStart = localNameEnd + localExtraLength;
     const dataEnd = dataStart + compressedSize;
     if (dataEnd > buffer.length) throw new Error(`Invalid ZIP: compressed data is out of bounds for ${name}.`);
-    if (onlyEntry !== null && (dataEnd > centralOffset
-      || buffer.readUInt16LE(localOffset + 6) & 0x0001
-      || buffer.readUInt16LE(localOffset + 8) !== method
-      || !buffer.subarray(localNameStart, localNameEnd).equals(buffer.subarray(nameStart, nameEnd))
-      || (method === 0 && compressedSize !== uncompressedSize))) {
-      throw new Error(`Invalid ZIP: inconsistent local record for ${name}.`);
+    if (onlyEntry !== null) {
+      const localFlags = buffer.readUInt16LE(localOffset + 6);
+      const hasDataDescriptor = (localFlags & 0x0008) !== 0;
+      if (dataEnd > centralOffset
+        || (localFlags & 0x0001)
+        || ((localFlags ^ flags) & 0x0008)
+        || buffer.readUInt16LE(localOffset + 8) !== method
+        || !buffer.subarray(localNameStart, localNameEnd).equals(buffer.subarray(nameStart, nameEnd))
+        || (method === 0 && compressedSize !== uncompressedSize)
+        || (!hasDataDescriptor && (buffer.readUInt32LE(localOffset + 14) !== expectedCrc
+          || buffer.readUInt32LE(localOffset + 18) !== compressedSize
+          || buffer.readUInt32LE(localOffset + 22) !== uncompressedSize))) {
+        throw new Error(`Invalid ZIP: inconsistent local record for ${name}.`);
+      }
     }
     const compressed = buffer.subarray(dataStart, dataEnd);
     let data;

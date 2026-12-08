@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { setTimeout as delay } from "node:timers/promises";
+import { readFile } from "node:fs/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { JSDOM } from "jsdom";
 import { readRunnerClients, writeRunnerClients } from "../src/runner-trial/clients.mjs";
 import { runnerPeopleServer } from "./helpers/runner-people-server.mjs";
 
 const PEOPLE = "/v1/runner/people";
+const CONSENT = "/v1/runner/consent";
+const DELETE = "/v1/case/delete";
 const PREVIEW = "/v1/runner/journal/preview";
 const REMOVE_MESSAGE = "Synthetic transcript for the selected client.";
 const NO_RETENTION = "Nothing was kept, and nothing was sent anywhere. Reading it and copying it in comes with a later update.";
@@ -49,11 +52,19 @@ test("the People journal picker leaves the open client and draft alone through p
   t.after(() => window.close());
   const uploads = [];
   let holdPreview = null;
+  let holdDelete = null;
+  let holdPeopleRead = null;
+  let peopleAnswerReady = false;
   window.fetch = async (route, options = {}) => {
     const headers = { ...options.headers, origin: server.base };
     if (route === PREVIEW) uploads.push({ route, ...options });
+    if (route === DELETE && holdDelete) return holdDelete;
     const response = await fetch(new URL(route, server.base), { ...options, headers });
     if (route === PREVIEW && holdPreview) await holdPreview;
+    if (route === PEOPLE && holdPeopleRead) {
+      peopleAnswerReady = true;
+      await holdPeopleRead;
+    }
     return response;
   };
   window.TextDecoder = TextDecoder;
@@ -177,9 +188,170 @@ window.previewTestState = () => ({ caseId: state.caseId, transcript: state.thera
   choose("unknown.csv", "not uploaded");
   assert.match(status.textContent, /Choose a PDF/u);
   assert.equal(uploads.length, 4);
+
+  choose("Private filename.txt", "Date: 6 March 2020\n\nAn invented entry before Delete.");
+  await until(() => result.textContent.includes("2020-03-06"), "preview appeared before Delete");
+  const deleting = Promise.withResolvers();
+  holdDelete = deleting.promise;
+  const readingPeople = Promise.withResolvers();
+  holdPeopleRead = readingPeople.promise;
+  window.prompt = () => "DELETE";
+  window.alert = () => {};
+  const deleteButton = $("#runner-delete-case");
+  deleteButton.click();
+  assert.equal(panel.hidden, true, "confirmed Delete closes its client's preview before answering");
+  assert.equal(result.textContent, "");
+  refresh.click();
+  const deleteRefusal = Response.json({ error: "Synthetic deletion refusal" }, { status: 409 });
+  try {
+    await until(() => peopleAnswerReady, "the People response started during Delete");
+    deleting.resolve(deleteRefusal);
+    await until(() => !deleteButton.disabled, "Delete finished");
+  } finally {
+    deleting.resolve(deleteRefusal);
+    holdPeopleRead = null;
+    readingPeople.resolve();
+  }
+  await afterRefresh(() => panel.hidden, "the People response during Delete arrived after it finished");
+  assert.equal(add(), null, "a fresh read is required after Delete finishes");
+  unchanged();
+  refresh.click();
+  await afterRefresh(add, "fresh People read allows a new preview");
+  add().click();
   await writeRunnerClients(server.home, { ...changed, clients: [] });
   refresh.click();
   await afterRefresh(() => panel.hidden && add() === null, "removal cleared the preview");
   unchanged();
   assert.equal(modelCalls, 1, "only the explicit conversation setup reached a model stub");
+});
+
+const PREVIEW_SUMMARY = {
+  kind: "txt", sizeBytes: 30, entries: 1, passages: 1, undatedEntries: 0,
+  firstDate: "2020-03-05", lastDate: "2020-03-05", writingDays: 1, ambiguousDates: 0, numericDateOrder: "month-first",
+  coldTestPossible: false, readingPages: 1, unreadablePages: 0, readingCalls: 2, readingSecondsMin: 30, readingSecondsMax: 90
+};
+
+async function controlledPeoplePreview(t) {
+  const [html, source] = await Promise.all(["index.html", "app.js"].map((name) => readFile(new URL(`../apps/web/${name}`, import.meta.url), "utf8")));
+  const { window } = new JSDOM(html, { url: "http://127.0.0.1/", runScripts: "outside-only" });
+  t.after(() => window.close());
+  const $ = (selector) => window.document.querySelector(selector);
+  const view = {
+    words: { version: 2, journal: "Synthetic journal words", tab: "Synthetic tab words" },
+    people: [
+      { kind: "own", label: "You" },
+      ...[1, 2].map((number) => ({
+        kind: "client", number, label: `Invented client ${number}`, caseId: `synthetic-${number}`, ready: false,
+        journalConsent: "confirmed", journalConsentWords: 2, journalRecord: { confirmed_at: "2020-03-04T00:00:00.000Z", withdrawn_at: null },
+        tabConsent: "none", tabRecord: null
+      }))
+    ]
+  };
+  const read = { reply: () => Response.json(view) };
+  const write = Promise.withResolvers();
+  const preview = Promise.withResolvers();
+  const requests = [];
+  window.$ = $;
+  window.runnerTrial = { on: true };
+  window.fetch = async (route, options) => {
+    if (route === PEOPLE) return read.reply();
+    if (route === CONSENT) return write.promise;
+    assert.equal(route, PREVIEW);
+    requests.push(options);
+    // This server stand-in delivers its result even after the browser aborts.
+    return preview.promise;
+  };
+  const start = source.indexOf("// People owns its own display");
+  const end = source.indexOf("// The menu of cases", start);
+  assert.ok(start > 0 && end > start);
+  window.eval(source.slice(start, end));
+  const add = () => $('button[aria-label="Add journal for client 1"]');
+  const panel = $("#runner-journal-preview");
+  const result = $("#runner-journal-result");
+  const refresh = $("#runner-people-refresh");
+  const status = $("#runner-people-status");
+  $("#runner-people-tab").click();
+  await until(add, "People permit a preview for the confirmed client before restart");
+  add().click();
+  const input = $("#runner-journal-file");
+  Object.defineProperty(input, "files", { value: [new File(["Invented content"], "private.txt")] });
+  input.dispatchEvent(new window.Event("change", { bubbles: true }));
+  assert.equal(requests.length, 1);
+  return {
+    add, panel, result, refresh, status, view, read, write, preview,
+    confirm(label) {
+      $(`button[aria-label="${label}"]`).click();
+      $("#runner-consent-record").click();
+    },
+    closed() {
+      assert.ok(panel.hidden);
+      assert.equal(result.textContent, "");
+      assert.ok(requests[0].signal.aborted);
+    },
+    async answerPreview() {
+      const readResponse = Promise.withResolvers();
+      preview.resolve({ ok: true, json: () => { readResponse.resolve(); return PREVIEW_SUMMARY; } });
+      await readResponse.promise;
+      await setImmediate();
+    }
+  };
+}
+
+test("a same-client consent attempt closes the preview before its outcome, and late answers stay out", async (t) => {
+  const changes = [
+    ["successful withdrawal and failed People reload", "Withdraw Journal consent for client 1", ({ read, write }) => {
+      read.reply = () => Response.json({ error: "Synthetic People reload failure" }, { status: 500 });
+      write.resolve(Response.json({ changed: true }));
+    }, /Synthetic People reload failure/u],
+    ["refused withdrawal", "Withdraw Journal consent for client 1", ({ write }) => {
+      write.resolve(Response.json({ error: "Synthetic refusal" }, { status: 409 }));
+    }, /Synthetic refusal/u],
+    ["unknown withdrawal outcome", "Withdraw Journal consent for client 1", ({ write }) => {
+      write.reject(new TypeError("Synthetic lost answer"));
+    }, /Synthetic lost answer/u],
+    ["another change to the same client", "Record Journal-tab consent for client 1", ({ write }) => {
+      write.resolve(Response.json({ changed: true }));
+    }, /Consent recorded/u]
+  ];
+  for (const [name, label, finishWrite, message] of changes) {
+    await t.test(name, async (t) => {
+      const page = await controlledPeoplePreview(t);
+      page.confirm(label);
+      page.closed();
+      finishWrite(page);
+      await until(() => !page.refresh.disabled && message.test(page.status.textContent), "the consent attempt finished");
+      if (label.startsWith("Withdraw")) assert.equal(page.add(), null, "a stale People read cannot allow the preview again");
+      await page.answerPreview();
+      page.closed();
+    });
+  }
+});
+
+test("a People read closes the preview when consent can no longer be verified", async (t) => {
+  for (const outcome of ["unavailable", "client missing", "withdrawn", "earlier words"]) {
+    await t.test(outcome, async (t) => {
+      const page = await controlledPeoplePreview(t);
+      if (outcome === "unavailable") page.read.reply = () => Promise.reject(new Error("Synthetic People read failure"));
+      else if (outcome === "client missing") page.view.people.splice(1, 1);
+      else if (outcome === "withdrawn") page.view.people[1].journalConsent = "withdrawn";
+      else page.view.people[1].journalConsentWords = 1;
+      page.refresh.click();
+      await until(() => !page.refresh.disabled, "People finished loading");
+      page.closed();
+      assert.equal(page.add(), null);
+      await page.answerPreview();
+      page.closed();
+    });
+  }
+});
+
+test("a change to a different client leaves the still-consented preview intact", async (t) => {
+  const page = await controlledPeoplePreview(t);
+  page.confirm("Record Journal-tab consent for client 2");
+  page.view.people[2].tabConsent = "confirmed";
+  page.write.resolve(Response.json({ changed: true }));
+  await until(() => !page.refresh.disabled, "the second client's consent was saved");
+  await page.answerPreview();
+  assert.equal(page.panel.hidden, false);
+  assert.match(page.result.textContent, /First date read2020-03-05/u);
 });
