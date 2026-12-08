@@ -4,18 +4,32 @@ import { listenInnerSignalLoopback } from "../server/listen-loopback.mjs";
 import { recoverGuidePacketCandidateOnStartup } from "../guide-packet/autopilot.mjs";
 import { loadPrivateRuntimeAccessFromEnvironment, scrubPrivateCaseTokens } from "../storage/private-runtime-environment.mjs";
 import { createRunnerLauncherLink } from "../runner-trial/launcher-link.mjs";
+import { createRunnerPeopleWrites } from "../runner-trial/people.mjs";
 
 const config = loadConfig();
 let listener = null;
 let privateRuntime = null;
 let closing = false;
+const runnerPeopleWrites = createRunnerPeopleWrites();
 async function shutdown() {
   if (closing) return;
   closing = true;
   await listener?.close();
   privateRuntime?.close();
 }
-const stopServer = () => { void shutdown().then(() => process.exit(0)); };
+function stopServer() {
+  const peopleFinished = runnerPeopleWrites.stop();
+  if (!closing) {
+    // A stalled write can also keep a listener open. Apply the bound even if its browser is still connected.
+    void peopleFinished.then((finished) => {
+      if (!finished) {
+        console.error("A People change may not have finished and the trial folder's lock may have been left.");
+        process.exit(0);
+      }
+    });
+  }
+  void shutdown().then(() => peopleFinished).then(() => process.exit(0));
+}
 // The runner trial's launcher (scripts/runner-launcher.mjs), only with the trial and INNER_SIGNAL_RUNNER_LAUNCHER on: its IPC channel
 // carries the page's Restart and Stop to it, and without the channel the server doesn't start, so the page never offers either in vain.
 // The launcher owns the server's life: from here on, its channel closing (the launcher gone) stops the server, also in the middle of
@@ -32,7 +46,8 @@ listener = await listenInnerSignalLoopback({
   privateCaseAccessService: privateRuntime?.privateCaseAccessService ?? null,
   privateAuthContext: privateRuntime?.privateAuthContext ?? null,
   privateCaseAuthContexts: privateRuntime?.privateCaseAuthContexts ?? new Map(),
-  runnerLauncher
+  runnerLauncher,
+  runnerPeopleWrites
 });
 
 console.log(`Inner Signal runtime listening on ${listener.url}`);
@@ -48,5 +63,5 @@ if (config.mode === "cli") {
     });
 }
 
-process.once("SIGINT", stopServer);
-process.once("SIGTERM", stopServer);
+process.on("SIGINT", stopServer);
+process.on("SIGTERM", stopServer);

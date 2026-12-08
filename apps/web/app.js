@@ -1510,6 +1510,12 @@ function renderRunnerPeople() {
       const dormant = part === "tab" && state === "confirmed" && person.journalConsent !== "confirmed";
       label.textContent = `${peopleConsentNames[part]}: ${state}`;
       if (legacy) label.textContent += " (recorded in the earlier words, version 1)";
+      if (part === "journal" && person.journalWordsRecord) {
+        const { confirmed_at, agreed_at, words } = person.journalWordsRecord;
+        label.textContent += Date.parse(agreed_at) === Date.parse(confirmed_at)
+          ? ` (recorded in the current words, version ${words})`
+          : ` (confirmed on ${confirmed_at} in the earlier words (version 1), then agreed to the current words (version ${words}) on ${agreed_at})`;
+      }
       if (wordsUnknown) label.textContent += " (words version unknown)";
       if (dormant) label.textContent += " (recorded and out of force until journal consent is confirmed again)";
       row.append(label);
@@ -1588,12 +1594,6 @@ async function updateRunnerPeople(change = null) {
     if (change) saved = await change();
     try {
       peopleListing = await requestRunnerPeople("/v1/runner/people");
-      if (saved?.wordsNotSavedAt) {
-        const person = peopleListing.people.find(({ caseId }) => caseId === saved.caseId);
-        if (person?.journalRecord?.confirmed_at === saved.wordsNotSavedAt) {
-          person.journalConsentWords = 1;
-        }
-      }
       status.textContent = saved?.message ?? "";
     } catch (error) {
       peopleListing = null;
@@ -1638,7 +1638,9 @@ $("#runner-consent-record").addEventListener("click", () => {
   void updateRunnerPeople(async () => {
     const { changed, wordsNotSavedAt } = await requestRunnerPeople("/v1/runner/consent", { caseId, part, action, expected, ...(action === "confirm" ? { words } : {}) });
     if (wordsNotSavedAt) {
-      return { caseId, wordsNotSavedAt, message: "The journal consent stands. The words version couldn't be saved." };
+      return { message: changed
+        ? "Consent recorded. Saving the version of the words it was given in failed, so the list may show it in the earlier words."
+        : "The new words couldn't be recorded. The list shows the consent as it is on file." };
     }
     if (!changed) return { message: "The consent was already in this state." };
     if (action === "withdraw") return { message: "Consent withdrawn. The withdrawal holds at once." };

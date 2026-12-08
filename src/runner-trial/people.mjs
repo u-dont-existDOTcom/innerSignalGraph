@@ -1,4 +1,3 @@
-import fsp from "node:fs/promises";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { RuntimeError, ValidationError } from "../core/errors.mjs";
@@ -24,6 +23,32 @@ export const newCaseKeys = () => ({ routine_kek_base64: randomBytes(32).toString
 export const validCaseKeys = (keys) => Boolean(keys) && typeof keys === "object" && typeof keys.routine_kek_base64 === "string" && typeof keys.recovery_secret_base64 === "string";
 
 export { writePrivateFile };
+
+// Share the count across listeners. Shutdown stops admission and gives all callers the same bounded wait.
+export function createRunnerPeopleWrites() {
+  let count = 0;
+  let stopped = null;
+  let drained;
+  return {
+    get count() { return count; },
+    get stopping() { return stopped !== null; },
+    start() { count += 1; },
+    finish() {
+      count -= 1;
+      if (count === 0) drained?.();
+    },
+    stop() {
+      stopped ??= count === 0 ? Promise.resolve(true) : new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(false), 10_000);
+        drained = () => {
+          clearTimeout(timer);
+          resolve(true);
+        };
+      });
+      return stopped;
+    }
+  };
+}
 
 // The trial's credentials as the start script makes them (docs/PRIVATE-CASE-CONTINUITY.md): the owner's own case's grant first, every
 // case's keys made once and never changed. Null when the file isn't there; a file the script didn't make is refused and left as it is.
@@ -88,23 +113,23 @@ export async function runnerPeopleView({ trialDir, grantedCaseIds }) {
       ...clients.map((client, index) => {
         const extra = records?.[client.case_id];
         const journalRecord = client.journal.consent;
+        const journalWordsRecord = matchingJournalWords(journalRecord, extra);
         const tabRecord = extra?.tab ?? null;
         return {
           kind: "client", caseId: client.case_id, number: index + 1, label: client.label,
           ready: grantedCaseIds.has(client.case_id),
           journalConsent: journalConsentState(client),
-          journalConsentWords: records === null ? null : journalWordsVersion(journalRecord, extra),
+          journalConsentWords: records === null || !journalRecord ? null : journalWordsRecord?.words ?? 1,
           tabConsent: records === null ? "unreadable" : consentState(tabRecord),
-          journalRecord, tabRecord
+          journalRecord, journalWordsRecord, tabRecord
         };
       })
     ]
   };
 }
 
-function journalWordsVersion(record, extra) {
-  if (!record) return null;
-  return record.confirmed_at === extra?.journal?.confirmed_at ? extra.journal.words : 1;
+function matchingJournalWords(record, extra) {
+  return record && record.confirmed_at === extra?.journal?.confirmed_at ? extra.journal : null;
 }
 
 const consentState = (record) => record === null ? "none" : record.withdrawn_at === null ? "confirmed" : "withdrawn";
@@ -115,12 +140,8 @@ function assertCurrentConsent(expected, record) {
   }
 }
 
-function changedConsent(record, action, now) {
-  const latest = Math.max(Date.parse(record?.confirmed_at) || 0, Date.parse(record?.withdrawn_at) || 0);
-  const time = now().getTime();
-  return action === "confirm"
-    ? { confirmed_at: new Date(record && time <= latest ? latest + 1 : time).toISOString(), withdrawn_at: null }
-    : { ...record, withdrawn_at: new Date(Math.max(time, latest)).toISOString() };
+function changedConsent(record, action, at) {
+  return action === "confirm" ? { confirmed_at: at, withdrawn_at: null } : { ...record, withdrawn_at: at };
 }
 
 function consentClient(clients, caseId, number) {
@@ -135,14 +156,15 @@ async function recordJournalLocked({ trialDir, caseId, number, action, expected,
   const client = consentClient(list.clients, caseId, number);
   const record = client.journal.consent;
   assertCurrentConsent(expected, record);
+  const at = now().toISOString();
   const state = journalConsentState(client);
   if ((state === "confirmed") === (action === "confirm")) {
-    return { id: client.case_id, record, changed: false, state };
+    return { id: client.case_id, record, changed: false, state, at };
   }
-  client.journal.consent = changedConsent(record, action, now);
+  client.journal.consent = changedConsent(record, action, at);
   try { await writeRunnerClients(trialDir, list); }
   catch (error) { throw unwritten(error); }
-  return { id: client.case_id, record: client.journal.consent, changed: true, state: journalConsentState(client) };
+  return { id: client.case_id, record: client.journal.consent, changed: true, state: journalConsentState(client), at };
 }
 
 function recordTabConsent({ trialDir, caseId, action, expected, now }) {
@@ -156,40 +178,46 @@ function recordTabConsent({ trialDir, caseId, action, expected, now }) {
     }
     const state = consentState(extra.tab);
     if ((state === "confirmed") === (action === "confirm")) return { changed: false, state };
-    extra.tab = changedConsent(extra.tab, action, now);
+    extra.tab = changedConsent(extra.tab, action, now().toISOString());
     records[caseId] = extra;
     await writeConsentRecords(directory, records, clients);
     return { changed: true, state: consentState(extra.tab) };
   });
 }
 
-function saveJournalWords(trialDir, id, record) {
+function saveJournalWords(trialDir, { id, record, changed, at }) {
   return withPeopleLock(trialDir, async (directory, records) => {
     const { clients } = await readRunnerClients(trialDir);
     const client = clients.find(({ case_id }) => case_id === id);
     if (!client || !sameConsentRecord(record, client.journal.consent)) return { wordsNotSavedAt: record.confirmed_at };
     const extra = records[id] ?? { journal: null, tab: null };
-    if (journalWordsVersion(record, extra) === JOURNAL_CONSENT_WORDS_VERSION) return { changed: false };
-    extra.journal = { confirmed_at: record.confirmed_at, words: JOURNAL_CONSENT_WORDS_VERSION };
+    const standingWords = matchingJournalWords(record, extra);
+    if (!changed && standingWords) return { journalWordsRecord: standingWords };
+    const journalWordsRecord = { confirmed_at: record.confirmed_at, words: JOURNAL_CONSENT_WORDS_VERSION, agreed_at: at };
+    extra.journal = journalWordsRecord;
     records[id] = extra;
     await writeConsentRecords(directory, records, clients);
-    return { changed: true };
+    return { journalWordsRecord, ...(!changed ? { wordsChanged: true } : {}) };
   });
 }
 
-// A standing re-confirmation can record the words for its existing timestamp. The journal gate uses the main record alone.
-export async function recordRunnerConsent({ trialDir, caseId, number, part, action, words, expected, now = () => new Date(), lockOptions }) {
+export function validateRunnerConsentChange({ part, action, words }) {
   if (part !== "journal" && part !== "tab") throw new ValidationError("Choose the journal or Journal-tab consent.");
   if (action !== "confirm" && action !== "withdraw") throw new ValidationError("Choose whether to confirm or withdraw the consent.");
   if (action === "confirm" && words !== JOURNAL_CONSENT_WORDS_VERSION) {
     throw fail("RUNNER_CONSENT_WORDS_OUTDATED", "Reload People and read the current consent words before recording.");
   }
+}
+
+// A standing re-confirmation keeps its original journal consent and records when the new words were agreed to.
+export async function recordRunnerConsent({ trialDir, caseId, number, part, action, words, expected, now = () => new Date(), lockOptions }) {
+  validateRunnerConsentChange({ part, action, words });
   if (part === "tab") return recordTabConsent({ trialDir, caseId, action, expected, now });
-  const { id, record, changed, state } = await withTrialFolderLock(trialDir,
+  const journal = await withTrialFolderLock(trialDir,
     () => recordJournalLocked({ trialDir, caseId, number, action, expected, now }), lockOptions);
+  const { record, changed, state } = journal;
   if (action === "withdraw") return { changed, state };
 
-  const wordsResult = await saveJournalWords(trialDir, id, record).catch(() => ({ wordsNotSavedAt: record.confirmed_at }));
-  if (wordsResult.wordsNotSavedAt) return { changed, state, wordsNotSavedAt: wordsResult.wordsNotSavedAt };
-  return { changed, state, ...(!changed && wordsResult.changed ? { wordsChanged: true } : {}) };
+  const wordsResult = await saveJournalWords(trialDir, journal).catch(() => ({ wordsNotSavedAt: record.confirmed_at }));
+  return { changed, state, ...wordsResult };
 }

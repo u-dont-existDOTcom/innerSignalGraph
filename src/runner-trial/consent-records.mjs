@@ -32,8 +32,9 @@ function validateRecords(value) {
       invalid("The consent records file has an invalid entry.");
     }
     const { journal } = entry;
-    if (journal !== null && (!hasFields(journal, ["confirmed_at", "words"]) ||
-        !timestamp(journal.confirmed_at) || journal.words !== JOURNAL_CONSENT_WORDS_VERSION)) {
+    if (journal !== null && (!hasFields(journal, ["confirmed_at", "words", "agreed_at"]) ||
+        !timestamp(journal.confirmed_at) || journal.words !== JOURNAL_CONSENT_WORDS_VERSION ||
+        !timestamp(journal.agreed_at) || Date.parse(journal.agreed_at) < Date.parse(journal.confirmed_at))) {
       invalid("The consent records file has an invalid journal words record.");
     }
   }
@@ -53,6 +54,8 @@ async function checkedPeopleDirectory(trialDir, { create = false } = {}) {
       (typeof process.getuid === "function" && info.uid !== process.getuid())) {
     invalid(recordsUnavailable);
   }
+  // Even on EEXIST, another writer may have just made the directory without syncing its entry yet.
+  if (create) await syncFolder(trialDir);
   return directory;
 }
 

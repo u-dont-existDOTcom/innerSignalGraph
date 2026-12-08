@@ -45,6 +45,7 @@ export async function listenInnerSignalLoopback({
   // The channel to the launcher that started this server (src/runner-trial/launcher-link.mjs), or null: one for both listeners, as
   // the trial's controller and its work gate are.
   runnerLauncher = null,
+  runnerPeopleWrites = null,
   port = config.port
 }) {
   const privateCaseSource = privateCaseAccessService ?? privateCaseStore;
@@ -83,7 +84,8 @@ export async function listenInnerSignalLoopback({
     runnerTrialEvents: sharedRunnerTrialEvents,
     // The trial's settings, so /health can show the page its arrangement.
     runnerTrialSettings: runnerTrial?.settings ?? null,
-    runnerLauncher
+    runnerLauncher,
+    runnerPeopleWrites
   };
   const ipv4 = createInnerSignalServer(serverOptions);
   await listen(ipv4, port, "127.0.0.1");

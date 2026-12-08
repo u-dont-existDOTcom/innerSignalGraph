@@ -358,7 +358,7 @@ export async function addClient({ home, label, now = () => new Date(), lockWaitM
 
 // Start and the running page record consent through the same list writer and lock.
 export async function setJournalConsent(options) {
-  const { wordsChanged, ...result } = await changeTerminalJournalConsent(options);
+  const { wordsChanged, journalWordsRecord, ...result } = await changeTerminalJournalConsent(options);
   return result;
 }
 
@@ -371,7 +371,11 @@ async function changeTerminalJournalConsent({ home, number, action, now = () => 
       trialDir: resolved, number, part: "journal", action, words: JOURNAL_CONSENT_WORDS_VERSION, now,
       lockOptions: { waitMs: lockWaitMs }
     });
-  } catch (error) { throw new StartError(error.message); }
+  } catch (error) {
+    const failure = new StartError(error.message);
+    if (Object.hasOwn(error, "folderLockLeft")) Object.defineProperty(failure, "folderLockLeft", { value: error.folderLockLeft });
+    throw failure;
+  }
 }
 
 const CONSENT_WORDS = Object.freeze({ none: "no journal consent", confirmed: "journal consent confirmed", withdrawn: "journal consent withdrawn" });
@@ -546,7 +550,11 @@ async function runListCommand(options, home) {
   if (!result.changed && !result.wordsChanged) console.log(`Nothing changed: client ${answer} has ${CONSENT_WORDS[result.state]}.`);
   else if (options.journalConsent === "confirm") console.log(`Recorded: client ${answer}'s journal consent. If the consent stood when the runner last started, it can take effect at once; otherwise at the next start. Their journal is used only once it has a copy here that passed its cold test.`);
   else console.log(`Recorded: client ${answer} withdrew their journal consent. From now on no retrieval or delivery uses their journal, also while the trial runs.`);
-  if (result.wordsNotSavedAt) console.log("The journal consent words version couldn't be saved.");
+  const agreement = result.journalWordsRecord;
+  if (agreement && Date.parse(agreement.agreed_at) !== Date.parse(agreement.confirmed_at)) {
+    console.log(`Journal consent was confirmed on ${agreement.confirmed_at} in the earlier words (version 1); the client agreed to the current words (version ${agreement.words}) on ${agreement.agreed_at}.`);
+  }
+  if (result.wordsNotSavedAt) console.log("Saving the version of the words failed, so the record may still show the earlier words.");
   return 0;
 }
 

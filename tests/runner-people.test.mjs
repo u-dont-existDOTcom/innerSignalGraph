@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import http from "node:http";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
@@ -10,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { JSDOM } from "jsdom";
 import { addClient, prepareTrialFolder, setJournalConsent } from "../scripts/runner-trial-start.mjs";
 import { readRunnerClients, validateRunnerClients, writeRunnerClients } from "../src/runner-trial/clients.mjs";
+import { readConsentRecords } from "../src/runner-trial/consent-records.mjs";
 import { acquireTrialFolderLock, TRIAL_FOLDER_LOCK_FILE } from "../src/runner-trial/folder-lock.mjs";
 import { createRunnerTrialRuntime } from "../src/runner-trial/runtime.mjs";
 import { createRunnerJournalGate } from "../src/runner-trial/journal-gate.mjs";
@@ -42,12 +44,13 @@ const consentFile = (s) => path.join(peopleDir(s), "consents.json");
 const clientFile = (s) => path.join(s.home, "clients.json");
 const snapshot = (s) => Promise.all([fs.readFile(clientFile(s), "utf8"), fs.readFile(consentFile(s), "utf8")]);
 
-async function terminal(s, args, answer) {
+async function terminal(s, args, answer, { setup = "", code = 0 } = {}) {
   // Exercise the real terminal entry point with a stand-in TTY, without depending on a platform's PTY utility.
   const entry = fileURLToPath(new URL("../scripts/runner-trial-start.mjs", import.meta.url));
   const child = spawn(process.execPath, [
     "--input-type=module", "--eval",
-    'import { pathToFileURL } from "node:url"; Object.defineProperty(process.stdin, "isTTY", { value: true }); await import(pathToFileURL(process.argv[1]));',
+    `import { pathToFileURL } from "node:url"; Object.defineProperty(process.stdin, "isTTY", { value: true }); ${setup}
+await import(pathToFileURL(process.argv[1]));`,
     "--", entry, ...args, "--dir", s.home
   ], { stdio: ["pipe", "pipe", "pipe"] });
   let output = "";
@@ -55,9 +58,14 @@ async function terminal(s, args, answer) {
   child.stderr.on("data", (chunk) => { output += chunk; });
   const done = once(child, "close");
   child.stdin.end(`${answer}\r`);
-  assert.deepEqual(await done, [0, null], output);
+  assert.deepEqual(await done, [code, null], output);
   return output;
 }
+
+const setChildClock = (time) => `
+  const { mock } = await import("node:test");
+  mock.timers.enable({ apis: ["Date"], now: new Date(${JSON.stringify(time)}) });
+`;
 
 test("People and the terminal share client keys, numbers, grants, and the two consent records", async (t) => {
   const s = await runnerPeopleServer(t, { labels: ["Existing client"] });
@@ -70,7 +78,7 @@ test("People and the terminal share client keys, numbers, grants, and the two co
   assert.deepEqual(initial.people, [
     { kind: "own", label: "You" },
     { kind: "client", caseId: existing.caseId, number: 1, label: "Existing client", ready: true,
-      journalConsent: "none", journalConsentWords: null, tabConsent: "none", journalRecord: null, tabRecord: null }
+      journalConsent: "none", journalConsentWords: null, tabConsent: "none", journalRecord: null, journalWordsRecord: null, tabRecord: null }
   ]);
   assert.deepEqual(await body(s.request(ADD, { label: " Added on the page " }), 201), { number: 2 });
   const { people } = await body(s.request(PEOPLE));
@@ -92,7 +100,7 @@ test("People and the terminal share client keys, numbers, grants, and the two co
   assert.deepEqual(await body(writeConsent(s, existing.caseId, "journal", "confirm")), { changed: true, state: "confirmed" });
   const confirmed = (await onDisk()).consent;
   const extra = async () => (await readJson(consentFile(s))).records[existing.caseId];
-  assert.deepEqual(await extra(), { journal: { confirmed_at: confirmed.confirmed_at, words: 2 }, tab: null });
+  assert.deepEqual(await extra(), { journal: { confirmed_at: confirmed.confirmed_at, words: 2, agreed_at: confirmed.confirmed_at }, tab: null });
   assert.equal(confirmed.withdrawn_at, null);
   assert.ok(Number.isFinite(Date.parse(confirmed.confirmed_at)));
   assert.deepEqual(await body(writeConsent(s, existing.caseId, "journal", "confirm", confirmed)), { changed: false, state: "confirmed" });
@@ -137,7 +145,7 @@ test("People and the terminal share client keys, numbers, grants, and the two co
   assert.equal(final.schema_version, 1);
   assert.equal(validateRunnerClients(final), final);
   assert.deepEqual(final.clients.map(({ label }) => label), ["Existing client", "Added on the page", "Added in the terminal"]);
-  assert.deepEqual((await readJson(consentFile(s))).records[caseId].journal, { confirmed_at: final.clients[1].journal.consent.confirmed_at, words: 2 });
+  assert.deepEqual((await readJson(consentFile(s))).records[caseId].journal, { confirmed_at: final.clients[1].journal.consent.confirmed_at, words: 2, agreed_at: final.clients[1].journal.consent.confirmed_at });
   assert.ok(final.clients[1].journal.consent.withdrawn_at);
   for (const privateFile of [file, consentFile(s)]) assert.equal((await fs.stat(privateFile)).mode & 0o777, 0o600);
   assert.equal((await fs.stat(peopleDir(s))).mode & 0o777, 0o700);
@@ -154,7 +162,7 @@ test("a rollback can read and change the version 1 list, and People ignores mism
   const { consent } = list.clients[0].journal;
   assert.deepEqual(Object.keys(consent), ["confirmed_at", "withdrawn_at"]);
   const words = (await readJson(consentFile(s))).records[first.caseId].journal;
-  assert.deepEqual(words, { confirmed_at: consent.confirmed_at, words: 2 });
+  assert.deepEqual(words, { confirmed_at: consent.confirmed_at, words: 2, agreed_at: consent.confirmed_at });
   assert.equal((await peopleClient(s)).journalConsentWords, 2);
 
   // A main build reads and writes only these fields. It can confirm again without seeing consents.json.
@@ -255,6 +263,7 @@ test("damaged People records refuse only tab changes and leave all main operatio
       for (const action of ["withdraw", "confirm"]) {
         const said = await terminal(s, ["--journal-consent", action], "1");
         assert.match(said, /Recorded: client 1/u);
+        if (action === "confirm") assert.match(said, /Saving the version of the words failed, so the record may still show the earlier words\./u);
         const { clients } = validateRunnerClients(await readJson(clientFile(s)));
         assert.deepEqual(Object.keys(clients[0].journal.consent).sort(), ["confirmed_at", "withdrawn_at"]);
         assert.equal(clients[0].journal.consent.withdrawn_at === null, action === "confirm");
@@ -278,14 +287,124 @@ test("the terminal re-confirms standing earlier words, and says Nothing changed 
   const record = { confirmed_at: "2026-11-24T08:00:00.000Z", withdrawn_at: null };
   list.clients[0].journal.consent = record;
   await writeRunnerClients(s.home, list);
-  const said = await terminal(s, ["--journal-consent", "confirm"], "1");
+  const requestTime = "2026-12-08T09:10:11.123Z";
+  const oldList = await fs.readFile(clientFile(s), "utf8");
+  const said = await terminal(s, ["--journal-consent", "confirm"], "1", { setup: setChildClock(requestTime) });
+  assert.equal(await fs.readFile(clientFile(s), "utf8"), oldList);
+  assert.ok(said.includes(`confirmed on ${record.confirmed_at} in the earlier words (version 1)`));
+  assert.ok(said.includes(`agreed to the current words (version 2) on ${requestTime}`));
   assert.match(said, /Recorded: client 1's journal consent\. If the consent stood when the runner last started, it can take effect at once; otherwise at the next start\./u);
   const confirmed = await peopleClient(s);
   assert.deepEqual(confirmed.journalRecord, record, "main leaves the standing consent in place");
   assert.equal(confirmed.journalConsentWords, 2);
+  assert.deepEqual((await readJson(consentFile(s))).records[confirmed.caseId].journal,
+    { confirmed_at: record.confirmed_at, words: 2, agreed_at: requestTime });
   const before = await snapshot(s);
   assert.match(await terminal(s, ["--journal-consent", "confirm"], "1"), /Nothing changed/u);
   assert.deepEqual(await snapshot(s), before);
+});
+
+test("the words record requires a UTC agreement at or after main's confirmation", async (t) => {
+  const s = await runnerPeopleServer(t, { labels: ["Client"] });
+  const { caseId } = await peopleClient(s);
+  await body(writeConsent(s, caseId, "journal", "confirm"));
+  const file = await readJson(consentFile(s));
+  const journal = file.records[caseId].journal;
+  for (const invalid of ["2000-01-01T00:00:00.000Z", "2100-01-01T01:00:00+01:00", undefined]) {
+    journal.agreed_at = invalid;
+    await fs.writeFile(consentFile(s), JSON.stringify(file));
+    await assert.rejects(readConsentRecords(s.home), { code: "RUNNER_CONSENT_RECORDS_INVALID" });
+  }
+});
+
+test("journal and Journal-tab consent use the given clock, including equal and earlier confirmations", async (t) => {
+  const s = await runnerPeopleServer(t, { labels: ["Client"] });
+  const { caseId } = await peopleClient(s);
+  const first = "2026-12-02T09:10:11.123Z";
+  const beforeFirst = "2026-12-02T09:10:11.122Z";
+  const time = () => new Date(first);
+  t.mock.timers.enable({ apis: ["Date"], now: time() });
+  await body(writeConsent(s, caseId, "journal", "confirm"));
+  await body(writeConsent(s, caseId, "tab", "confirm"));
+  const list = await readRunnerClients(s.home);
+  list.clients[0].journal.corpus_id = "synthetic-copy";
+  await writeRunnerClients(s.home, list);
+  const gate = createRunnerJournalGate({
+    trialDir: s.home, caseAccessService: null, readerFor: () => assert.fail("the receipt is absent")
+  });
+  const gateReason = async () => (await gate.freezeResponseEvidenceJournal({ caseId })).omissions[0].reason;
+  const { journalRecord, tabRecord } = await peopleClient(s);
+  const before = await snapshot(s);
+  t.mock.timers.setTime(Date.parse(beforeFirst));
+  assert.equal((await body(writeConsent(s, caseId, "journal", "withdraw", journalRecord), 500)).code, "RUNNER_CLIENTS_UNWRITTEN");
+  const refused = await terminal(s, ["--journal-consent", "withdraw"], "1", { setup: setChildClock(beforeFirst), code: 1 });
+  assert.match(refused, /client list may not have been written/u);
+  assert.equal((await body(writeConsent(s, caseId, "tab", "withdraw", tabRecord), 500)).code, "RUNNER_CONSENT_RECORDS_INVALID");
+  assert.deepEqual(await snapshot(s), before);
+  assert.equal(await gateReason(), "cold_test_receipt_missing", "the gate still sees a standing journal consent");
+
+  let standingAt = first;
+  for (const next of [first, beforeFirst]) {
+    t.mock.timers.setTime(Date.parse(first));
+    const { journalRecord, tabRecord } = await peopleClient(s);
+    assert.equal(journalRecord.confirmed_at, standingAt);
+    await body(writeConsent(s, caseId, "tab", "withdraw", tabRecord));
+    await body(writeConsent(s, caseId, "journal", "withdraw", journalRecord));
+    const withdrawn = await peopleClient(s);
+    assert.equal(withdrawn.journalRecord.withdrawn_at, first);
+    assert.equal(withdrawn.tabRecord.withdrawn_at, first);
+    t.mock.timers.setTime(Date.parse(next));
+    await body(writeConsent(s, caseId, "journal", "confirm", withdrawn.journalRecord));
+    await body(writeConsent(s, caseId, "tab", "confirm", withdrawn.tabRecord));
+    const expected = { confirmed_at: next, withdrawn_at: null };
+    const renewed = await peopleClient(s);
+    assert.deepEqual(renewed.journalRecord, expected);
+    assert.deepEqual(renewed.tabRecord, expected);
+    assert.deepEqual(renewed.journalWordsRecord, { confirmed_at: next, words: 2, agreed_at: next });
+    standingAt = next;
+  }
+});
+
+test("the first People directory entry is synced before opening or writing its records", async (t) => {
+  const s = await runnerPeopleServer(t, { labels: ["Client"] });
+  const { caseId } = await peopleClient(s);
+  const events = [];
+  const { open, mkdir } = fs;
+  const opened = t.mock.method(fs, "open", async (file, ...options) => {
+    const handle = await open(file, ...options);
+    if ([s.home, peopleDir(s)].includes(file)) {
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => { await sync(); events.push(`sync ${file}`); };
+    }
+    if (typeof file === "string" && file.startsWith(consentFile(s) + ".")) events.push("write records");
+    return handle;
+  });
+  const made = t.mock.method(fs, "mkdir", async (dir, ...options) => {
+    await mkdir(dir, ...options);
+    if (dir === peopleDir(s)) events.push("mkdir people");
+  });
+  try {
+    await body(writeConsent(s, caseId, "journal", "confirm"));
+    assert.deepEqual(events, [`sync ${s.home}`, "mkdir people", `sync ${s.home}`, "write records", `sync ${peopleDir(s)}`]);
+  } finally { opened.mock.restore(); made.mock.restore(); }
+});
+
+test("the terminal reports main's cleanup notice when the consent write and lock release fail", async (t) => {
+  const s = await runnerPeopleServer(t, { labels: ["Client"] });
+  const lock = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
+  const said = await terminal(s, ["--journal-consent", "confirm"], "1", { code: 1, setup: `
+    const fs = (await import("node:fs/promises")).default;
+    fs.rename = async () => { throw Object.assign(new Error("Synthetic write failure"), { code: "EIO" }); };
+    const rm = fs.rm;
+    fs.rm = async (file, ...options) => {
+      if (file === ${JSON.stringify(lock)}) throw new Error("Synthetic lock release failure");
+      return rm(file, ...options);
+    };
+  ` });
+  assert.match(said, /client list may not have been written \(EIO\)/u);
+  assert.ok(said.includes(`The trial folder's lock was left; once no runner-trial command runs, remove ${lock} by hand.`));
+  assert.ok((await fs.stat(lock)).isFile());
+  assert.equal((await readRunnerClients(s.home)).clients[0].journal.consent, null);
 });
 
 for (const part of ["journal", "tab"]) {
@@ -497,6 +616,37 @@ test("Restart and Stop wait for a People POST across listeners, including after 
   });
 });
 
+for (const action of ["restart", "stop"]) {
+  test(`a stalled People POST body doesn't block ${action} and is refused once the gate closes`, async (t) => {
+    const asked = [];
+    const s = await runnerPeopleServer(t, { labels: ["Existing client"], launcher: { ask: async (requested) => { asked.push(requested); } } });
+    const before = await Promise.all(["credentials.json", "clients.json"].map((file) => fs.readFile(path.join(s.home, file))));
+    const payload = JSON.stringify({ label: "Rejected late body" });
+    const request = http.request(s.base + ADD, { method: "POST", headers: {
+      origin: s.base, "content-type": "application/json", "content-length": Buffer.byteLength(payload), expect: "100-continue"
+    } });
+    t.after(() => request.destroy());
+    const response = once(request, "response");
+    const continued = once(request, "continue");
+    request.write(payload.slice(0, 1));
+    try {
+      await continued;
+      const result = await s.request(`/v1/runner/${action}`, { confirmed: true });
+      assert.equal(result.status, 202, await result.text());
+      assert.deepEqual(asked, [action]);
+    } finally { request.end(payload.slice(1)); }
+    const [refused] = await response;
+    const chunks = [];
+    for await (const chunk of refused) chunks.push(chunk);
+    assert.equal(refused.statusCode, 503);
+    assert.deepEqual(JSON.parse(Buffer.concat(chunks)), {
+      code: "RUNNER_CLOSING",
+      error: action === "restart" ? "The runner is restarting: send it again once the page is back." : "The runner is stopping."
+    });
+    assert.deepEqual(await Promise.all(["credentials.json", "clients.json"].map((file) => fs.readFile(path.join(s.home, file)))), before);
+  });
+}
+
 test("People routes enforce the owner channel, JSON limit, labels, and the same folder lock", async (t) => {
   const s = await runnerPeopleServer(t, { labels: ["Taken"] });
   const off = await runnerPeopleServer(t, { enabled: false });
@@ -662,7 +812,7 @@ test("People keeps both emergency lines and the conversation visible during acti
   try {
     $('button[aria-label="Record Journal consent for client 1"]').click();
     $("#runner-consent-record").click();
-    await waitForStatus("The words version couldn't be saved");
+    await waitForStatus("Consent recorded. Saving the version of the words it was given in failed, so the list may show it in the earlier words.");
     assert.match($("#runner-people-list").textContent, /Journal consent: confirmed \(recorded in the earlier words, version 1/u);
     unchanged();
   } finally { failWords.mock.restore(); }
@@ -716,4 +866,127 @@ test("People keeps both emergency lines and the conversation visible during acti
   assert.ok(maxHeight > 0 && maxHeight < window.innerHeight, "the list is bounded by the viewport");
   assert.equal(window.getComputedStyle(listNode).overflowY, "auto");
   unchanged();
+});
+
+async function peoplePage(t, s) {
+  const [html, source] = await Promise.all(["/", "/app.js"].map(async (route) => (await fetch(s.base + route)).text()));
+  const dom = new JSDOM(html, { url: s.base, runScripts: "outside-only" });
+  t.after(() => dom.window.close());
+  const { window } = dom;
+  const $ = (selector) => window.document.querySelector(selector);
+  window.$ = $;
+  window.runnerTrial = { on: true };
+  window.fetch = (route, options) => fetch(s.base + route, {
+    ...options, headers: { ...options.headers, origin: s.base, "sec-fetch-site": "same-origin" }
+  });
+  const start = source.indexOf("// People owns its own display");
+  const end = source.indexOf("// The menu of cases", start);
+  assert.ok(start > 0 && end > start);
+  window.eval(source.slice(start, end));
+  const open = async () => {
+    $("#runner-people-tab").click();
+    await until(() => $("#runner-people-list h3") !== null, "People loaded");
+  };
+  const confirm = (action = "Record") => {
+    $(`button[aria-label="${action} Journal consent for client 1"]`).click();
+    $("#runner-consent-record").click();
+  };
+  const status = () => $("#runner-people-status").textContent;
+  const saved = async () => {
+    await until(() => !$("#runner-people-refresh").disabled, "the People request and reload finished");
+    return status();
+  };
+  return { open, confirm, saved, text: () => $("#runner-people-list").textContent };
+}
+
+async function legacyJournal(s) {
+  const list = await readRunnerClients(s.home);
+  const consent = { confirmed_at: "2026-12-02T09:10:11.123Z", withdrawn_at: null };
+  list.clients[0].journal.consent = consent;
+  await writeRunnerClients(s.home, list);
+  return consent;
+}
+
+test("the page records a standing version 1 consent in the new words and shows both times", async (t) => {
+  const s = await runnerPeopleServer(t, { labels: ["Client"] });
+  const legacy = await legacyJournal(s);
+  const original = await fs.readFile(clientFile(s), "utf8");
+  const view = await peoplePage(t, s);
+  await view.open();
+  assert.match(view.text(), /earlier words, version 1/u);
+  const agreed = "2026-12-08T13:27:47.456Z";
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(agreed) });
+  view.confirm("Ask again in the new words");
+  assert.match(await view.saved(), /^Consent recorded\./u);
+  assert.equal(await fs.readFile(clientFile(s), "utf8"), original);
+  const { caseId, journalWordsRecord } = await peopleClient(s);
+  const expected = { confirmed_at: legacy.confirmed_at, words: 2, agreed_at: agreed };
+  assert.deepEqual((await readJson(consentFile(s))).records[caseId].journal, expected);
+  assert.deepEqual(journalWordsRecord, expected);
+  assert.ok(view.text().includes(`confirmed on ${legacy.confirmed_at} in the earlier words (version 1)`));
+  assert.ok(view.text().includes(`agreed to the current words (version 2) on ${agreed}`));
+});
+
+test("People messages describe the request and the list shows the stored state after a words save fails", { timeout: 25000 }, async (t) => {
+  const warning = "Consent recorded. Saving the version of the words it was given in failed, so the list may show it in the earlier words.";
+
+  await t.test("a withdrawal lands before the words save", async (t) => {
+    const s = await runnerPeopleServer(t, { labels: ["Client"] });
+    const view = await peoplePage(t, s);
+    await view.open();
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const { mkdir } = fs;
+    const mock = t.mock.method(fs, "mkdir", async (dir, ...options) => {
+      if (dir === peopleDir(s)) {
+        entered.resolve();
+        await resume.promise;
+      }
+      return mkdir(dir, ...options);
+    });
+    try {
+      view.confirm();
+      await Promise.race([entered.promise, view.saved().then(() => assert.fail("the words save did not wait"))]);
+      const { caseId, journalRecord, journalConsent } = await peopleClient(s);
+      assert.equal(journalConsent, "confirmed");
+      await body(writeConsent(s, caseId, "journal", "withdraw", journalRecord));
+    } finally { resume.resolve(); mock.mock.restore(); }
+    assert.equal(await view.saved(), warning);
+    assert.match(view.text(), /Journal consent: withdrawn/u);
+  });
+
+  await t.test("unreadable records leave the words version unknown", async (t) => {
+    const s = await runnerPeopleServer(t, { labels: ["Client"] });
+    await fs.mkdir(peopleDir(s), { mode: 0o700 });
+    await fs.writeFile(consentFile(s), "{", { mode: 0o600 });
+    const view = await peoplePage(t, s);
+    await view.open();
+    view.confirm();
+    assert.equal(await view.saved(), warning);
+    assert.match(view.text(), /Journal consent: confirmed \(words version unknown\)/u);
+    assert.match(view.text(), /Journal-tab consent: unreadable/u);
+    view.confirm("Ask again in the new words");
+    assert.equal(await view.saved(), "The new words couldn't be recorded. The list shows the consent as it is on file.");
+    assert.match(view.text(), /Journal consent: confirmed \(words version unknown\)/u);
+  });
+
+  await t.test("records renamed before the failed folder sync show version 2", async (t) => {
+    const s = await runnerPeopleServer(t, { labels: ["Client"] });
+    const view = await peoplePage(t, s);
+    await view.open();
+    const { open } = fs;
+    const mock = t.mock.method(fs, "open", async (file, ...options) => {
+      const handle = await open(file, ...options);
+      if (file === peopleDir(s)) {
+        handle.sync = async () => { throw Object.assign(new Error("Synthetic folder sync failure"), { code: "EIO" }); };
+      }
+      return handle;
+    });
+    try {
+      view.confirm();
+      assert.equal(await view.saved(), warning);
+      assert.equal((await peopleClient(s)).journalConsentWords, 2);
+      assert.match(view.text(), /Journal consent: confirmed \(recorded in the current words, version 2\)/u);
+    } finally { mock.mock.restore(); }
+  });
 });
