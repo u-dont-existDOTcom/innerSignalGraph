@@ -106,6 +106,37 @@ The trial can hold a case for each person you work with, in its own vault (the o
 design: `docs/superpowers/specs/2026-11-23-runner-client-cases-design.md`). Your clients' real InnerSignal records on the server
 are never opened or changed.
 
+Open **People** to see **You** and each client's number, label, journal consent and Journal-tab consent. Add a client by entering
+their label and choosing **Add client**. Choose **Restart** to make the new client selectable in a conversation. People keeps its own
+list. Opening it, adding a client, changing a consent or encountering a folder lock leaves the current conversation as it was.
+People changes no reply code. Its list reads both files without taking the trial folder lock.
+
+`clients.json` keeps the same version 1 format as main so a rollback or an already running server can still read it. The journal
+consent itself remains in `clients.json`. The wording version and Journal-tab consent use `people/consents.json` and a separate
+People lock. Journal withdrawal uses only `clients.json`. Restart and Stop wait while a People change is being saved.
+
+Another program running as you can write into the trial folder and make a People change wait without end. For example, it could
+put a named pipe where the People lock file goes.
+
+- **Started from a terminal:** Press Ctrl+C. If the server is still running after three seconds, the start script sends it
+  SIGTERM. The server waits up to ten more seconds for the People write.
+- **Started from the icon:** Restart and Stop on the page will keep answering that a People change is being saved. Send SIGTERM
+  to the launcher process (`runner-launcher.mjs`), for example with `kill -TERM <launcher-pid>` once you have identified its process
+  ID. The launcher sends SIGTERM to the server and ends it with SIGKILL if it is still running 20 seconds later. The server's
+  People warning goes to its standard error. The launcher records the stop and any forced end in `launcher.log`.
+
+Once the runner has stopped, remove `people/.trial-folder.lock` and start it again.
+
+A program running as you can also swap the `people` folder for a link during a change. That can leave the trial folder's own
+lock behind, and the next start will ask you to remove it. Main's trial folder lock has the same exposure to programs that
+can write into the trial folder.
+
+To record consent, choose **Record**, read the exact words shown to the client, and record their answer only if they agree. A
+standing journal consent recorded in the earlier words offers **Ask again in the new words**. Record the Journal-tab consent
+only while the journal consent stands. If the journal consent stood at the last start, confirming it again can take effect at once.
+Otherwise it takes effect at the next start. Choose **Withdraw** to record a withdrawal of either consent at once. The current
+journal gate handles a journal withdrawal just as it does when the command records one.
+
 ```bash
 node scripts/runner-trial-start.mjs --add-client
 ```
@@ -129,8 +160,8 @@ start, which Restart at the top of the page makes for a runner the icon started;
 A client's journal can inform their replies only through the session-use journal reader (pull request 241), with
 `--response-evidence` on, and only when all three hold for that client at that moment:
 
-1. **Consent.** You confirm that the client agreed to their journal being used in these sessions, and to their words and journal
-   excerpts going to the companies that run the trial's workers (with `--provider mixed`, Anthropic and OpenAI):
+1. **Consent.** Record the client's agreement in **People** or run the terminal command, which shows the same version 2 journal
+   consent words:
 
    ```bash
    node scripts/runner-trial-start.mjs --journal-consent confirm
@@ -138,8 +169,8 @@ A client's journal can inform their replies only through the session-use journal
 
    It lists the clients by number (their labels are on the page) and asks which. `--journal-consent withdraw` records a
    withdrawal, which holds at once, also while the trial runs. A consent gives the client's grant its `session_use` purpose from
-   the next start; a withdrawal drops it at the next start. One of these commands, `--add-client` or a start changes the trial
-   folder at a time; another one meanwhile is refused with a message, and can simply be run again. A command that ended without
+   the next start; a withdrawal drops it at the next start. People, these commands and a start use the same trial folder lock. If People can't take the lock,
+   its error stays in the tab and you can refresh it when the folder is available. A command that ended without
    finishing (a crash, say) leaves its lock behind: the next one names the file, to be removed by hand once no runner-trial
    command is running. One that has done its work and can't look at its lock, or remove it, names the file itself; only a lock file
    that's gone already is let go in silence. One that was stopped and can't either, a start included, names it after what stopped it.

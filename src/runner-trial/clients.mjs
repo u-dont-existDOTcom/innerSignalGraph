@@ -25,6 +25,9 @@ export const COLD_TEST_ATTEMPT_FILE = "cold-test-attempt.json";
 export const QUESTIONS_HELD_BACK_FILE = "questions-held-back.json";
 export const MAX_RUNNER_CLIENTS = 50;
 export const CLIENT_LABEL_MAX = 80;
+export const JOURNAL_CONSENT_WORDS_VERSION = 2;
+export const JOURNAL_CONSENT_WORDS = "InnerSignal may use my journal in these sessions. When it is added, the whole journal goes to OpenAI, whose model (GPT) reads all of it before it is copied in; in the sessions and their tests, my words and excerpts of my journal go to Anthropic and OpenAI, whose models answer, check and write the test's questions.";
+export const TAB_CONSENT_WORDS = "The person who runs these sessions may see my Journal tab on their computer: the days I wrote on, and short passages of my journal in my own words, with their dates.";
 
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
 const CORPUS_ID = /^[A-Za-z0-9:_-]{1,160}$/u;

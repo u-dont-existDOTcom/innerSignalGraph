@@ -460,6 +460,7 @@ const RUNNER_NOT_STOPPED_LINE = "The runner hasn't stopped yet. Reload this page
 const RUNNER_BUSY_WORDS = Object.freeze({ reply: "a reply is being written", deletion: "a case is being deleted" });
 // What the page says when the server refused a Restart or a Stop while work runs, from the kinds it named.
 function runnerBusyText(action, running) {
+  if (Array.isArray(running) && running.includes("people")) return "A People change is being saved: try again in a moment.";
   const what = (Array.isArray(running) ? running : []).filter((kind) => typeof kind === "string" && Object.hasOwn(RUNNER_BUSY_WORDS, kind)).map((kind) => RUNNER_BUSY_WORDS[kind]);
   return `${action === "stop" ? "Stop" : "Restart"} waits while ${what.length ? what.join(" and ") : "the runner is busy"}: try again when it has finished.`;
 }
@@ -540,6 +541,7 @@ function applyRunnerTrial(on) {
     }
   }
   $("#runner-tabs-note").hidden = !on;
+  $("#runner-people-tab").hidden = !on;
   // The usual app's pipeline sentences and its reasoning-depth menu don't apply to the trial; "not emergency care" stays.
   $("#therapy-pipeline-description").hidden = on;
   $("#therapy-processing-mode-label").hidden = on;
@@ -1478,6 +1480,177 @@ function activateTab(id) {
     panel.classList.toggle("active", active);
   }
 }
+
+// People owns its own display and requests. Its updates never refresh the conversation's case menu.
+let peopleBusy = false;
+let peopleListing = null;
+let peopleConsent = null;
+const peopleConsentNames = Object.freeze({ journal: "Journal consent", tab: "Journal-tab consent" });
+const journalConfirmationEffect = "If the journal consent stood when the runner last started, confirming again can take effect at once. Otherwise it takes effect at the next start.";
+const tabConfirmationEffect = "Journal-tab consent counts only while the journal consent stands.";
+
+function renderRunnerPeople() {
+  const rows = (peopleListing?.people ?? []).map((person) => {
+    const item = document.createElement("li");
+    const name = document.createElement("h3");
+    name.textContent = person.kind === "own" ? person.label : `${person.number}. ${person.label}`;
+    item.append(name);
+    if (person.kind === "own") return item;
+    if (!person.ready) {
+      const waiting = document.createElement("p");
+      waiting.textContent = "You can choose this client after the next Restart.";
+      item.append(waiting);
+    }
+    for (const [part, state] of [["journal", person.journalConsent], ["tab", person.tabConsent]]) {
+      const row = document.createElement("div");
+      row.className = "runner-consent-row";
+      const label = document.createElement("span");
+      const wordsUnknown = part === "journal" && state !== "none" && person.journalConsentWords === null;
+      const legacy = part === "journal" && person.journalConsentWords === 1;
+      const dormant = part === "tab" && state === "confirmed" && person.journalConsent !== "confirmed";
+      label.textContent = `${peopleConsentNames[part]}: ${state}`;
+      if (legacy) label.textContent += " (recorded in the earlier words, version 1)";
+      if (part === "journal" && person.journalWordsRecord) {
+        const { confirmed_at, agreed_at, words } = person.journalWordsRecord;
+        label.textContent += Date.parse(agreed_at) === Date.parse(confirmed_at)
+          ? ` (recorded in the current words, version ${words})`
+          : ` (confirmed on ${confirmed_at} in the earlier words (version 1), then agreed to the current words (version ${words}) on ${agreed_at})`;
+      }
+      if (wordsUnknown) label.textContent += " (words version unknown)";
+      if (dormant) label.textContent += " (recorded and out of force until journal consent is confirmed again)";
+      row.append(label);
+      if (state === "unreadable") {
+        item.append(row);
+        continue;
+      }
+      const askAgain = legacy || wordsUnknown;
+      for (const action of (state === "confirmed" ? (askAgain ? ["confirm", "withdraw"] : ["withdraw"]) : ["confirm"])) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "secondary";
+        button.textContent = action === "withdraw" ? "Withdraw" : askAgain ? "Ask again in the new words" : "Record";
+        button.setAttribute("aria-label", `${button.textContent} ${peopleConsentNames[part]} for client ${person.number}`);
+        button.disabled = peopleBusy || (part === "tab" && action === "confirm" && person.journalConsent !== "confirmed");
+        button.addEventListener("click", () => showRunnerConsent(person, part, action, button));
+        row.append(button);
+      }
+      if (part === "tab" && state !== "confirmed" && person.journalConsent !== "confirmed") {
+        const help = document.createElement("span");
+        help.textContent = "Record the journal consent first.";
+        row.append(help);
+      }
+      item.append(row);
+    }
+    return item;
+  });
+  $("#runner-people-list").replaceChildren(...rows);
+  $("#runner-people-refresh").disabled = peopleBusy;
+  $("#runner-add-client-label").disabled = peopleBusy || !peopleListing;
+  $("#runner-add-client-button").disabled = peopleBusy || !peopleListing;
+}
+
+function closeRunnerConsent({ restoreFocus = false } = {}) {
+  if (restoreFocus) peopleConsent?.button.focus({ preventScroll: true });
+  peopleConsent = null;
+  $("#runner-consent-form").hidden = true;
+}
+
+function showRunnerConsent(person, part, action, button) {
+  if (peopleBusy) return;
+  const confirming = action === "confirm";
+  const expected = part === "journal" ? person.journalRecord : person.tabRecord;
+  peopleConsent = { caseId: person.caseId, part, action, expected, words: peopleListing.words.version, button };
+  $("#runner-consent-heading").textContent = `${confirming ? "Record" : "Withdraw"} ${peopleConsentNames[part].toLowerCase()} for ${person.number}. ${person.label}`;
+  $("#runner-consent-words").textContent = confirming ? peopleListing.words[part] : "";
+  const confirmationEffect = part === "journal" ? journalConfirmationEffect : tabConfirmationEffect;
+  $("#runner-consent-effect").textContent = confirming ? confirmationEffect : "A withdrawal holds at once.";
+  $("#runner-consent-record").textContent = confirming ? "Record consent" : "Withdraw consent";
+  $("#runner-consent-form").hidden = false;
+  $("#runner-consent-heading").focus({ preventScroll: true });
+}
+
+async function requestRunnerPeople(url, body) {
+  const options = { referrerPolicy: "same-origin", headers: { accept: "application/json" } };
+  if (body !== undefined) {
+    options.method = "POST";
+    options.headers["content-type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(url, options);
+  const payload = await response.json();
+  if (!response.ok) throw new Error(payload.error || `Request failed with status ${response.status}.`);
+  return payload;
+}
+
+async function updateRunnerPeople(change = null) {
+  if (peopleBusy) return;
+  closeRunnerConsent();
+  peopleBusy = true;
+  renderRunnerPeople();
+  const status = $("#runner-people-status");
+  status.textContent = change ? "Saving…" : "Loading people…";
+  let saved;
+  try {
+    if (change) saved = await change();
+    try {
+      peopleListing = await requestRunnerPeople("/v1/runner/people");
+      status.textContent = saved?.message ?? "";
+    } catch (error) {
+      peopleListing = null;
+      status.textContent = [saved?.message, error.message].filter(Boolean).join(" ");
+    }
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    peopleBusy = false;
+    renderRunnerPeople();
+  }
+}
+
+$("#runner-people-tab").addEventListener("click", () => {
+  if (!runnerTrial.on) return;
+  const panel = $("#runner-people");
+  if ($("#therapy").hidden) activateTab("therapy");
+  else if (!panel.hidden) {
+    panel.hidden = true;
+    $("#runner-people-tab").setAttribute("aria-expanded", "false");
+    closeRunnerConsent();
+    return;
+  }
+  panel.hidden = false;
+  $("#runner-people-tab").setAttribute("aria-expanded", "true");
+  void updateRunnerPeople();
+});
+$("#runner-people-refresh").addEventListener("click", () => void updateRunnerPeople());
+$("#runner-add-client").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const input = $("#runner-add-client-label");
+  void updateRunnerPeople(async () => {
+    await requestRunnerPeople("/v1/runner/people/add", { label: input.value });
+    input.value = "";
+    return { message: "Client added. You can choose them after the next Restart." };
+  });
+});
+$("#runner-consent-cancel").addEventListener("click", () => closeRunnerConsent({ restoreFocus: true }));
+$("#runner-consent-record").addEventListener("click", () => {
+  if (!peopleConsent) return;
+  const { caseId, part, action, words, expected } = peopleConsent;
+  void updateRunnerPeople(async () => {
+    const { changed, wordsNotSavedAt, consentChanged } = await requestRunnerPeople("/v1/runner/consent", { caseId, part, action, expected, ...(action === "confirm" ? { words } : {}) });
+    if (consentChanged) {
+      const lead = changed ? "Consent recorded, then it" : "The consent";
+      return { message: `${lead} changed while this was being saved (for example, from another window or the terminal), so the new words weren't recorded.` };
+    }
+    if (wordsNotSavedAt) {
+      return { message: changed
+        ? "Consent recorded. Saving the version of the words it was given in may not have finished, so the list may show it in the earlier words."
+        : "The new words may not have been saved; this request changed nothing else." };
+    }
+    if (!changed) return { message: "The consent was already in this state." };
+    if (action === "withdraw") return { message: "Consent withdrawn. The withdrawal holds at once." };
+    return { message: `Consent recorded. ${part === "journal" ? journalConfirmationEffect : tabConfirmationEffect}` };
+  });
+});
 
 // The menu of cases (design, point 3), the line at the top of the conversation saying whose case it is, and whether Send works:
 // with the trial on, only once a case is chosen.
