@@ -267,7 +267,7 @@ test("damaged People records refuse only tab changes and leave all main operatio
       for (const action of ["withdraw", "confirm"]) {
         const said = await terminal(s, ["--journal-consent", action], "1");
         assert.match(said, /Recorded: client 1/u);
-        if (action === "confirm") assert.match(said, /Saving the version of the words it was given in may not have finished/u);
+        if (action === "confirm") assert.match(said, /Saving the version of the words it was given in may not have finished, so the People list on the runner's page may show it in the earlier words\./u);
         const { clients } = validateRunnerClients(await readJson(clientFile(s)));
         assert.deepEqual(Object.keys(clients[0].journal.consent).sort(), ["confirmed_at", "withdrawn_at"]);
         assert.equal(clients[0].journal.consent.withdrawn_at === null, action === "confirm");
@@ -1078,7 +1078,7 @@ test("the terminal reports a new confirmation and the current state when the wor
     };
   ` });
   assert.match(said, /Recorded: client 1's journal consent\./u);
-  assert.match(said, /Saving the version of the words it was given in may not have finished/u);
+  assert.match(said, /Saving the version of the words it was given in may not have finished, so the People list on the runner's page may show it in the earlier words\./u);
   assert.match(said, /Client 1 now has journal consent confirmed\./u);
   assert.equal((await peopleClient(s)).journalConsent, "confirmed");
   await assert.rejects(fs.stat(consentFile(s)), { code: "ENOENT" });

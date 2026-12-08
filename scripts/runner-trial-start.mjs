@@ -556,7 +556,7 @@ async function runListCommand(options, home) {
     if (result.consentChanged) {
       console.log("The consent changed while this was being recorded (for example, from the runner's page), so its words weren't recorded.");
     } else if (result.changed) {
-      console.log("Saving the version of the words it was given in may not have finished, so the list may show it in the earlier words.");
+      console.log("Saving the version of the words it was given in may not have finished, so the People list on the runner's page may show it in the earlier words.");
     } else {
       console.log("The new words may not have been saved, and this command changed nothing else.");
     }

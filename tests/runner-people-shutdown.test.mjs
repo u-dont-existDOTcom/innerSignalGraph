@@ -200,12 +200,13 @@ test("two SIGINTs wait for the People write, then end serve.mjs by SIGINT", { ti
   assert.deepEqual((await readRunnerClients(s.home)).clients.map(({ label }) => label), ["Saved before SIGINT"]);
 });
 
-for (const [requests, outcome] of [
-  [["SIGINT", "SIGTERM", "SIGINT"], [0, null]],
-  [["SIGINT", "SIGINT", "SIGTERM"], [null, "SIGINT"]],
-  [["disconnect", "SIGINT"], [0, null]]
+const regression = " (regression check: already right before the second-stop fix)";
+for (const [requests, outcome, titleSuffix] of [
+  [["SIGINT", "SIGTERM", "SIGINT"], [0, null], ""],
+  [["SIGINT", "SIGINT", "SIGTERM"], [null, "SIGINT"], regression],
+  [["disconnect", "SIGINT"], [0, null], regression]
 ]) {
-  test(`the second stop determines the exit for ${requests.join(", ")}`, { timeout: 24_000 }, async (t) => {
+  test(`the second stop determines the exit for ${requests.join(", ")}${titleSuffix}`, { timeout: 24_000 }, async (t) => {
     const s = await startServe(t, { launcher: requests[0] === "disconnect" });
     const pending = addRequest(t, s.base, "Saved before exit");
     await waitFor(() => exists(s.entered), "the write did not stall");
