@@ -87,7 +87,8 @@ export function validateZipPath(name) {
 export function readZipEntries(buffer, {
   maxEntries = 5000,
   maxTotalUncompressedBytes = 64 * 1024 * 1024,
-  maxEntryUncompressedBytes = 32 * 1024 * 1024
+  maxEntryUncompressedBytes = 32 * 1024 * 1024,
+  onlyEntry = null
 } = {}) {
   if (!Buffer.isBuffer(buffer)) buffer = Buffer.from(buffer);
   if (buffer.length < 22) throw new Error("Invalid ZIP: file is too short.");
@@ -103,6 +104,7 @@ export function readZipEntries(buffer, {
   if (centralOffset + centralSize > eocd || centralOffset < 0) throw new Error("Invalid ZIP: central directory is out of bounds.");
 
   const result = new Map();
+  const seen = onlyEntry === null ? null : new Set();
   let cursor = centralOffset;
   let totalUncompressed = 0;
   for (let index = 0; index < totalEntries; index += 1) {
@@ -123,7 +125,8 @@ export function readZipEntries(buffer, {
     const encoding = (flags & 0x0800) ? "utf8" : "utf8";
     const name = buffer.subarray(nameStart, nameEnd).toString(encoding);
     validateZipPath(name);
-    if (result.has(name)) throw new Error(`Invalid ZIP: duplicate entry ${name}.`);
+    if (result.has(name) || seen?.has(name)) throw new Error(`Invalid ZIP: duplicate entry ${name}.`);
+    seen?.add(name);
     const unixMode = (externalAttributes >>> 16) & 0xFFFF;
     if ((unixMode & 0o170000) === 0o120000) throw new Error(`Unsafe ZIP entry: symbolic links are not allowed (${name}).`);
     if (flags & 0x0001) throw new Error(`Unsupported ZIP: encrypted entry ${name}.`);
@@ -132,23 +135,35 @@ export function readZipEntries(buffer, {
     totalUncompressed += uncompressedSize;
     if (totalUncompressed > maxTotalUncompressedBytes) throw new Error("ZIP expands beyond the allowed size.");
 
+    // Selective reads validate the whole directory without opening the other entries.
+    cursor = nameEnd + extraLength + commentLength;
+    if (onlyEntry !== null && name !== onlyEntry) continue;
     if (localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== 0x04034b50) throw new Error(`Invalid ZIP: local header missing for ${name}.`);
     const localNameLength = buffer.readUInt16LE(localOffset + 26);
     const localExtraLength = buffer.readUInt16LE(localOffset + 28);
-    const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+    const localNameStart = localOffset + 30;
+    const localNameEnd = localNameStart + localNameLength;
+    const dataStart = localNameEnd + localExtraLength;
     const dataEnd = dataStart + compressedSize;
     if (dataEnd > buffer.length) throw new Error(`Invalid ZIP: compressed data is out of bounds for ${name}.`);
+    if (onlyEntry !== null && (dataEnd > centralOffset
+      || buffer.readUInt16LE(localOffset + 6) & 0x0001
+      || buffer.readUInt16LE(localOffset + 8) !== method
+      || !buffer.subarray(localNameStart, localNameEnd).equals(buffer.subarray(nameStart, nameEnd))
+      || (method === 0 && compressedSize !== uncompressedSize))) {
+      throw new Error(`Invalid ZIP: inconsistent local record for ${name}.`);
+    }
     const compressed = buffer.subarray(dataStart, dataEnd);
     let data;
     try {
-      data = method === 0 ? Buffer.from(compressed) : inflateRawSync(compressed);
+      const limits = onlyEntry === null ? undefined : { maxOutputLength: Math.max(1, uncompressedSize) };
+      data = method === 0 ? Buffer.from(compressed) : inflateRawSync(compressed, limits);
     } catch (error) {
-      throw new Error(`Invalid ZIP: cannot inflate ${name}: ${error.message}`);
+      throw new Error(`Invalid ZIP: cannot inflate ${name}: ${error.message}`, onlyEntry === null ? undefined : { cause: error });
     }
     if (data.length !== uncompressedSize) throw new Error(`Invalid ZIP: size mismatch for ${name}.`);
     if (crc32(data) !== expectedCrc) throw new Error(`Invalid ZIP: CRC mismatch for ${name}.`);
     if (!name.endsWith("/")) result.set(name, data);
-    cursor = nameEnd + extraLength + commentLength;
   }
   if (cursor !== centralOffset + centralSize) throw new Error("Invalid ZIP: central directory length mismatch.");
   return result;

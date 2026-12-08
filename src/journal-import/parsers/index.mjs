@@ -9,6 +9,7 @@ import { JOURNAL_GRAPH_CONTRACT } from "../contracts.mjs";
 const parserDirectory = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(parserDirectory, "../../..");
 const childModule = path.join(parserDirectory, "parser-child.mjs");
+const zipModule = path.join(projectRoot, "src/core/zip.mjs");
 const defaults = JOURNAL_GRAPH_CONTRACT.source_defaults;
 const pdfjsPackage = JSON.parse(readFileSync(path.join(projectRoot, "node_modules/pdfjs-dist/package.json"), "utf8"));
 const SUPPORTED = Object.freeze({
@@ -53,7 +54,9 @@ export async function parseSourceFile({
   invariant((inputPath === null) !== (inputBytes === null), "SOURCE_INPUT_INVALID");
   if (inputBytes === null) invariant(typeof inputPath === "string" && path.isAbsolute(inputPath), "SOURCE_PATH_MUST_BE_ABSOLUTE");
   else invariant(inputBytes instanceof Uint8Array, "SOURCE_INPUT_INVALID");
-  invariant(Object.hasOwn(SUPPORTED, format), "SOURCE_FORMAT_UNSUPPORTED");
+  // Word is registered for the runner's bytes-only preview. Existing path imports keep their formats.
+  const wordPreview = format === "docx" && inputBytes !== null;
+  invariant(wordPreview || Object.hasOwn(SUPPORTED, format), "SOURCE_FORMAT_UNSUPPORTED");
   invariant(Number.isSafeInteger(timeoutMs) && timeoutMs > 0, "PARSER_TIMEOUT_INVALID");
   invariant(Number.isSafeInteger(byteLimit) && byteLimit > 0, "SOURCE_BYTE_LIMIT_INVALID");
   invariant(Number.isSafeInteger(pageLimit) && pageLimit > 0, "SOURCE_PAGE_LIMIT_INVALID");
@@ -71,6 +74,7 @@ export async function parseSourceFile({
         `--max-old-space-size=${memoryLimitMb}`,
         "--permission",
         ...(inputBytes === null ? [`--allow-fs-read=${inputPath}`] : []),
+        ...(wordPreview ? [`--allow-fs-read=${zipModule}`] : []),
         `--allow-fs-read=${parserDirectory}`,
         `--allow-fs-read=${path.join(projectRoot, "node_modules")}`
       ],
