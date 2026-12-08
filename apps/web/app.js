@@ -1643,8 +1643,8 @@ $("#runner-consent-record").addEventListener("click", () => {
     }
     if (wordsNotSavedAt) {
       return { message: changed
-        ? "Consent recorded. Saving the version of the words it was given in failed, so the list may show it in the earlier words."
-        : "The new words couldn't be recorded; this request changed nothing else." };
+        ? "Consent recorded. Saving the version of the words it was given in may not have finished, so the list may show it in the earlier words."
+        : "The new words may not have been saved; this request changed nothing else." };
     }
     if (!changed) return { message: "The consent was already in this state." };
     if (action === "withdraw") return { message: "Consent withdrawn. The withdrawal holds at once." };

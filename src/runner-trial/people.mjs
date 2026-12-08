@@ -233,6 +233,6 @@ export async function recordRunnerConsent({ trialDir, caseId, number, part, acti
     return { changed, state, ...await saveJournalWords(trialDir, journal) };
   } catch (error) {
     if (error.code === "RUNNER_CONSENT_CLOCK_BEHIND") throw error;
-    return { changed, state, wordsNotSavedAt: record.confirmed_at };
+    return { changed, state, wordsNotSavedAt: record.confirmed_at, caseId: journal.id };
   }
 }

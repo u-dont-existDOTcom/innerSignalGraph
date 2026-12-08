@@ -40,9 +40,10 @@ async function startServe(t, { launcher }) {
   const entered = path.join(home, "test-writing");
   const leave = path.join(home, "test-resume");
   const closing = path.join(home, "test-closing");
+  const stops = path.join(home, "test-stop-requests");
   const preload = `
     import fs from "node:fs/promises";
-    import { writeFileSync } from "node:fs";
+    import { appendFileSync, writeFileSync } from "node:fs";
     import http from "node:http";
     import { setTimeout as delay } from "node:timers/promises";
     const rename = fs.rename;
@@ -52,6 +53,12 @@ async function startServe(t, { launcher }) {
         while (!(await fs.access(${JSON.stringify(leave)}).then(() => true, () => false))) await delay(15);
       }
       return rename(from, to);
+    };
+    const emit = process.emit;
+    process.emit = function (event, ...args) {
+      const handled = emit.call(this, event, ...args);
+      if (["SIGINT", "SIGTERM", "disconnect"].includes(event)) appendFileSync(${JSON.stringify(stops)}, event + "\\n");
+      return handled;
     };
     const close = http.Server.prototype.close;
     http.Server.prototype.close = function (...args) {
@@ -77,7 +84,7 @@ async function startServe(t, { launcher }) {
     waitFor(() => stdout.includes("IPv4 fallback:"), "serve.mjs did not listen"),
     exited.then(() => assert.fail(stderr))
   ]);
-  return { child, exited, home, entered, leave, closing, stderr: () => stderr,
+  return { child, exited, home, entered, leave, closing, stops, stderr: () => stderr,
     base: `http://127.0.0.1:${port}`, ipv6: stdout.includes("IPv6 localhost enabled") ? `http://[::1]:${port}` : null };
 }
 
@@ -141,7 +148,8 @@ test("serve.mjs exits after a second stop and a ten-second wait if a connected P
   await waitFor(() => exists(s.entered), "the write did not stall");
   assert.equal(s.child.kill("SIGINT"), true);
   await waitFor(() => exists(s.closing), "the real server did not start closing");
-  // A later signal starts the bound even when the connection to the hung POST stays open.
+  // An early timer started at SIGINT will expire too soon after SIGTERM.
+  await delay(2000);
   const start = performance.now();
   assert.equal(s.child.kill("SIGTERM"), true);
   const ended = await Promise.race([s.exited, delay(14_000, null, { ref: false })]);
@@ -191,3 +199,32 @@ test("two SIGINTs wait for the People write, then end serve.mjs by SIGINT", { ti
   assert.equal(await exists(lock), false);
   assert.deepEqual((await readRunnerClients(s.home)).clients.map(({ label }) => label), ["Saved before SIGINT"]);
 });
+
+for (const [requests, outcome] of [
+  [["SIGINT", "SIGTERM", "SIGINT"], [0, null]],
+  [["SIGINT", "SIGINT", "SIGTERM"], [null, "SIGINT"]],
+  [["disconnect", "SIGINT"], [0, null]]
+]) {
+  test(`the second stop determines the exit for ${requests.join(", ")}`, { timeout: 24_000 }, async (t) => {
+    const s = await startServe(t, { launcher: requests[0] === "disconnect" });
+    const pending = addRequest(t, s.base, "Saved before exit");
+    await waitFor(() => exists(s.entered), "the write did not stall");
+    pending.request.destroy();
+    assert.equal((await pending.result).code, "ECONNRESET");
+    const delivered = [];
+    for (const request of requests) {
+      if (request === "disconnect") s.child.disconnect();
+      else assert.equal(s.child.kill(request), true);
+      delivered.push(request);
+      await waitFor(async () => (await fs.readFile(s.stops, "utf8").catch(() => "")) === delivered.join("\n") + "\n",
+        `serve.mjs did not handle ${delivered.join(", ")}`);
+    }
+    assert.equal(s.child.exitCode, null);
+    assert.equal(s.child.signalCode, null);
+    const lock = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
+    assert.equal(await exists(lock), true);
+    await fs.writeFile(s.leave, "");
+    assert.deepEqual(await s.exited, outcome, s.stderr());
+    assert.equal(await exists(lock), false);
+  });
+}

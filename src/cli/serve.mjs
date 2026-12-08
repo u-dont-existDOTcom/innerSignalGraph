@@ -17,14 +17,18 @@ async function shutdown() {
   await listener?.close();
   privateRuntime?.close();
 }
-const stopSignals = new Set();
+let firstStopSignal;
+let secondStop = false;
 let exitSignal = null;
 let exiting = false;
 function stopServer(signal) {
-  runnerPeopleWrites.stop();
-  if (signal) {
-    if (stopSignals.has(signal)) exitSignal ??= signal;
-    stopSignals.add(signal);
+  if (secondStop) return;
+  if (closing) {
+    secondStop = true;
+    if (signal && signal === firstStopSignal) exitSignal = signal;
+  } else {
+    firstStopSignal = signal;
+    runnerPeopleWrites.stop();
   }
   // The first call waits for the listeners. A later call skips that wait, as on main.
   void shutdown().then(() => runnerPeopleWrites.waitForWrites()).then((finished) => {

@@ -547,12 +547,19 @@ async function runListCommand(options, home) {
     : "Number of the client who withdrew their journal consent: ")).trim();
   if (!/^[1-9][0-9]{0,2}$/u.test(answer)) throw new StartError("That isn't a client's number; nothing was changed.");
   const result = await changeTerminalJournalConsent({ home, number: Number(answer), action: options.journalConsent });
+  const wordsIncomplete = result.consentChanged || result.wordsNotSavedAt;
   if (!result.changed && !result.wordsChanged) {
-    if (!result.consentChanged) console.log(`Nothing changed: client ${answer} has ${CONSENT_WORDS[result.state]}.`);
+    if (!wordsIncomplete) console.log(`Nothing changed: client ${answer} has ${CONSENT_WORDS[result.state]}.`);
   } else if (options.journalConsent === "confirm") console.log(`Recorded: client ${answer}'s journal consent. If the consent stood when the runner last started, it can take effect at once; otherwise at the next start. Their journal is used only once it has a copy here that passed its cold test.`);
   else console.log(`Recorded: client ${answer} withdrew their journal consent. From now on no retrieval or delivery uses their journal, also while the trial runs.`);
-  if (result.consentChanged) {
-    console.log("The consent changed while this was being recorded (for example, from the runner's page), so its words weren't recorded.");
+  if (wordsIncomplete) {
+    if (result.consentChanged) {
+      console.log("The consent changed while this was being recorded (for example, from the runner's page), so its words weren't recorded.");
+    } else if (result.changed) {
+      console.log("Saving the version of the words it was given in may not have finished, so the list may show it in the earlier words.");
+    } else {
+      console.log("The new words may not have been saved, and this command changed nothing else.");
+    }
     try {
       const { clients: current } = await readClientList(checkTrialHome(home));
       const index = current.findIndex(({ case_id }) => case_id === result.caseId);
@@ -565,7 +572,6 @@ async function runListCommand(options, home) {
   if (agreement && Date.parse(agreement.agreed_at) !== Date.parse(agreement.confirmed_at)) {
     console.log(`Journal consent was confirmed on ${agreement.confirmed_at} in the earlier words (version 1); the client agreed to the current words (version ${agreement.words}) on ${agreement.agreed_at}.`);
   }
-  if (result.wordsNotSavedAt) console.log("Saving the version of the words failed, so the record may still show the earlier words.");
   return 0;
 }
 
