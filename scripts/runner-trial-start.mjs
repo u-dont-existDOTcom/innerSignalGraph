@@ -358,7 +358,7 @@ export async function addClient({ home, label, now = () => new Date(), lockWaitM
 
 // Start and the running page record consent through the same list writer and lock.
 export async function setJournalConsent(options) {
-  const { wordsChanged, journalWordsRecord, ...result } = await changeTerminalJournalConsent(options);
+  const { wordsChanged, journalWordsRecord, caseId, ...result } = await changeTerminalJournalConsent(options);
   return result;
 }
 
@@ -547,9 +547,20 @@ async function runListCommand(options, home) {
     : "Number of the client who withdrew their journal consent: ")).trim();
   if (!/^[1-9][0-9]{0,2}$/u.test(answer)) throw new StartError("That isn't a client's number; nothing was changed.");
   const result = await changeTerminalJournalConsent({ home, number: Number(answer), action: options.journalConsent });
-  if (!result.changed && !result.wordsChanged) console.log(`Nothing changed: client ${answer} has ${CONSENT_WORDS[result.state]}.`);
-  else if (options.journalConsent === "confirm") console.log(`Recorded: client ${answer}'s journal consent. If the consent stood when the runner last started, it can take effect at once; otherwise at the next start. Their journal is used only once it has a copy here that passed its cold test.`);
+  if (!result.changed && !result.wordsChanged) {
+    if (!result.consentChanged) console.log(`Nothing changed: client ${answer} has ${CONSENT_WORDS[result.state]}.`);
+  } else if (options.journalConsent === "confirm") console.log(`Recorded: client ${answer}'s journal consent. If the consent stood when the runner last started, it can take effect at once; otherwise at the next start. Their journal is used only once it has a copy here that passed its cold test.`);
   else console.log(`Recorded: client ${answer} withdrew their journal consent. From now on no retrieval or delivery uses their journal, also while the trial runs.`);
+  if (result.consentChanged) {
+    console.log("The consent changed while this was being recorded (for example, from the runner's page), so its words weren't recorded.");
+    try {
+      const { clients: current } = await readClientList(checkTrialHome(home));
+      const index = current.findIndex(({ case_id }) => case_id === result.caseId);
+      if (index === -1) console.log(`Client ${answer} is no longer on the list.`);
+      else console.log(`Client ${index + 1} now has ${CONSENT_WORDS[journalConsentState(current[index])]}.`);
+    } catch { console.log("The client list couldn't be read."); }
+    return 0;
+  }
   const agreement = result.journalWordsRecord;
   if (agreement && Date.parse(agreement.agreed_at) !== Date.parse(agreement.confirmed_at)) {
     console.log(`Journal consent was confirmed on ${agreement.confirmed_at} in the earlier words (version 1); the client agreed to the current words (version ${agreement.words}) on ${agreement.agreed_at}.`);

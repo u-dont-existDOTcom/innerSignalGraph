@@ -81,10 +81,10 @@ async function startServe(t, { launcher }) {
     base: `http://127.0.0.1:${port}`, ipv6: stdout.includes("IPv6 localhost enabled") ? `http://[::1]:${port}` : null };
 }
 
-function addRequest(t, base, label, { split = false } = {}) {
-  const payload = JSON.stringify({ label });
-  const request = http.request(base + add, { method: "POST", headers: {
-    origin: base, "content-type": "application/json", "content-length": Buffer.byteLength(payload),
+function postRequest(t, base, route, input, { split = false } = {}) {
+  const payload = JSON.stringify(input);
+  const request = http.request(base + route, { method: "POST", headers: {
+    origin: base, "content-type": "application/json", "content-length": Buffer.byteLength(payload), connection: "close",
     ...(split ? { expect: "100-continue" } : {})
   } });
   t.after(() => request.destroy());
@@ -98,6 +98,8 @@ function addRequest(t, base, label, { split = false } = {}) {
   else request.end(payload);
   return { request, result, continued, complete: () => request.end(payload.slice(1)) };
 }
+
+const addRequest = (t, base, label, options) => postRequest(t, base, add, { label }, options);
 
 for (const launcher of [false, true]) {
   test(`serve.mjs waits for a disconnected People write after ${launcher ? "its launcher channel closes" : "SIGINT and a second signal"}`, { timeout: 24_000 }, async (t) => {
@@ -133,18 +135,59 @@ for (const launcher of [false, true]) {
   });
 }
 
-test("serve.mjs exits after ten seconds and logs once if a People write never ends", { timeout: 24_000 }, async (t) => {
+test("serve.mjs exits after a second stop and a ten-second wait if a connected People write never ends", { timeout: 24_000 }, async (t) => {
   const s = await startServe(t, { launcher: false });
   const pending = addRequest(t, s.base, "Stalled write");
   await waitFor(() => exists(s.entered), "the write did not stall");
-  const start = performance.now();
   assert.equal(s.child.kill("SIGINT"), true);
   await waitFor(() => exists(s.closing), "the real server did not start closing");
-  // Keep the connection open as well, so waiting for the listener alone would never exit.
+  // A later signal starts the bound even when the connection to the hung POST stays open.
+  const start = performance.now();
+  assert.equal(s.child.kill("SIGTERM"), true);
   const ended = await Promise.race([s.exited, delay(14_000, null, { ref: false })]);
   assert.deepEqual(ended, [0, null], s.stderr());
-  assert.ok(performance.now() - start >= 9800, "the bound started at shutdown");
+  assert.ok(performance.now() - start >= 9800, "the bound started at the second stop");
   assert.equal(s.stderr().split("\n").filter((line) => line === warning).length, 1);
   assert.ok(await exists(path.join(s.home, TRIAL_FOLDER_LOCK_FILE)));
   assert.ok((await pending.result) instanceof Error);
+});
+
+test("the first SIGTERM lets an active request finish before starting the People wait", { timeout: 34_000 }, async (t) => {
+  const s = await startServe(t, { launcher: false });
+  const pending = addRequest(t, s.ipv6 ?? s.base, "Stalled write");
+  await waitFor(() => exists(s.entered), "the write did not stall");
+  pending.request.destroy();
+  assert.equal((await pending.result).code, "ECONNRESET");
+
+  const active = postRequest(t, s.base, "/v1/runner/stop", { confirmed: true }, { split: true });
+  await active.continued;
+  assert.equal(s.child.kill("SIGTERM"), true);
+  await waitFor(() => exists(s.closing), "the server did not start closing");
+  await Promise.race([s.exited.then(() => assert.fail("the People timeout cut off an active request")), delay(10_250)]);
+  const finishedAt = performance.now();
+  active.complete();
+  assert.deepEqual(await active.result, {
+    status: 409, body: { error: "This runner was started from a terminal: restart or stop it there.", code: "RUNNER_STARTED_FROM_TERMINAL" }
+  });
+  assert.deepEqual(await Promise.race([s.exited, delay(14_000, null, { ref: false })]), [0, null], s.stderr());
+  assert.ok(performance.now() - finishedAt >= 9800, "the People bound started after the active request finished");
+  assert.equal(s.stderr().split("\n").filter((line) => line === warning).length, 1);
+});
+
+test("two SIGINTs wait for the People write, then end serve.mjs by SIGINT", { timeout: 24_000 }, async (t) => {
+  const s = await startServe(t, { launcher: false });
+  const pending = addRequest(t, s.base, "Saved before SIGINT");
+  await waitFor(() => exists(s.entered), "the write did not stall");
+  const lock = path.join(s.home, TRIAL_FOLDER_LOCK_FILE);
+  pending.request.destroy();
+  assert.equal((await pending.result).code, "ECONNRESET");
+  assert.equal(s.child.kill("SIGINT"), true);
+  await waitFor(() => exists(s.closing), "the server did not start closing");
+  assert.equal(s.child.kill("SIGINT"), true);
+  await Promise.race([s.exited.then(() => assert.fail("the second SIGINT cut the write short")), delay(150)]);
+  assert.equal(await exists(lock), true);
+  await fs.writeFile(s.leave, "");
+  assert.deepEqual(await s.exited, [null, "SIGINT"], s.stderr());
+  assert.equal(await exists(lock), false);
+  assert.deepEqual((await readRunnerClients(s.home)).clients.map(({ label }) => label), ["Saved before SIGINT"]);
 });

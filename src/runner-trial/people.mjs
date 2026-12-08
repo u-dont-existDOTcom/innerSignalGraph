@@ -27,25 +27,27 @@ export { writePrivateFile };
 // Share the count across listeners. Shutdown stops admission and gives all callers the same bounded wait.
 export function createRunnerPeopleWrites() {
   let count = 0;
-  let stopped = null;
+  let stopping = false;
+  let wait = null;
   let drained;
   return {
     get count() { return count; },
-    get stopping() { return stopped !== null; },
+    get stopping() { return stopping; },
     start() { count += 1; },
     finish() {
       count -= 1;
       if (count === 0) drained?.();
     },
-    stop() {
-      stopped ??= count === 0 ? Promise.resolve(true) : new Promise((resolve) => {
+    stop() { stopping = true; },
+    waitForWrites() {
+      wait ??= count === 0 ? Promise.resolve(true) : new Promise((resolve) => {
         const timer = setTimeout(() => resolve(false), 10_000);
         drained = () => {
           clearTimeout(timer);
           resolve(true);
         };
       });
-      return stopped;
+      return wait;
     }
   };
 }
@@ -140,7 +142,15 @@ function assertCurrentConsent(expected, record) {
   }
 }
 
+function assertConsentClock(record, at) {
+  if (record === null) return;
+  const time = Date.parse(at);
+  const behind = record.withdrawn_at === null ? time < Date.parse(record.confirmed_at) : time <= Date.parse(record.withdrawn_at);
+  if (behind) throw fail("RUNNER_CONSENT_CLOCK_BEHIND", "Nothing changed: this computer's clock isn't past this consent's last recorded change. Check the clock, then try again.");
+}
+
 function changedConsent(record, action, at) {
+  assertConsentClock(record, at);
   return action === "confirm" ? { confirmed_at: at, withdrawn_at: null } : { ...record, withdrawn_at: at };
 }
 
@@ -189,10 +199,11 @@ function saveJournalWords(trialDir, { id, record, changed, at }) {
   return withPeopleLock(trialDir, async (directory, records) => {
     const { clients } = await readRunnerClients(trialDir);
     const client = clients.find(({ case_id }) => case_id === id);
-    if (!client || !sameConsentRecord(record, client.journal.consent)) return { wordsNotSavedAt: record.confirmed_at };
+    if (!client || !sameConsentRecord(record, client.journal.consent)) return { consentChanged: true, caseId: id };
     const extra = records[id] ?? { journal: null, tab: null };
     const standingWords = matchingJournalWords(record, extra);
     if (!changed && standingWords) return { journalWordsRecord: standingWords };
+    if (!changed) assertConsentClock(client.journal.consent, at);
     const journalWordsRecord = { confirmed_at: record.confirmed_at, words: JOURNAL_CONSENT_WORDS_VERSION, agreed_at: at };
     extra.journal = journalWordsRecord;
     records[id] = extra;
@@ -218,6 +229,10 @@ export async function recordRunnerConsent({ trialDir, caseId, number, part, acti
   const { record, changed, state } = journal;
   if (action === "withdraw") return { changed, state };
 
-  const wordsResult = await saveJournalWords(trialDir, journal).catch(() => ({ wordsNotSavedAt: record.confirmed_at }));
-  return { changed, state, ...wordsResult };
+  try {
+    return { changed, state, ...await saveJournalWords(trialDir, journal) };
+  } catch (error) {
+    if (error.code === "RUNNER_CONSENT_CLOCK_BEHIND") throw error;
+    return { changed, state, wordsNotSavedAt: record.confirmed_at };
+  }
 }

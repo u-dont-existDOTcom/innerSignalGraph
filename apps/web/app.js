@@ -1636,11 +1636,15 @@ $("#runner-consent-record").addEventListener("click", () => {
   if (!peopleConsent) return;
   const { caseId, part, action, words, expected } = peopleConsent;
   void updateRunnerPeople(async () => {
-    const { changed, wordsNotSavedAt } = await requestRunnerPeople("/v1/runner/consent", { caseId, part, action, expected, ...(action === "confirm" ? { words } : {}) });
+    const { changed, wordsNotSavedAt, consentChanged } = await requestRunnerPeople("/v1/runner/consent", { caseId, part, action, expected, ...(action === "confirm" ? { words } : {}) });
+    if (consentChanged) {
+      const lead = changed ? "Consent recorded, then it" : "The consent";
+      return { message: `${lead} changed while this was being saved (for example, from another window or the terminal), so the new words weren't recorded.` };
+    }
     if (wordsNotSavedAt) {
       return { message: changed
         ? "Consent recorded. Saving the version of the words it was given in failed, so the list may show it in the earlier words."
-        : "The new words couldn't be recorded. The list shows the consent as it is on file." };
+        : "The new words couldn't be recorded; this request changed nothing else." };
     }
     if (!changed) return { message: "The consent was already in this state." };
     if (action === "withdraw") return { message: "Consent withdrawn. The withdrawal holds at once." };

@@ -17,18 +17,27 @@ async function shutdown() {
   await listener?.close();
   privateRuntime?.close();
 }
-function stopServer() {
-  const peopleFinished = runnerPeopleWrites.stop();
-  if (!closing) {
-    // A stalled write can also keep a listener open. Apply the bound even if its browser is still connected.
-    void peopleFinished.then((finished) => {
-      if (!finished) {
-        console.error("A People change may not have finished and the trial folder's lock may have been left.");
-        process.exit(0);
-      }
-    });
+const stopSignals = new Set();
+let exitSignal = null;
+let exiting = false;
+function stopServer(signal) {
+  runnerPeopleWrites.stop();
+  if (signal) {
+    if (stopSignals.has(signal)) exitSignal ??= signal;
+    stopSignals.add(signal);
   }
-  void shutdown().then(() => peopleFinished).then(() => process.exit(0));
+  // The first call waits for the listeners. A later call skips that wait, as on main.
+  void shutdown().then(() => runnerPeopleWrites.waitForWrites()).then((finished) => {
+    if (exiting) return;
+    exiting = true;
+    if (!finished) console.error("A People change may not have finished and the trial folder's lock may have been left.");
+    if (exitSignal) {
+      process.removeListener(exitSignal, stopServer);
+      process.kill(process.pid, exitSignal);
+    } else {
+      process.exit(0);
+    }
+  });
 }
 // The runner trial's launcher (scripts/runner-launcher.mjs), only with the trial and INNER_SIGNAL_RUNNER_LAUNCHER on: its IPC channel
 // carries the page's Restart and Stop to it, and without the channel the server doesn't start, so the page never offers either in vain.

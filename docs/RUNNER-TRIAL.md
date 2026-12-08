@@ -116,8 +116,16 @@ consent itself remains in `clients.json`. The wording version and Journal-tab co
 People lock. Journal withdrawal uses only `clients.json`. Restart and Stop wait while a People change is being saved.
 
 Another program running as you can write into the trial folder and make a People change wait without end. For example, it could
-put a named pipe where the People lock file goes. Restart and Stop will keep answering that a People change is being saved.
-Press Ctrl+C in the terminal to end the runner after the 10-second wait. Remove `people/.trial-folder.lock` and start the runner again.
+put a named pipe where the People lock file goes.
+
+- **Started from a terminal:** Press Ctrl+C. If the server is still running after three seconds, the start script sends it
+  SIGTERM. The server waits up to ten more seconds for the People write.
+- **Started from the icon:** Restart and Stop on the page will keep answering that a People change is being saved. Send SIGTERM
+  to the launcher process (`runner-launcher.mjs`), for example with `kill -TERM <launcher-pid>` once you have identified its process
+  ID. The launcher sends SIGTERM to the server and ends it with SIGKILL if it is still running 20 seconds later. The server's
+  People warning goes to its standard error. The launcher records the stop and any forced end in `launcher.log`.
+
+Once the runner has stopped, remove `people/.trial-folder.lock` and start it again.
 
 A program running as you can also swap the `people` folder for a link during a change. That can leave the trial folder's own
 lock behind, and the next start will ask you to remove it. Main's trial folder lock has the same exposure to programs that

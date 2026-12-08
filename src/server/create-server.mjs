@@ -256,6 +256,7 @@ const RUNNER_PEOPLE_FAILURES = Object.freeze({
   RUNNER_CASE_UNKNOWN: [404],
   RUNNER_CONSENT_WORDS_OUTDATED: [409],
   RUNNER_CONSENT_CHANGED: [409],
+  RUNNER_CONSENT_CLOCK_BEHIND: [409],
   RUNNER_CONSENT_RECORDS_INVALID: [500],
   RUNNER_PEOPLE_LOCKED: [409],
   RUNNER_PEOPLE_LOCK_LEFT: [409],
@@ -780,8 +781,11 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
               return send(res, 201, { number });
             }
             const { caseId, part, action, words, expected } = input;
-            const { changed, state, wordsChanged, wordsNotSavedAt } = await recordRunnerConsent({ trialDir, caseId, part, action, words, expected });
-            return send(res, 200, { state, changed: changed || wordsChanged === true, ...(wordsNotSavedAt ? { wordsNotSavedAt } : {}) });
+            const { changed, state, wordsChanged, wordsNotSavedAt, consentChanged } = await recordRunnerConsent({ trialDir, caseId, part, action, words, expected });
+            return send(res, 200, {
+              state, changed: changed || wordsChanged === true,
+              ...(wordsNotSavedAt ? { wordsNotSavedAt } : {}), ...(consentChanged ? { consentChanged } : {})
+            });
           } finally {
             peopleWrites.finish();
           }

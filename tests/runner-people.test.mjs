@@ -25,6 +25,10 @@ const WORDS = {
   journal: "InnerSignal may use my journal in these sessions. When it is added, the whole journal goes to OpenAI, whose model (GPT) reads all of it before it is copied in; in the sessions and their tests, my words and excerpts of my journal go to Anthropic and OpenAI, whose models answer, check and write the test's questions.",
   tab: "The person who runs these sessions may see my Journal tab on their computer: the days I wrote on, and short passages of my journal in my own words, with their dates."
 };
+const CLOCK_REFUSAL = {
+  code: "RUNNER_CONSENT_CLOCK_BEHIND",
+  error: "Nothing changed: this computer's clock isn't past this consent's last recorded change. Check the clock, then try again."
+};
 const readJson = async (file) => JSON.parse(await fs.readFile(file, "utf8"));
 
 async function body(response, expected = 200) {
@@ -317,13 +321,12 @@ test("the words record requires a UTC agreement at or after main's confirmation"
   }
 });
 
-test("journal and Journal-tab consent use the given clock, including equal and earlier confirmations", async (t) => {
+test("journal and Journal-tab writes refuse a clock behind the last consent change", async (t) => {
   const s = await runnerPeopleServer(t, { labels: ["Client"] });
   const { caseId } = await peopleClient(s);
-  const first = "2026-12-02T09:10:11.123Z";
-  const beforeFirst = "2026-12-02T09:10:11.122Z";
-  const time = () => new Date(first);
-  t.mock.timers.enable({ apis: ["Date"], now: time() });
+  const first = Date.parse("2026-12-02T09:10:11.123Z");
+  const at = (offset) => new Date(first + offset).toISOString();
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(first) });
   await body(writeConsent(s, caseId, "journal", "confirm"));
   await body(writeConsent(s, caseId, "tab", "confirm"));
   const list = await readRunnerClients(s.home);
@@ -332,37 +335,63 @@ test("journal and Journal-tab consent use the given clock, including equal and e
   const gate = createRunnerJournalGate({
     trialDir: s.home, caseAccessService: null, readerFor: () => assert.fail("the receipt is absent")
   });
-  const gateReason = async () => (await gate.freezeResponseEvidenceJournal({ caseId })).omissions[0].reason;
-  const { journalRecord, tabRecord } = await peopleClient(s);
+  const standing = await peopleClient(s);
   const before = await snapshot(s);
-  t.mock.timers.setTime(Date.parse(beforeFirst));
-  assert.equal((await body(writeConsent(s, caseId, "journal", "withdraw", journalRecord), 500)).code, "RUNNER_CLIENTS_UNWRITTEN");
-  const refused = await terminal(s, ["--journal-consent", "withdraw"], "1", { setup: setChildClock(beforeFirst), code: 1 });
-  assert.match(refused, /client list may not have been written/u);
-  assert.equal((await body(writeConsent(s, caseId, "tab", "withdraw", tabRecord), 500)).code, "RUNNER_CONSENT_RECORDS_INVALID");
-  assert.deepEqual(await snapshot(s), before);
-  assert.equal(await gateReason(), "cold_test_receipt_missing", "the gate still sees a standing journal consent");
-
-  let standingAt = first;
-  for (const next of [first, beforeFirst]) {
-    t.mock.timers.setTime(Date.parse(first));
-    const { journalRecord, tabRecord } = await peopleClient(s);
-    assert.equal(journalRecord.confirmed_at, standingAt);
-    await body(writeConsent(s, caseId, "tab", "withdraw", tabRecord));
-    await body(writeConsent(s, caseId, "journal", "withdraw", journalRecord));
-    const withdrawn = await peopleClient(s);
-    assert.equal(withdrawn.journalRecord.withdrawn_at, first);
-    assert.equal(withdrawn.tabRecord.withdrawn_at, first);
-    t.mock.timers.setTime(Date.parse(next));
-    await body(writeConsent(s, caseId, "journal", "confirm", withdrawn.journalRecord));
-    await body(writeConsent(s, caseId, "tab", "confirm", withdrawn.tabRecord));
-    const expected = { confirmed_at: next, withdrawn_at: null };
-    const renewed = await peopleClient(s);
-    assert.deepEqual(renewed.journalRecord, expected);
-    assert.deepEqual(renewed.tabRecord, expected);
-    assert.deepEqual(renewed.journalWordsRecord, { confirmed_at: next, words: 2, agreed_at: next });
-    standingAt = next;
+  t.mock.timers.setTime(first - 1);
+  for (const part of ["journal", "tab"]) {
+    const expected = standing[part + "Record"];
+    assert.deepEqual(await body(writeConsent(s, caseId, part, "withdraw", expected), 409), CLOCK_REFUSAL);
+    assert.deepEqual(await body(writeConsent(s, caseId, part, "confirm", expected)), { changed: false, state: "confirmed" });
+    assert.deepEqual(await snapshot(s), before);
   }
+  const reason = (await gate.freezeResponseEvidenceJournal({ caseId })).omissions[0].reason;
+  assert.equal(reason, "cold_test_receipt_missing", "the gate still sees a standing journal consent");
+
+  for (const part of ["journal", "tab"]) {
+    const original = standing[part + "Record"];
+    t.mock.timers.setTime(first + 5);
+    await body(writeConsent(s, caseId, part, "withdraw", original));
+    const withdrawn = (await peopleClient(s))[part + "Record"];
+    assert.equal(withdrawn.withdrawn_at, at(5));
+    const bytes = await snapshot(s);
+    for (const offset of [0, 5]) {
+      t.mock.timers.setTime(first + offset);
+      assert.deepEqual(await body(writeConsent(s, caseId, part, "confirm", withdrawn), 409), CLOCK_REFUSAL);
+      assert.deepEqual(await snapshot(s), bytes);
+    }
+    t.mock.timers.setTime(first + 6);
+    await body(writeConsent(s, caseId, part, "confirm", withdrawn));
+    assert.deepEqual((await peopleClient(s))[part + "Record"], { confirmed_at: at(6), withdrawn_at: null });
+    const renewed = await snapshot(s);
+    assert.equal((await body(writeConsent(s, caseId, part, "withdraw", original), 409)).code, "RUNNER_CONSENT_CHANGED");
+    assert.deepEqual(await snapshot(s), renewed);
+  }
+  assert.deepEqual((await peopleClient(s)).journalWordsRecord, { confirmed_at: at(6), words: 2, agreed_at: at(6) });
+});
+
+test("the terminal refuses earlier withdrawals and accepts renewal only past the last withdrawal", async (t) => {
+  const s = await runnerPeopleServer(t, { labels: ["Client"] });
+  const first = Date.parse("2026-12-02T09:10:11.123Z");
+  const at = (offset) => new Date(first + offset).toISOString();
+  const run = (action, offset, code = 0) => terminal(s, ["--journal-consent", action], "1", { setup: setChildClock(at(offset)), code });
+  await run("confirm", 0);
+  const original = (await peopleClient(s)).journalRecord;
+  const before = await snapshot(s);
+  assert.ok((await run("withdraw", -1, 1)).includes(CLOCK_REFUSAL.error));
+  assert.deepEqual(await snapshot(s), before);
+  await run("withdraw", 5);
+  assert.equal((await peopleClient(s)).journalRecord.withdrawn_at, at(5));
+  const withdrawn = await snapshot(s);
+  for (const offset of [0, 5]) {
+    assert.ok((await run("confirm", offset, 1)).includes(CLOCK_REFUSAL.error));
+    assert.deepEqual(await snapshot(s), withdrawn);
+  }
+  await run("confirm", 6);
+  const { caseId, journalRecord } = await peopleClient(s);
+  assert.deepEqual(journalRecord, { confirmed_at: at(6), withdrawn_at: null });
+  const renewed = await snapshot(s);
+  assert.equal((await body(writeConsent(s, caseId, "journal", "withdraw", original), 409)).code, "RUNNER_CONSENT_CHANGED");
+  assert.deepEqual(await snapshot(s), renewed);
 });
 
 test("the first People directory entry is synced before opening or writing its records", async (t) => {
@@ -876,7 +905,8 @@ async function peoplePage(t, s) {
   const $ = (selector) => window.document.querySelector(selector);
   window.$ = $;
   window.runnerTrial = { on: true };
-  window.fetch = (route, options) => fetch(s.base + route, {
+  let reloadError = null;
+  window.fetch = (route, options) => route === PEOPLE && reloadError ? Promise.reject(new Error(reloadError)) : fetch(s.base + route, {
     ...options, headers: { ...options.headers, origin: s.base, "sec-fetch-site": "same-origin" }
   });
   const start = source.indexOf("// People owns its own display");
@@ -896,7 +926,7 @@ async function peoplePage(t, s) {
     await until(() => !$("#runner-people-refresh").disabled, "the People request and reload finished");
     return status();
   };
-  return { open, confirm, saved, text: () => $("#runner-people-list").textContent };
+  return { open, confirm, saved, failReload: () => { reloadError = "Synthetic People list reload failure."; }, text: () => $("#runner-people-list").textContent };
 }
 
 async function legacyJournal(s) {
@@ -927,33 +957,115 @@ test("the page records a standing version 1 consent in the new words and shows b
   assert.ok(view.text().includes(`agreed to the current words (version 2) on ${agreed}`));
 });
 
+test("asking again before the original confirmation refuses the clock on the page and in the terminal", async (t) => {
+  const s = await runnerPeopleServer(t, { labels: ["Client"] });
+  const legacy = await legacyJournal(s);
+  const before = await fs.readFile(clientFile(s), "utf8");
+  const earlier = new Date(Date.parse(legacy.confirmed_at) - 1);
+  const view = await peoplePage(t, s);
+  await view.open();
+  t.mock.timers.enable({ apis: ["Date"], now: earlier });
+  view.confirm("Ask again in the new words");
+  assert.equal(await view.saved(), CLOCK_REFUSAL.error);
+  assert.equal(await fs.readFile(clientFile(s), "utf8"), before);
+  await assert.rejects(fs.stat(consentFile(s)), { code: "ENOENT" });
+  const refused = await terminal(s, ["--journal-consent", "confirm"], "1", { setup: setChildClock(earlier.toISOString()), code: 1 });
+  assert.ok(refused.includes(CLOCK_REFUSAL.error));
+  assert.equal(await fs.readFile(clientFile(s), "utf8"), before);
+  await assert.rejects(fs.stat(consentFile(s)), { code: "ENOENT" });
+});
+
+test("a renewal with a failed words save cannot inherit the earlier agreement", async (t) => {
+  const s = await runnerPeopleServer(t, { labels: ["Client"] });
+  const legacy = await legacyJournal(s);
+  const { caseId } = await peopleClient(s);
+  const agreed = Date.parse(legacy.confirmed_at) + 10;
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(agreed) });
+  await body(writeConsent(s, caseId, "journal", "confirm", legacy));
+  const before = await fs.readFile(consentFile(s), "utf8");
+  assert.equal((await peopleClient(s)).journalWordsRecord.agreed_at, new Date(agreed).toISOString());
+  await body(writeConsent(s, caseId, "journal", "withdraw", legacy));
+  const withdrawn = (await peopleClient(s)).journalRecord;
+  const { rename } = fs;
+  const mock = t.mock.method(fs, "rename", (from, to) => {
+    if (to === consentFile(s)) throw Object.assign(new Error("Synthetic write failure"), { code: "EIO" });
+    return rename(from, to);
+  });
+  try {
+    t.mock.timers.setTime(Date.parse(legacy.confirmed_at));
+    const bytes = await snapshot(s);
+    assert.deepEqual(await body(writeConsent(s, caseId, "journal", "confirm", withdrawn), 409), CLOCK_REFUSAL);
+    assert.deepEqual(await snapshot(s), bytes);
+    t.mock.timers.setTime(agreed + 1);
+    const outcome = await body(writeConsent(s, caseId, "journal", "confirm", withdrawn));
+    assert.equal(outcome.wordsNotSavedAt, new Date(agreed + 1).toISOString());
+    const renewed = await peopleClient(s);
+    assert.equal(renewed.journalConsentWords, 1);
+    assert.equal(renewed.journalWordsRecord, null);
+    assert.equal(await fs.readFile(consentFile(s), "utf8"), before);
+  } finally { mock.mock.restore(); }
+});
+
+test("the terminal reports the state on file when a withdrawal crosses asking again", { timeout: 10000 }, async (t) => {
+  const s = await runnerPeopleServer(t, { labels: ["Client"] });
+  const legacy = await legacyJournal(s);
+  const { caseId } = await peopleClient(s);
+  const waiting = path.join(s.home, "test-words-waiting");
+  const resume = path.join(s.home, "test-words-resume");
+  const pending = terminal(s, ["--journal-consent", "confirm"], "1", { setup: `
+    const fs = (await import("node:fs/promises")).default;
+    const { setTimeout } = await import("node:timers/promises");
+    const mkdir = fs.mkdir;
+    fs.mkdir = async (dir, ...options) => {
+      if (dir === ${JSON.stringify(peopleDir(s))}) {
+        await fs.writeFile(${JSON.stringify(waiting)}, "");
+        while (!(await fs.access(${JSON.stringify(resume)}).then(() => true, () => false))) await setTimeout(10);
+      }
+      return mkdir(dir, ...options);
+    };
+  ` });
+  try {
+    await until(() => fs.access(waiting).then(() => true, () => false), "the terminal did not reach the words save");
+    await body(writeConsent(s, caseId, "journal", "withdraw", legacy));
+  } finally { await fs.writeFile(resume, ""); }
+  const said = await pending;
+  assert.doesNotMatch(said, /has journal consent confirmed|Saving the version of the words failed/u);
+  assert.ok(said.includes("The consent changed while this was being recorded (for example, from the runner's page), so its words weren't recorded."));
+  assert.ok(said.includes("Client 1 now has journal consent withdrawn."));
+  await assert.rejects(fs.stat(consentFile(s)), { code: "ENOENT" });
+});
+
 test("People messages describe the request and the list shows the stored state after a words save fails", { timeout: 25000 }, async (t) => {
   const warning = "Consent recorded. Saving the version of the words it was given in failed, so the list may show it in the earlier words.";
 
-  await t.test("a withdrawal lands before the words save", async (t) => {
-    const s = await runnerPeopleServer(t, { labels: ["Client"] });
-    const view = await peoplePage(t, s);
-    await view.open();
-    const entered = Promise.withResolvers();
-    const resume = Promise.withResolvers();
-    const { mkdir } = fs;
-    const mock = t.mock.method(fs, "mkdir", async (dir, ...options) => {
-      if (dir === peopleDir(s)) {
-        entered.resolve();
-        await resume.promise;
-      }
-      return mkdir(dir, ...options);
+  for (const standing of [false, true]) {
+    await t.test(standing ? "a withdrawal crosses asking again" : "a withdrawal crosses a first confirmation", async (t) => {
+      const s = await runnerPeopleServer(t, { labels: ["Client"] });
+      if (standing) await legacyJournal(s);
+      const view = await peoplePage(t, s);
+      await view.open();
+      const entered = Promise.withResolvers();
+      const resume = Promise.withResolvers();
+      const { mkdir } = fs;
+      const mock = t.mock.method(fs, "mkdir", async (dir, ...options) => {
+        if (dir === peopleDir(s)) {
+          entered.resolve();
+          await resume.promise;
+        }
+        return mkdir(dir, ...options);
+      });
+      try {
+        view.confirm(standing ? "Ask again in the new words" : "Record");
+        await Promise.race([entered.promise, view.saved().then(() => assert.fail("the words save did not wait"))]);
+        const { caseId, journalRecord, journalConsent } = await peopleClient(s);
+        assert.equal(journalConsent, "confirmed");
+        await body(writeConsent(s, caseId, "journal", "withdraw", journalRecord));
+      } finally { resume.resolve(); mock.mock.restore(); }
+      const lead = standing ? "The consent" : "Consent recorded, then it";
+      assert.equal(await view.saved(), `${lead} changed while this was being saved (for example, from another window or the terminal), so the new words weren't recorded.`);
+      assert.match(view.text(), /Journal consent: withdrawn/u);
     });
-    try {
-      view.confirm();
-      await Promise.race([entered.promise, view.saved().then(() => assert.fail("the words save did not wait"))]);
-      const { caseId, journalRecord, journalConsent } = await peopleClient(s);
-      assert.equal(journalConsent, "confirmed");
-      await body(writeConsent(s, caseId, "journal", "withdraw", journalRecord));
-    } finally { resume.resolve(); mock.mock.restore(); }
-    assert.equal(await view.saved(), warning);
-    assert.match(view.text(), /Journal consent: withdrawn/u);
-  });
+  }
 
   await t.test("unreadable records leave the words version unknown", async (t) => {
     const s = await runnerPeopleServer(t, { labels: ["Client"] });
@@ -966,8 +1078,9 @@ test("People messages describe the request and the list shows the stored state a
     assert.match(view.text(), /Journal consent: confirmed \(words version unknown\)/u);
     assert.match(view.text(), /Journal-tab consent: unreadable/u);
     view.confirm("Ask again in the new words");
-    assert.equal(await view.saved(), "The new words couldn't be recorded. The list shows the consent as it is on file.");
-    assert.match(view.text(), /Journal consent: confirmed \(words version unknown\)/u);
+    view.failReload();
+    assert.equal(await view.saved(), "The new words couldn't be recorded; this request changed nothing else. Synthetic People list reload failure.");
+    assert.equal(view.text(), "");
   });
 
   await t.test("records renamed before the failed folder sync show version 2", async (t) => {
