@@ -27,9 +27,12 @@ export async function runSubprocess({
   cwd,
   env = process.env,
   timeoutMs = 900000,
+  signal,
   label = command
 }) {
   return await new Promise((resolve, reject) => {
+    const aborted = () => new ProviderError("Subprocess aborted.", { code: "ABORTED" });
+    if (signal?.aborted) return reject(aborted());
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -43,24 +46,37 @@ export async function runSubprocess({
       detached: process.platform !== "win32"
     });
 
-    const timer = setTimeout(() => {
-      if (settled) return;
+    function killGroup() {
       try {
         if (process.platform === "win32") child.kill("SIGKILL");
         else process.kill(-child.pid, "SIGKILL");
       } catch {
         child.kill("SIGKILL");
       }
+    }
+    // An aborted call settles on close so cleanup and a resumed attempt see the child gone.
+    function onAbort() {
+      clearTimeout(timer);
+      if (!settled) killGroup();
+    }
+    const timer = setTimeout(() => {
+      if (settled) return;
+      killGroup();
+      signal?.removeEventListener("abort", onAbort);
       settled = true;
       reject(new ProviderError(`${label} timed out after ${timeoutMs} ms.`, {
         details: { command, args }
       }));
     }, timeoutMs);
 
+    signal?.addEventListener("abort", onAbort, { once: true });
+
     child.on("error", (cause) => {
+      signal?.removeEventListener("abort", onAbort);
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (signal?.aborted) return reject(aborted());
       reject(new ProviderError(`Could not start ${label}.`, {
         cause,
         details: { command, args }
@@ -87,12 +103,14 @@ export async function runSubprocess({
       }
     });
 
-    child.on("close", (code, signal) => {
+    child.on("close", (code, exitSignal) => {
+      signal?.removeEventListener("abort", onAbort);
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (signal?.aborted) return reject(aborted());
       if (captureError) return reject(captureError);
-      resolve({ code, signal, stdout, stderr });
+      resolve({ code, signal: exitSignal, stdout, stderr });
     });
 
     child.stdin.on("error", (error) => {
