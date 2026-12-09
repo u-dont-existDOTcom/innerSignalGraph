@@ -48,6 +48,19 @@ test("runtime fingerprint includes relevant model settings but ignores unrelated
 });
 
 
+test("workspace changes produce a different SHA-256 runtime fingerprint", async (t) => {
+  const root = await makeMiniRuntime();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const fingerprints = [];
+  for (const id of ["wrkspc_TESTA", "wrkspc_TESTB"]) {
+    await fs.writeFile(path.join(root, ".env"), `ANTHROPIC_WORKSPACE_ID=${id}\n`);
+    const fingerprint = await computeRuntimeFingerprint(root);
+    assert.match(fingerprint, /^[a-f0-9]{64}$/u);
+    fingerprints.push(fingerprint);
+  }
+  assert.notEqual(fingerprints[0], fingerprints[1]);
+});
+
 test("runtime fingerprint includes bundled guide packet fixtures", async () => {
   const root = await makeMiniRuntime();
   try {
