@@ -529,7 +529,7 @@ test("journal preview receives one small IPC message with just the counts for a 
   const files = [
     "src/runner-trial/journal-preview-child.mjs", "src/runner-trial/journal-preview-counts.mjs",
     "src/journal-import/parsers", "src/journal-import/quote-index.mjs", "src/journal-import/graph.mjs",
-    "src/journal-import/contracts.mjs", "src/journal-import/anchors.mjs", "src/journal-import/lexical.mjs",
+    "src/journal-import/contracts.mjs", "src/journal-import/schema-names.mjs", "src/journal-import/anchors.mjs", "src/journal-import/lexical.mjs",
     "src/core/errors.mjs", "src/storage/private-journal-corpus.mjs", "src/storage/journal-object-crypto.mjs",
     "node_modules", "schemas/journal-import/contracts.json",
     ...JOURNAL_SCHEMA_NAMES.map((name) => `schemas/journal-import/${name}.schema.json`)
@@ -902,7 +902,7 @@ test("the preview route and its parser launcher have only the declared module st
       "let:previewRunning"
     ],
     "journal-preview-parser.mjs": [
-      "const:projectRoot", "const:childModule", "const:zipModule", "const:contractsModule", "const:schemaDirectory", "const:readPermissions"
+      "const:projectRoot", "const:childModule", "const:zipModule", "const:schemaDirectory", "const:readPermissions"
     ]
   };
   for (const [filename, declarations] of Object.entries(expected)) {
@@ -914,4 +914,12 @@ test("the preview route and its parser launcher have only the declared module st
     assert.deepEqual(actual, declarations, filename);
     assert.doesNotMatch(source, /\bglobalThis\b/u, filename);
   }
+});
+
+test("the contracts re-export the frozen schema list that names every schema file", async () => {
+  const { JOURNAL_SCHEMA_NAMES: names } = await import("../src/journal-import/schema-names.mjs");
+  const files = await fs.readdir(new URL("../schemas/journal-import/", import.meta.url));
+  assert.equal(JOURNAL_SCHEMA_NAMES, names);
+  assert.ok(Object.isFrozen(names));
+  assert.deepEqual(names.map((name) => name + ".schema.json"), files.filter((name) => name.endsWith(".schema.json")).sort());
 });

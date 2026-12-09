@@ -4,26 +4,10 @@ import { TextDecoder } from "node:util";
 import Ajv2020 from "ajv/dist/2020.js";
 import { ValidationError } from "../core/errors.mjs";
 
+import { JOURNAL_SCHEMA_NAMES } from "./schema-names.mjs";
+
 export const JOURNAL_PROTOCOL_VERSION = "1.0";
-export const JOURNAL_SCHEMA_NAMES = Object.freeze([
-  "answer-result",
-  "checkpoint",
-  "coverage-judgment-result",
-  "extraction-result",
-  "graph",
-  "pair-judgment-result",
-  "pattern-result",
-  "pointer-result",
-  "question-set-result",
-  "reconciliation-result",
-  "reference-result",
-  "restricted-anchor",
-  "review-result",
-  "search-plan-result",
-  "source-reading-result",
-  "source-synthesis-result",
-  "visual-result"
-]);
+export { JOURNAL_SCHEMA_NAMES };
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const active = (record) => !["deleted", "revoked"].includes(record.lifecycle);
