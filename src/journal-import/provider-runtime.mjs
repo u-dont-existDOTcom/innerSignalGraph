@@ -1,5 +1,6 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readAnthropicWorkspaceId } from "../core/config.mjs";
 import { ValidationError } from "../core/errors.mjs";
 import { AnthropicProvider } from "../providers/anthropic.mjs";
 import { OpenAIProvider } from "../providers/openai.mjs";
@@ -155,6 +156,7 @@ export function loadJournalInferencePortFromEnvironment(environment = process.en
   try {
     provider = factory({
       ...(apiKeyName ? { apiKey } : {}),
+      ...(config.provider === "anthropic" ? { workspaceId: readAnthropicWorkspaceId(environment.ANTHROPIC_WORKSPACE_ID) } : {}),
       model: config.model,
       effort: config.effort,
       routeRef: config.route_ref,

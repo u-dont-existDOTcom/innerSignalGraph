@@ -45,6 +45,14 @@ function nonBlankEnv(environment, name, fallback) {
   return value == null || value.trim() === "" ? fallback : value.trim();
 }
 
+export function readAnthropicWorkspaceId(value) {
+  if (value == null || value === "") return "";
+  if (typeof value !== "string" || !/^wrkspc_[A-Za-z0-9]+$/u.test(value)) {
+    throw new RuntimeError("ANTHROPIC_WORKSPACE_ID has an invalid format.", { code: "BAD_CONFIG" });
+  }
+  return value;
+}
+
 export function readSupervisorTransport(environment = process.env) {
   const transport = environment.INNER_SIGNAL_SUPERVISOR_TRANSPORT ?? "anthropic";
   if (transport !== "anthropic" && transport !== "venice") {
@@ -162,6 +170,10 @@ export function loadConfig(overrides = {}, { providers = ["openai", "anthropic"]
     port: integerEnv(environment, "PORT", 8787, { min: 1, max: 65535 }),
     ...overrides
   };
+
+  config.anthropicWorkspaceId = resolvedMode !== "cli" && providers.includes("anthropic")
+    ? readAnthropicWorkspaceId(overrides.anthropicWorkspaceId ?? environment.ANTHROPIC_WORKSPACE_ID)
+    : "";
 
   if (Object.hasOwn(overrides, "autopilotStateDir")
       && !Object.hasOwn(overrides, "guidePacketRoot")

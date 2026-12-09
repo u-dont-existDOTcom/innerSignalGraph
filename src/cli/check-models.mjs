@@ -12,6 +12,7 @@ const providers = [
   }),
   new AnthropicProvider({
     apiKey: config.anthropicApiKey,
+    workspaceId: config.anthropicWorkspaceId,
     model: config.anthropicModel,
     timeoutMs: config.requestTimeoutMs,
     maxOutputTokens: 128

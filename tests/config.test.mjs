@@ -35,6 +35,21 @@ test("CLI mode requires no API keys or retention acknowledgment", () => {
   });
 });
 
+test("direct Anthropic accepts an absent, empty or correctly formed workspace ID", () => {
+  const read = (environment) => loadConfig({}, { environment }).anthropicWorkspaceId;
+  assert.equal(read({}), "");
+  assert.equal(read({ ANTHROPIC_WORKSPACE_ID: "" }), "");
+  assert.equal(read({ ANTHROPIC_WORKSPACE_ID: "wrkspc_01TESTWORKSPACE" }), "wrkspc_01TESTWORKSPACE");
+  for (const value of [" wrkspc_TEST", "wrkspc_TEST ", "wrkspc_TWO WORDS", "org_TEST", "wrkspc_", "wrkspc_TEST\n", "wrkspc_ONE\nTWO"]) {
+    assert.throws(() => read({ ANTHROPIC_WORKSPACE_ID: value }), (error) => {
+      assert.equal(error.code, "BAD_CONFIG");
+      assert.equal(error.message, "ANTHROPIC_WORKSPACE_ID has an invalid format.");
+      assert.ok(!error.message.includes(value));
+      return true;
+    });
+  }
+});
+
 test("API mode refuses to run without retention acknowledgment", () => {
   withEnv({
     OPENAI_API_KEY: "test-openai",

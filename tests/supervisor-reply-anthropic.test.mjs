@@ -90,6 +90,30 @@ test("Anthropic system caching is opt-in and the default request body is byte-id
   });
 });
 
+test("direct Anthropic adds only a configured workspace header and keeps echoed IDs private", async (t) => {
+  const workspaceId = "wrkspc_01TESTWORKSPACE";
+  const headers = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    headers.push(Object.entries(init.headers));
+    if (headers.length === 3) return Response.json({ error: { message: workspaceId } }, { status: 400 });
+    return Response.json({ content: [{ type: "text", text: "Synthetic response." }], id: init.headers["anthropic-workspace-id"] });
+  });
+  const config = { apiKey: "synthetic", model: MODELS[0][0] };
+  const input = { system: "Synthetic rules.", user: "Synthetic question?" };
+  await new AnthropicProvider(config).generate(input);
+  const scoped = new AnthropicProvider({ ...config, workspaceId });
+  const reply = await scoped.generate(input);
+  assert.ok(!JSON.stringify(reply).includes(workspaceId));
+  await assert.rejects(scoped.generate(input), (error) => {
+    assert.equal(error.message, "Anthropic returned HTTP 400.");
+    assert.ok(!JSON.stringify(error.details).includes(workspaceId));
+    return true;
+  });
+  const original = [["x-api-key", "synthetic"], ["anthropic-version", "2023-06-01"], ["content-type", "application/json"]];
+  const withWorkspace = [...original, ["anthropic-workspace-id", workspaceId]];
+  assert.deepEqual(headers, [original, withWorkspace, withWorkspace]);
+});
+
 test("Anthropic fetch failures use fixed words without retaining the rejected header value", async (t) => {
   const apiKey = "synthetic-rejected-key";
   const provider = new AnthropicProvider({ apiKey, model: "claude-sonnet-5-5" });

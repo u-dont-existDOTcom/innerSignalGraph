@@ -15,9 +15,12 @@ function extractText(payload) {
 }
 
 export class AnthropicProvider {
-  constructor({ apiKey, model, timeoutMs = 180000, maxOutputTokens = 12000, cacheSystemPrompt = false, requestBudget } = {}) {
+  #workspaceId;
+
+  constructor({ apiKey, workspaceId, model, timeoutMs = 180000, maxOutputTokens = 12000, cacheSystemPrompt = false, requestBudget } = {}) {
     this.id = "anthropic";
     this.apiKey = apiKey;
+    this.#workspaceId = workspaceId;
     this.model = model;
     this.timeoutMs = timeoutMs;
     this.maxOutputTokens = maxOutputTokens;
@@ -41,12 +44,14 @@ export class AnthropicProvider {
 
   async #generate(body, recordReceipt) {
     const apiKey = this.apiKey;
+    const redact = (value) => redactProviderKey(redactProviderKey(value, apiKey), this.#workspaceId);
     const response = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: {
         "x-api-key": apiKey,
         "anthropic-version": "2023-06-01",
-        "content-type": "application/json"
+        "content-type": "application/json",
+        ...(this.#workspaceId ? { "anthropic-workspace-id": this.#workspaceId } : {})
       },
       body,
       ...(recordReceipt ? { redirect: "error" } : {}),
@@ -59,32 +64,32 @@ export class AnthropicProvider {
     const payload = await response.json().catch(() => ({}));
     if (recordReceipt) {
       const expectedErrorType = UNBILLED_ERROR_TYPES.get(response.status);
-      if (payload?.usage != null) recordReceipt(redactProviderKey({ usage: payload.usage }, apiKey));
+      if (payload?.usage != null) recordReceipt(redact({ usage: payload.usage }));
       else if (expectedErrorType && payload?.type === "error" && payload.error?.type === expectedErrorType) {
-        recordReceipt(redactProviderKey({ unbilled: true }, apiKey));
+        recordReceipt(redact({ unbilled: true }));
       }
     }
     if (!response.ok) {
       throw new ProviderError(`Anthropic returned HTTP ${response.status}.`, {
-        details: redactProviderKey({ requestId, status: response.status, error: payload?.error ?? payload }, apiKey)
+        details: redact({ requestId, status: response.status, error: payload?.error ?? payload })
       });
     }
     if (payload.stop_reason === "refusal") {
       throw new ProviderError("Anthropic refused the request.", {
-        details: redactProviderKey({ requestId, responseId: payload.id, stopReason: payload.stop_reason }, apiKey)
+        details: redact({ requestId, responseId: payload.id, stopReason: payload.stop_reason })
       });
     }
     const text = extractText(payload);
     if (!text) {
-      throw new ProviderError("Anthropic returned no text.", { details: redactProviderKey({ requestId, responseId: payload.id }, apiKey) });
+      throw new ProviderError("Anthropic returned no text.", { details: redact({ requestId, responseId: payload.id }) });
     }
-    return redactProviderKey({
+    return redact({
       provider: this.id,
       model: this.model,
       text,
       requestId,
       responseId: payload.id,
       usage: payload.usage
-    }, apiKey);
+    });
   }
 }

@@ -7,7 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createEncryptedPrivateCaseStore } from "../src/storage/private-case-store.mjs";
-import { createSupervisorReplyConnector, supervisorRepliesEnabled } from "../src/server/supervisor-reply-setup.mjs";
+import { createProviders } from "../src/providers/factory.mjs";
+import { buildSupervisorReviewRuntime, createSupervisorReplyConnector, supervisorRepliesEnabled } from "../src/server/supervisor-reply-setup.mjs";
 import { CASE_ID, NEW_SCOPE, REPLY_TOOLS, fingerprintOf, makeReplyEnvironment, rpc, scriptedProvider, seedReplyCase } from "./fixtures/supervisor-reply-environment.mjs";
 
 // How the reply-draft tools are switched on and what they need: the setting, the model settings, and the hosted image's files.
@@ -29,7 +30,7 @@ const API_SETTINGS = Object.freeze({
   ACKNOWLEDGE_PROVIDER_RETENTION: "true"
 });
 // Settings the tests control; anything else in the developer's shell is passed through untouched.
-const CONTROLLED = ["INNER_SIGNAL_MODE", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ACKNOWLEDGE_PROVIDER_RETENTION", "PRIVATE_RUNTIME_INVOCATION_ATTEMPTS", SETTING,
+const CONTROLLED = ["ANTHROPIC_WORKSPACE_ID", "INNER_SIGNAL_MODE", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ACKNOWLEDGE_PROVIDER_RETENTION", "PRIVATE_RUNTIME_INVOCATION_ATTEMPTS", SETTING,
   "ANTHROPIC_MODEL", "RESPONSE_RENDERER_MODEL", CAP_SETTING, MONTHLY_CAP_SETTING, SPEND_SETTING, TRANSPORT_SETTING, "VENICE_API_KEY",
   "INNER_SIGNAL_JOURNAL_WORK_EXCHANGE_ROOT", "INNER_SIGNAL_JOURNAL_WORK_EXCHANGE_SECRET_BASE64", "INNER_SIGNAL_JOURNAL_WORK_EXCHANGE_SECRET_FILE", "INNER_SIGNAL_JOURNAL_WORK_CASE_ID"];
 const sha256Hex = (value) => createHash("sha256").update(value).digest("hex");
@@ -324,9 +325,44 @@ test("with the setting on and the model settings incomplete, review is unavailab
   assert.equal(submitted.structured.code, "SUPERVISOR_REVIEW_UNAVAILABLE");
 });
 
+test("direct review and repair requests use the workspace from the API deployment", async (t) => {
+  const { access, rootDir } = await makeReplyEnvironment(t, { withTools: false });
+  const workspaceId = "wrkspc_01TESTWORKSPACE";
+  let providers;
+  const built = await buildSupervisorReviewRuntime({
+    environment: { ...API_SETTINGS, ANTHROPIC_WORKSPACE_ID: workspaceId },
+    source: access.supervisorDraftAccess.source,
+    privateRoot: rootDir,
+    createProvidersFn(config, options) {
+      providers = createProviders(config, options);
+      return providers;
+    }
+  });
+  assert.ok(built.runtime);
+  t.after(() => built.spendLock.release());
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests.push([url, init.headers["anthropic-workspace-id"]]);
+    return Response.json({ content: [{ type: "text", text: "Synthetic response." }], usage: { input_tokens: 1, output_tokens: 1 } });
+  });
+  for (const provider of [providers.anthropic, providers.renderer]) {
+    await provider.generate({ system: "Synthetic rules.", user: "Synthetic question?" });
+  }
+  assert.deepEqual(requests, Array(2).fill(["https://api.anthropic.com/v1/messages", workspaceId]));
+});
+
+test("an invalid direct Anthropic workspace stops connector startup in fixed words", async (t) => {
+  const { access } = await makeReplyEnvironment(t, { withTools: false });
+  const environment = { ...API_SETTINGS, [SETTING]: "true", ANTHROPIC_WORKSPACE_ID: "wrong_TEST" };
+  await assert.rejects(createSupervisorReplyConnector({ access, environment }), {
+    code: "BAD_CONFIG", message: "ANTHROPIC_WORKSPACE_ID has an invalid format."
+  });
+});
+
 test("with the setting on and the model configured the review is available, and starting makes no model call", async (t) => {
   const environment = await setup(t);
-  const run = await start(t, environment, { settings: { [SETTING]: "true", ...API_SETTINGS } });
+  const workspaceId = "wrkspc_01TESTWORKSPACE";
+  const run = await start(t, environment, { settings: { [SETTING]: "true", ...API_SETTINGS, ANTHROPIC_WORKSPACE_ID: workspaceId } });
   assert.equal(run.ready.supervisorDrafts, true);
   assert.equal(run.ready.supervisorReview, "available");
   assert.equal(run.ready.supervisorBackendDrafts, "available");
@@ -337,6 +373,7 @@ test("with the setting on and the model configured the review is available, and 
   assert.equal(snapshot.isError, false);
   await run.stop();
   assert.equal(run.stdout(), `${JSON.stringify(run.ready)}\n`);
+  assert.ok(!(run.stdout() + run.stderr()).includes(workspaceId));
   for (const secret of [API_SETTINGS.OPENAI_API_KEY, API_SETTINGS.ANTHROPIC_API_KEY]) assert.ok(!run.stderr().includes(secret), "no provider key reaches the log");
 });
 
