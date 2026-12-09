@@ -78,7 +78,16 @@ test("30 pages, three batches and one higher summary verify for exactly the sour
       ["observations","prior_summaries","review_scope","known_state"])].sort());
     assert.equal(packet.expected_generation, token);
     assert.ok(call.system.startsWith(journalRoleInstruction(call.stage)));
-    assert.deepEqual(pageCall ? call.schema.properties.reading : call.schema, journalSchema(packet.output_schema_id));
+    const roleSchema = journalSchema(packet.output_schema_id);
+    if (pageCall) {
+      const { $schema, $id, ...reading } = roleSchema;
+      assert.ok($schema && $id, "standalone checker retains both schema identifiers");
+      assert.deepEqual(call.schema.properties.reading, reading);
+      assert.ok(!Object.hasOwn(call.schema.properties.reading, "$schema"));
+      assert.ok(!Object.hasOwn(call.schema.properties.reading, "$id"));
+    } else {
+      assert.deepEqual(call.schema, roleSchema);
+    }
     if (!pageCall) {
       assert.equal(packet.known_state.case_history_comparison, "pending_separate_authorized_step");
       assert.ok(!call.user.includes("exact_source_anchors"));

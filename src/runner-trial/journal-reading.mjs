@@ -17,10 +17,10 @@ function checkAbort(signal) {
 }
 
 const markInstruction = "Put the complete source-reading-result in reading. In marked_anchors, give the zero-based indices of its quotations about dying, death, suicide, self-harm or not wanting to live. Give an empty list if none.";
-function pageEnvelope(schema) {
+function pageEnvelope({ $schema, $id, ...reading }) {
   return {
     type: "object", additionalProperties: false, required: ["reading", "marked_anchors"],
-    properties: { reading: schema, marked_anchors: { type: "array", items: { type: "integer" } } }
+    properties: { reading, marked_anchors: { type: "array", items: { type: "integer" } } }
   };
 }
 
