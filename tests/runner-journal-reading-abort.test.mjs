@@ -61,11 +61,32 @@ for (const phase of ["capability check", "sealed page call", "whole reading"]) {
   });
 }
 
-test("an already aborted worker or subprocess rejects before attempting to spawn", async () => {
+test("an already aborted signal never starts a command or enters worker preparation", async (t) => {
+  const { worker, dir } = await sleepingWorker(t);
   const signal = AbortSignal.abort("other reason");
-  const missing = "/nonexistent-r1-test/only";
-  await assert.rejects(runSubprocess({ command: missing, signal }), { code: "ABORTED" });
-  await assert.rejects(new SealedCodexWorker({ command: missing }).call({ signal }), { code: "ABORTED" });
+  const marker = path.join(dir, "should-never-start");
+  const script = 'require("node:fs").writeFileSync(process.argv[1], "ran"); setTimeout(() => {}, 50);';
+  await assert.rejects(runSubprocess({ command: process.execPath, args: ["-e", script, marker], signal }), { code: "ABORTED" });
+  assert.ok(!(await readdir(dir)).includes("should-never-start"));
+  const probe = t.mock.method(worker, "capabilities");
+  await assert.rejects(worker.call({ signal }), { code: "ABORTED" });
+  assert.equal(probe.mock.callCount(), 0);
+});
+
+test("a cancelled cold probe leaves the cache usable for a later ordinary call", async (t) => {
+  const { worker, signaler, abortStarted } = await sleepingWorker(t, { sleepOnHelp: true });
+  const args = { system: "Synthetic.", user: "{}", schema: { type: "object" }, stage: "fixture" };
+  const cancelled = assert.rejects(worker.call({ ...args, signal: signaler.signal }), { code: "ABORTED" });
+  await abortStarted();
+  await cancelled;
+  await writeFile(worker.command, [
+    "#!" + process.execPath,
+    'if (process.argv.includes("--help")) console.log("--ephemeral --json --sandbox --skip-git-repo-check -c --output-schema --ignore-user-config --ignore-rules");',
+    'else for (const event of [{ type: "thread.started", thread_id: "fresh-thread" }, { type: "item.completed", item: { type: "agent_message", text: "{}" } }, { type: "turn.completed" }]) console.log(JSON.stringify(event));'
+  ].join("\n"));
+  const reply = await worker.call(args);
+  assert.equal(reply.receipt.session_id, "fresh-thread");
+  assert.deepEqual(reply.value, {});
 });
 
 test("an escaped grandchild holding the pipes cannot keep an aborted run pending", { timeout: 8000 }, async (t) => {

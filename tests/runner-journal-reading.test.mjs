@@ -321,3 +321,17 @@ test("a summary saved just before abort cannot collide with the next write-once 
   assert.deepEqual(next.calls.map((call) => call.stage), ["source_synthesizer"]);
   assert.ok(store.has(result.provisional_synthesis_ref));
 });
+
+test("a duplicate index with two available quotations invalidates only the mark", async () => {
+  const f = fixture((p) => {
+    const out = answer(p);
+    if (out.reading) {
+      out.reading.exact_source_anchors = ["First.", "Second."].map((exact_text) => ({ exact_text, occurrence: null }));
+      out.marked_anchors = [0, 0];
+    }
+    return out;
+  });
+  const { marks, status } = await f.run([page("First. Second.", 0)]);
+  assert.equal(status.pagesRead, 1);
+  assert.equal(marks[1], null);
+});
