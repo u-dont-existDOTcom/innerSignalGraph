@@ -1,0 +1,197 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readdir, readFile } from "node:fs/promises";
+import test from "node:test";
+import { journalRoleInstruction } from "../src/journal-import/provider-port.mjs";
+import { journalSchema } from "../src/journal-import/contracts.mjs";
+import { verifiedReadingFirstSynthesis } from "../src/journal-import/reading-first-runtime-gate.mjs";
+import { runJournalReading } from "../src/runner-trial/journal-reading.mjs";
+
+const hash = (text) => createHash("sha256").update(text).digest("hex");
+const token = "reading-" + "e".repeat(32);
+const key = Buffer.alloc(32, 12);
+const broken = (code) => Object.assign(new Error(code), { code });
+function page(text, i) {
+  return { text, page: i + 1, required_modalities: "text", source_page_sha256: hash(text) };
+}
+function answer(p) {
+  if (!Object.hasOwn(p, "text")) return {
+    schema_version: "1.0", provisional_longitudinal_summary: "A changing daily routine.",
+    known_vs_new_reconciled: true, longitudinal_counterexamples_checked: true, meaningful_changes: [],
+    source_evidence_refs: [...p.observations.map((o) => o.evidence_ref), ...p.prior_summaries.flatMap((o) => o.source_evidence_refs)]
+  };
+  return { reading: { schema_version: "1.0", page: p.page, source_page_sha256: p.source_page_sha256,
+    source_read_complete: true, reviewed_modalities: "text", source_specific_understanding: "An invented entry.",
+    exact_source_anchors: [{ exact_text: p.text.slice(0, 12), occurrence: 0 }],
+    source_findings: [{ statement: "An invented finding.", required_qualifiers: [], anchor_indices: [0] }] }, marked_anchors: [] };
+}
+function fixture(reply = answer) {
+  const calls = [], saved = [], progress = [];
+  const worker = { async call(args) {
+    calls.push(args);
+    const value = await reply(JSON.parse(args.user), args);
+    return { value, receipt: { provider: "openai", model: "fake-reader", session_id: "fake-thread-" + calls.length } };
+  } };
+  const run = (pages, options = {}) => runJournalReading({
+    pages, worker, readingToken: token, attestationKey: key, persistEvidence: (r) => saved.push(r),
+    signal: new AbortController().signal, onStatus: (s) => progress.push(s), ...options
+  });
+  return { run, calls, saved, progress };
+}
+
+test("30 pages, three batches and one higher summary verify for exactly the source, reading, key and page count", async () => {
+  const privateSetup = { caseId: "case-SECRET-A", corpusId: "corpus-SECRET-B", label: "Person SECRET-C", filename: "SECRET-D.md" };
+  const pages = Array.from({ length: 30 }, (_, i) => ({ ...privateSetup, ...page("Invented journal entry " + i, i) }));
+  const f = fixture();
+  const { result, status } = await f.run(pages);
+  assert.equal(result.status, "SOURCE_SYNTHESIZED");
+  const digest = hash(pages.map((p) => p.source_page_sha256).join(""));
+  const binding = { sourceSha256: digest, generation: token, pageCount: 30, attestationKey: key, receiptJournal: result.receipt_journal };
+  assert.equal(verifiedReadingFirstSynthesis(binding).reviewed_pages, 30);
+  for (const change of [{ sourceSha256: hash("other") }, { generation: token + "a" }, { pageCount: 29 }, { attestationKey: Buffer.alloc(32) }])
+    assert.throws(() => verifiedReadingFirstSynthesis({ ...binding, ...change }));
+  assert.equal(f.saved.length, 31);
+  assert.equal(status.callsMade, 34);
+  assert.deepEqual([status.pagesRead, status.pagesNotRead, status.pagesToRead, status.currentPage], [30, 0, 0, null]);
+  assert.ok(status.minutesSoFar >= 0);
+  assert.equal(status.minutesLeft, 0);
+  assert.equal(f.progress[0].minutesLeft, null);
+  assert.ok(f.progress.some((s) => s.callsMade >= 3 && s.minutesLeft > 0));
+  assert.ok(f.progress.some((s) => s.currentPage === 12 && s.pagesRead === 11 && s.pagesToRead === 19));
+  assert.ok(!JSON.stringify(f.progress).includes("Invented"));
+  const packets = f.calls.map((c) => JSON.parse(c.user));
+  assert.deepEqual(packets.slice(0, 30).map((p) => p.text), pages.map((p) => p.text));
+  assert.deepEqual(packets.slice(30).map((p) => [p.observations.length, p.prior_summaries.length]), [[12,0],[12,0],[6,0],[0,3]]);
+  const common = ["protocol_version", "output_schema_id", "assigned_core_ids", "source_locators", "expected_generation", "controller_provenance_tag", "grant_purpose"];
+  for (const [i, packet] of packets.entries()) {
+    const call = f.calls[i];
+    for (const sentinel of Object.values(privateSetup)) assert.ok(!JSON.stringify(call).includes(sentinel));
+    const pageCall = i < 30;
+    assert.deepEqual(Object.keys(packet).sort(), [...common, ...(pageCall ? ["page","source_page_sha256","text","required_modalities"] :
+      ["observations","prior_summaries","review_scope","known_state"])].sort());
+    assert.equal(packet.expected_generation, token);
+    assert.ok(call.system.startsWith(journalRoleInstruction(call.stage)));
+    assert.deepEqual(pageCall ? call.schema.properties.reading : call.schema, journalSchema(packet.output_schema_id));
+    if (!pageCall) {
+      assert.equal(packet.known_state.case_history_comparison, "pending_separate_authorized_step");
+      assert.ok(!call.user.includes("exact_source_anchors"));
+    }
+  }
+});
+
+test("only the producer's reading checks decide disposition; marks select verified occurrences including normalized source text", async () => {
+  const text = "𐐀 Une vie. Une\nvie. Une\nvie.";
+  const pages = [page(text, 0)];
+  for (const [mark, expected] of [[[0], [{ start: text.lastIndexOf("Une"), end: text.length }]], [[], []],
+    [[1], null], [[0, 1], null], [[0, 0], null], ["0", null], [undefined, null]]) {
+    const f = fixture((p) => {
+      const out = answer(p);
+      if (out.reading) {
+        out.reading.exact_source_anchors = [{ exact_text: "Une  vie.", occurrence: 2 }];
+        if (mark === undefined) delete out.marked_anchors;
+        else out.marked_anchors = mark;
+      }
+      return out;
+    });
+    const { result, marks } = await f.run(pages);
+    assert.equal(result.counts.read, 1);
+    assert.equal(f.calls.length, 2);
+    assert.deepEqual(marks[1], expected);
+    assert.deepEqual(f.saved[0].mark, expected);
+  }
+  const f = fixture((p) => {
+    const out = answer(p);
+    out.reading.exact_source_anchors[0].exact_text = "absent quotation";
+    out.marked_anchors = [0];
+    return out;
+  });
+  const invalid = await f.run(pages);
+  assert.deepEqual(invalid.status.notRead, [{ page: 1, reason: "reader_evidence_invalid" }]);
+  assert.deepEqual(invalid.marks, {});
+  assert.equal(f.saved.length, 0);
+});
+
+test("schema errors have two retries; a refusal and a plan limit are never retried", async () => {
+  const pages = [page("Invented page.", 0)];
+  for (const [reply, reason, calls] of [
+    [() => ({ reading: { extra: true }, marked_anchors: [] }), "reader_output_invalid", 3],
+    [() => { throw broken("PROVIDER_MALFORMED"); }, "reader_output_invalid", 3],
+    [() => { throw broken("TIMEOUT"); }, "reader_unavailable", 3],
+    [() => { throw broken("REFUSED"); }, "tool_refused", 1]
+  ]) {
+    const f = fixture(reply);
+    const { status, result } = await f.run(pages);
+    assert.deepEqual(status.notRead, [{ page: 1, reason }]);
+    assert.equal(status.callsMade, calls);
+    assert.equal(f.calls.length, calls);
+    assert.equal(result.receipt_journal, null);
+    assert.equal(f.saved.length, 0);
+  }
+  const denied = fixture(() => { throw broken("PLAN_LIMIT"); });
+  await assert.rejects(denied.run(pages), { code: "PLAN_LIMIT" });
+  assert.equal(denied.calls.length, 1);
+  let tries = 0;
+  const recovered = fixture((p) => ++tries < 3 ? {} : answer(p));
+  assert.equal((await recovered.run(pages)).result.counts.read, 1);
+  assert.equal(recovered.calls.length, 4);
+});
+
+test("a failed summary stops with every page kept; going on never sends a kept page", async () => {
+  const pages = ["Invented words. Invented words.", "Autre histoire."].map(page);
+  const f = fixture((p) => {
+    if (!p.text) return {};
+    const out = answer(p);
+    if (p.page === 1) {
+      out.reading.exact_source_anchors = [{ exact_text: "Invented words.", occurrence: 1 }];
+      out.marked_anchors = [0];
+    }
+    return out;
+  });
+  await assert.rejects(f.run(pages), { code: "INVALID_STRUCTURED_OUTPUT" });
+  assert.equal(f.calls.length, 5);
+  assert.equal(f.saved.length, 2);
+  const next = fixture();
+  const { result, marks } = await next.run(pages, { keptReadings: f.saved });
+  assert.equal(result.counts.read, 2);
+  assert.equal(next.calls.length, 1);
+  assert.equal(next.calls[0].stage, "source_synthesizer");
+  assert.equal(next.saved.length, 1);
+  assert.deepEqual(marks[1], [{ start: 16, end: 31 }]);
+  await assert.rejects(next.run(pages, { keptReadings: f.saved, readingToken: "reading-" + "b".repeat(32) }), { code: "KEPT_READING_INVALID" });
+});
+
+test("a page answered before a failed keep goes to the worker again", async () => {
+  const pages = ["Première entrée.", "Second invented entry."].map(page);
+  const f = fixture();
+  await assert.rejects(f.run(pages, { persistEvidence(record) {
+    if (record.page === 2) throw broken("KEEP_FAILED");
+    f.saved.push(record);
+  } }), { code: "KEEP_FAILED" });
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.saved.map((r) => r.page), [1]);
+  const next = fixture();
+  assert.equal((await next.run(pages, { keptReadings: f.saved })).result.status, "SOURCE_SYNTHESIZED");
+  assert.deepEqual(next.calls.map((c) => JSON.parse(c.user).page), [2, undefined]);
+});
+
+test("visual, empty and overlong pages stay pending without a worker call in either language", async () => {
+  for (const word of ["day", "été"]) {
+    const f = fixture();
+    const pages = [page(word.repeat(20_001), 0), page("", 1), { ...page("image", 2), required_modalities: "text+image" }];
+    const { status } = await f.run(pages);
+    assert.deepEqual(status.notRead, ["reader_unavailable", "source_unavailable", "visual_pending"].map((reason, i) => ({ page: i + 1, reason })));
+    assert.equal(status.callsMade, 0);
+    assert.deepEqual([status.pagesRead, status.pagesNotRead, status.pagesToRead], [0, 3, 0]);
+  }
+});
+
+test("application entry points import neither the standalone reader nor its page cut", async () => {
+  for (const dir of ["src/server", "src/cli", "apps/web", "scripts", "src/runner-trial"]) {
+    const root = new URL("../" + dir + "/", import.meta.url);
+    for (const file of await readdir(root, { recursive: true })) {
+      if (!/\.(?:[cm]?js|tsx?)$/u.test(file) || (dir === "src/runner-trial" && file === "journal-reading.mjs")) continue;
+      const source = await readFile(new URL(file, root), "utf8");
+      assert.doesNotMatch(source, /(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)["'`][^"'`\n]*\bjournal-(?:reading|upload)\.mjs["'`]/u, dir + "/" + file);
+    }
+  }
+});
