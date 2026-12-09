@@ -33,7 +33,10 @@ function fixture(reply = answer) {
     return { value, receipt: { provider: "openai", model: "fake-reader", session_id: "fake-thread-" + calls.length } };
   } };
   const run = (pages, options = {}) => runJournalReading({
-    pages, worker, readingToken: token, attestationKey: key, persistEvidence: (r) => saved.push(r),
+    pages, worker, readingToken: token, attestationKey: key, persistEvidence(record) {
+      saved.push(record);
+      return { private_reference: record.private_reference };
+    },
     signal: new AbortController().signal, onStatus: (s) => progress.push(s), ...options
   });
   return { run, calls, saved, progress };
@@ -166,6 +169,7 @@ test("a page answered before a failed keep goes to the worker again", async () =
   await assert.rejects(f.run(pages, { persistEvidence(record) {
     if (record.page === 2) throw broken("KEEP_FAILED");
     f.saved.push(record);
+    return { private_reference: record.private_reference };
   } }), { code: "KEEP_FAILED" });
   assert.equal(f.calls.length, 2);
   assert.deepEqual(f.saved.map((r) => r.page), [1]);
@@ -194,4 +198,36 @@ test("application entry points import neither the standalone reader nor its page
       assert.doesNotMatch(source, /(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)["'`][^"'`\n]*\bjournal-(?:reading|upload)\.mjs["'`]/u, dir + "/" + file);
     }
   }
+});
+
+test("a missing or wrong persistence receipt never attests the page or summary", async () => {
+  for (const phase of ["page", "summary"]) {
+    for (const acknowledgment of [undefined, { private_reference: "somewhere-else" }]) {
+      const f = fixture();
+      await assert.rejects(f.run([page("A synthetic entry.", 0)], {
+        persistEvidence(record) {
+          return (record.page ? "page" : "summary") === phase ? acknowledgment : { private_reference: record.private_reference };
+        }
+      }), { code: "JOURNAL_READING_FIRST_SOURCE_PERSISTENCE_FAILED" });
+      assert.equal(f.calls.length, phase === "page" ? 1 : 2);
+    }
+  }
+});
+
+test("replay rebuilds a short verified quote even when its source whitespace expands beyond the schema limit", async () => {
+  const text = "Un" + " ".repeat(1400) + "jour.";
+  const f = fixture((p) => {
+    const out = answer(p);
+    if (out.reading) {
+      out.reading.exact_source_anchors = [{ exact_text: "Un jour.", occurrence: null }];
+      out.marked_anchors = [0];
+    }
+    return out;
+  });
+  const pages = [page(text, 0)];
+  await f.run(pages);
+  const next = fixture();
+  const resumed = await next.run(pages, { keptReadings: [f.saved[0]] });
+  assert.deepEqual(resumed.marks[1], [{ start: 0, end: text.length }]);
+  assert.deepEqual(next.calls.map((call) => call.stage), ["source_synthesizer"]);
 });

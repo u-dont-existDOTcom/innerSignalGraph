@@ -2,6 +2,7 @@
  * conversation arrangement. R1 takes that worker as a parameter. R2 constructs it only from
  * the trial's Codex settings. No application entry point reaches this module. */
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { ValidationError } from "../core/errors.mjs";
 import { journalSchema, validateJournalSchema } from "../journal-import/contracts.mjs";
 import { journalRoleInstruction } from "../journal-import/provider-port.mjs";
@@ -107,8 +108,8 @@ function readingPort({ worker, generation, kept, pageAnswers, signal, timeoutMs,
   };
 }
 
-/** Run one attempt. persistEvidence(record) acknowledges by resolving after the write, or
- * rejects on failure. record.private_reference is the opaque key to keep it under. Pass back
+/** Run one attempt. persistEvidence(record) returns { private_reference } after the write,
+ * using the opaque key supplied on the record. A missing acknowledgment stops the run. Pass back
  * only acknowledged page records in keptReadings. Both callbacks and all storage belong to
  * the caller. Marks use half-open UTF-16 offsets into the exact reading page. */
 export async function runJournalReading({ pages, readingToken, attestationKey, persistEvidence,
@@ -174,7 +175,12 @@ export async function runJournalReading({ pages, readingToken, attestationKey, p
       });
       record = { ...record, mark, workerReceipt, ...(Object.keys(quoteSpellings).length ? { quoteSpellings } : {}) };
     }
-    if (!previous) await persistEvidence(structuredClone({ ...record, private_reference: ref }));
+    if (previous) {
+      if (!isDeepStrictEqual(record.observation, previous.observation)) throw failure("KEPT_READING_INVALID");
+    } else {
+      const saved = await persistEvidence(structuredClone({ ...record, private_reference: ref }));
+      if (saved?.private_reference !== ref) throw failure("JOURNAL_READING_FIRST_SOURCE_PERSISTENCE_FAILED");
+    }
     checkAbort(signal);
     if (record.page) {
       evidence.set(ref, record);
