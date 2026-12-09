@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { ProviderError } from "./errors.mjs";
 
+const ABORT_CLOSE_LIMIT_MS = 2000;
 const MAX_CAPTURE_BYTES = 20 * 1024 * 1024;
 const SEALED_INFERENCE_ENV_KEYS = new Set([
   "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR",
@@ -54,10 +55,21 @@ export async function runSubprocess({
         child.kill("SIGKILL");
       }
     }
-    // An aborted call settles on close so cleanup and a resumed attempt see the child gone.
+    let abortTimer;
+    // Prefer close after killing the group. A detached descendant can still hold the
+    // inherited pipes open, so release our pipe ends when the grace period expires.
     function onAbort() {
       clearTimeout(timer);
-      if (!settled) killGroup();
+      if (settled) return;
+      killGroup();
+      abortTimer = setTimeout(() => {
+        settled = true;
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.unref();
+        reject(aborted());
+      }, ABORT_CLOSE_LIMIT_MS);
     }
     const timer = setTimeout(() => {
       if (settled) return;
@@ -72,6 +84,7 @@ export async function runSubprocess({
     signal?.addEventListener("abort", onAbort, { once: true });
 
     child.on("error", (cause) => {
+      clearTimeout(abortTimer);
       signal?.removeEventListener("abort", onAbort);
       if (settled) return;
       settled = true;
@@ -104,6 +117,7 @@ export async function runSubprocess({
     });
 
     child.on("close", (code, exitSignal) => {
+      clearTimeout(abortTimer);
       signal?.removeEventListener("abort", onAbort);
       if (settled) return;
       settled = true;

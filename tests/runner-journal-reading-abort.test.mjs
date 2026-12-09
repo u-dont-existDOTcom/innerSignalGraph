@@ -67,3 +67,30 @@ test("an already aborted worker or subprocess rejects before attempting to spawn
   await assert.rejects(runSubprocess({ command: missing, signal }), { code: "ABORTED" });
   await assert.rejects(new SealedCodexWorker({ command: missing }).call({ signal }), { code: "ABORTED" });
 });
+
+test("an escaped grandchild holding the pipes cannot keep an aborted run pending", { timeout: 8000 }, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "r1-abort-pipes-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pidFile = path.join(dir, "pids");
+  const script = [
+    'const child = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 12000)"], { detached: true, stdio: "inherit" });',
+    'require("node:fs").writeFileSync(process.argv[1], JSON.stringify([process.pid, child.pid]));',
+    'setTimeout(() => {}, 12000);'
+  ].join("\n");
+  const controller = new AbortController();
+  const call = runSubprocess({ command: process.execPath, args: ["-e", script, pidFile], signal: controller.signal });
+  const rejected = assert.rejects(call, { code: "ABORTED" });
+  let pids;
+  for (let i = 0; i < 300 && !pids; i++) {
+    const contents = await readFile(pidFile, "utf8").catch(() => "");
+    if (contents) pids = JSON.parse(contents);
+    else await delay(10);
+  }
+  assert.ok(pids, "both test processes started");
+  t.after(() => { try { process.kill(pids[1], "SIGKILL"); } catch (e) { if (e.code !== "ESRCH") throw e; } });
+  const start = performance.now();
+  controller.abort();
+  await rejected;
+  assert.ok(performance.now() - start < 4000);
+  assert.throws(() => process.kill(pids[0], 0), { code: "ESRCH" });
+});
