@@ -1,6 +1,5 @@
 import { isUtf8 } from "node:buffer";
 import { on } from "node:events";
-import { Worker } from "node:worker_threads";
 import { runnerPeopleView } from "./people.mjs";
 import { JOURNAL_CONSENT_WORDS_VERSION } from "./clients.mjs";
 import { RUNNER_TRIAL_CASE_ID_PATTERN } from "./switch.mjs";
@@ -67,40 +66,6 @@ async function readJournalBytes(req, format, signal) {
   return { upload };
 }
 
-// Parsing finishes first. Counting still runs off the request loop, and the route waits for
-// this thread to end on success, failure or cancellation before answering or releasing its slot.
-function countPreview(parsed, kind, sizeBytes, signal) {
-  signal.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL("./journal-preview-counts.mjs", import.meta.url), {
-      workerData: { parsed, kind, sizeBytes },
-      env: {}, execArgv: [],
-      resourceLimits: { maxOldGenerationSizeMb: 512 },
-      stdout: true, stderr: true
-    });
-    worker.stdout.resume();
-    worker.stderr.resume();
-    let summary;
-    let stopped = false;
-    const stop = () => {
-      if (stopped) return;
-      stopped = true;
-      void worker.terminate();
-    };
-    const timer = setTimeout(stop, 30_000);
-    timer.unref();
-    signal.addEventListener("abort", stop, { once: true });
-    worker.once("message", (result) => { summary = result; });
-    worker.on("error", () => { /* The exit settles the request with fixed words. */ });
-    worker.once("exit", (code) => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", stop);
-      if (!stopped && code === 0 && summary) resolve(summary);
-      else reject(new Error("Preview counting failed."));
-    });
-  });
-}
-
 export async function previewRunnerJournal(req, { trialDir, ownerCaseId, grantedCaseIds, closingState, closingWords }) {
   const closing = () => {
     const state = closingState();
@@ -145,17 +110,13 @@ export async function previewRunnerJournal(req, { trialDir, ownerCaseId, granted
     cancelIfClosing();
     signal.throwIfAborted();
     if (readRefusal) return readRefusal;
-    const { parseJournalPreview } = await import("./journal-preview-parser.mjs");
+    const { runJournalPreviewChild } = await import("./journal-preview-parser.mjs");
     cancelIfClosing();
-    const { kindMismatch, parsed } = await parseJournalPreview(upload, format, MAX_BYTES, signal);
-    cancelIfClosing();
-    signal.throwIfAborted();
-    if (kindMismatch) return badKind();
-    if (!parsed) return unreadable();
-    const counts = await countPreview(parsed, kind, upload.length, signal);
+    const { counts, code } = await runJournalPreviewChild(upload, format, kind, MAX_BYTES, signal);
     cancelIfClosing();
     signal.throwIfAborted();
-    return { status: 200, body: counts };
+    if (code === "DOCX_KIND_MISMATCH") return badKind();
+    return counts ? { status: 200, body: counts } : unreadable();
   } catch {
     cancelIfClosing();
     return signal.reason?.status ? signal.reason : unreadable();

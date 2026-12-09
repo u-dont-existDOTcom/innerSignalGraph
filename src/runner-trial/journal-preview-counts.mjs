@@ -1,4 +1,3 @@
-import { parentPort, workerData } from "node:worker_threads";
 import * as reader from "../journal-import/quote-index.mjs";
 
 const PAGE_BYTES = 4096;
@@ -65,23 +64,26 @@ function summarizeDates(sections, timeOrderRun) {
   return { entries, undatedEntries, ambiguousDates, firstDate, lastDate, writingDays: daysWithWriting.size, backward };
 }
 
+const WRITING = /[\p{L}\p{Nd}]/u;
+// Keep the ordinary clock format in sync with TIME in quote-index.mjs:98.
+const DATE_LINE_TIME = /^(?:(?:at|à)[\s\p{Z}]+)?\d{1,2}(?:[:.h]\d{2}|h)(?:[\s\p{Z}]*[ap]\.?m\.?)?(?![\p{L}\p{M}\p{N}])/iu;
+const ISO_DATE_LINE_TIME = /^T(?:\d{1,2}:\d{2}(?::\d{2})?|\d{2}(?:\d{2}(?:\d{2})?)?)(?:[.,]\d+)?(?:Z|[+-]\d{2}(?::?\d{2})?)?(?![\p{L}\p{M}\p{N}])/iu;
+
 function entryHasWriting(text, line, entryDateLine, numericOrder) {
-  if (!line || text.includes("\n")) return true;
-  if (line.kind !== "yearless" && line.precision !== "day") return false;
+  if (!line) return WRITING.test(text);
 
   // A quote heading can include its date and some prose. Find the first complete prefix
-  // the existing reader recognizes as this entry's date. A terminal mark isn't writing.
-  const dateBoundaries = /[\p{L}\p{M}\p{N}]+?(?=T\d{1,2}:|[^\p{L}\p{M}\p{N}]|$)|[^\p{L}\p{M}\p{N}]/giu;
+  // the existing reader recognizes as this entry's date.
+  const dateBoundaries = /[\p{L}\p{M}\p{N}]+?(?=T\d|[^\p{L}\p{M}\p{N}]|$)|[^\p{L}\p{M}\p{N}]/giu;
   for (const match of text.matchAll(dateBoundaries)) {
     const end = match.index + match[0].length;
     if (end === text.length) break;
     const prefix = entryDateLine(text.slice(0, end), { numericOrder });
-    if (prefix?.kind !== line.kind || prefix.from !== line.from || prefix.month !== line.month || prefix.day !== line.day) continue;
-    const remainder = text.slice(end);
-    const writing = line.kind === "yearless"
-      ? remainder.replace(/^[\s,]*(?:(?:at|à)\s+)?\d{1,2}(?:[:.h]\d{2}|h)(?:\s*[ap]\.?m\.?)?(?=[\p{P}\s]|$)/iu, "")
-      : remainder.replace(/^T\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?/iu, "");
-    return /[^\p{P}\s]/u.test(writing);
+    if (prefix?.kind !== line.kind || prefix.from !== line.from || prefix.year !== line.year
+      || prefix.month !== line.month || prefix.day !== line.day) continue;
+    const remainder = text.slice(end).replace(/^[\s\p{Z}\p{P}]*/u, "");
+    const clock = /^T\d/iu.test(remainder) ? ISO_DATE_LINE_TIME : DATE_LINE_TIME;
+    return WRITING.test(remainder.replace(clock, ""));
   }
   return false;
 }
@@ -108,7 +110,7 @@ function scanJournal({ representations, pages }, numericOrder, { splitQuoteUnits
         entry = { line, writing: entryHasWriting(unitText, line, entryDateLine, numericOrder) };
         section.push(entry);
       } else {
-        entry.writing = true;
+        entry.writing ||= WRITING.test(unitText);
       }
     }
     if (page && page.disposition !== "readable") {
@@ -121,7 +123,7 @@ function scanJournal({ representations, pages }, numericOrder, { splitQuoteUnits
   return { ...summarizeDates(sections, timeOrderRun), passages, readingPages, numericOrder };
 }
 
-function previewCounts(parsed, kind, sizeBytes) {
+export function previewCounts(parsed, kind, sizeBytes) {
   const monthFirst = scanJournal(parsed, reader.QUOTE_DATE_DEFAULTS.numericOrder, reader);
   const dayFirst = monthFirst.ambiguousDates ? scanJournal(parsed, "day_first", reader) : monthFirst;
   const { backward, numericOrder, ...counts } = dayFirst.backward < monthFirst.backward ? dayFirst : monthFirst;
@@ -153,6 +155,3 @@ function previewCounts(parsed, kind, sizeBytes) {
     unreadablePages, readingCalls, readingSecondsMin: readablePages * 30, readingSecondsMax: readablePages * 90, ...pdfCounts
   };
 }
-
-const { parsed, kind, sizeBytes } = workerData;
-parentPort.postMessage(previewCounts(parsed, kind, sizeBytes));

@@ -1,17 +1,19 @@
 import { fork } from "node:child_process";
+import { setTimeout, clearTimeout } from "node:timers";
 import { fileURLToPath } from "node:url";
-import { JOURNAL_GRAPH_CONTRACT } from "../journal-import/contracts.mjs";
 
-const parserDirectory = fileURLToPath(new URL("../journal-import/parsers", import.meta.url));
 const projectRoot = fileURLToPath(new URL("../..", import.meta.url));
-const childModule = new URL("../journal-import/parsers/parser-child.mjs", import.meta.url);
+const childModule = new URL("./journal-preview-child.mjs", import.meta.url);
 const zipModule = fileURLToPath(new URL("../core/zip.mjs", import.meta.url));
-const dependencies = fileURLToPath(new URL("../../node_modules", import.meta.url));
-const defaults = JOURNAL_GRAPH_CONTRACT.source_defaults;
+const readPermissions = Object.freeze([
+  "./journal-preview-child.mjs", "./journal-preview-counts.mjs",
+  "../journal-import/parsers", "../journal-import/quote-index.mjs", "../journal-import/graph.mjs",
+  "../journal-import/contracts.mjs", "../journal-import/anchors.mjs", "../journal-import/lexical.mjs",
+  "../core/errors.mjs", "../storage/private-journal-corpus.mjs", "../storage/journal-object-crypto.mjs",
+  "../../schemas/journal-import", "../../node_modules"
+].map((relative) => `--allow-fs-read=${fileURLToPath(new URL(relative, import.meta.url))}`));
 
-// The route owns the same sandboxed child used by ordinary imports. Its one-use counting thread
-// only starts once this child is gone and never has a process of its own to clean up.
-export function parseJournalPreview(bytes, format, byteLimit, signal) {
+export function runJournalPreviewChild(inputBytes, format, kind, byteLimit, signal) {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const child = fork(childModule, [], {
@@ -19,11 +21,10 @@ export function parseJournalPreview(bytes, format, byteLimit, signal) {
       execArgv: [
         "--max-old-space-size=512", "--permission",
         ...(format === "docx" ? [`--allow-fs-read=${zipModule}`] : []),
-        `--allow-fs-read=${parserDirectory}`,
-        `--allow-fs-read=${dependencies}`
+        ...readPermissions
       ],
       cwd: projectRoot,
-      env: { NODE_NO_WARNINGS: "1" },
+      env: {},
       stdio: ["ignore", "ignore", "ignore", "ipc"],
       serialization: "advanced"
     });
@@ -34,33 +35,23 @@ export function parseJournalPreview(bytes, format, byteLimit, signal) {
       failed = true;
       child.kill("SIGKILL");
     };
-    const timer = setTimeout(stop, 30_000);
+    const timer = setTimeout(stop, 60_000);
     timer.unref();
     signal.addEventListener("abort", stop, { once: true });
     child.once("message", (message) => { reply = message; });
     child.on("error", stop);
+    // A message by itself cannot release the request. Wait for the process and its IPC to close.
     child.once("close", (code) => {
       clearTimeout(timer);
       signal.removeEventListener("abort", stop);
       child.removeListener("error", stop);
       const result = reply;
       reply = undefined;
-      if (!failed && code === 0 && result) {
-        if (result.ok && result.result) {
-          const { representations, pages } = result.result;
-          resolve({ parsed: { representations, pages } });
-        }
-        else resolve({ kindMismatch: result.error?.code === "DOCX_KIND_MISMATCH" });
-      } else {
-        reject(new Error("Preview parsing failed."));
-      }
+      if (!failed && code === 0 && result) resolve(result);
+      else reject(new Error("Preview processing failed."));
     });
     try {
-      child.send({
-        inputPath: null, inputBytes: bytes, format, byteLimit,
-        pageLimit: defaults.file_max_pages, imageLimit: 100_000,
-        representationByteLimit: defaults.file_max_bytes * 2
-      }, (error) => { if (error) stop(); });
+      child.send({ inputBytes, format, kind, byteLimit }, (error) => { if (error) stop(); });
     } catch {
       stop();
     }
