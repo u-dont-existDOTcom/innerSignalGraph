@@ -133,6 +133,14 @@
             <button id="runner-consent-cancel" class="secondary" type="button">Cancel</button>
           </div>
         </section>
+        <section id="runner-journal-preview" class="runner-consent-form" aria-labelledby="runner-journal-heading" hidden>
+          <h3 id="runner-journal-heading"></h3>
+          <label for="runner-journal-file">Journal file (PDF, text, Markdown or Word, up to 64 MB)</label>
+          <input id="runner-journal-file" type="file" accept=".pdf,.txt,.md,.markdown,.docx,.sealed.json">
+          <p id="runner-journal-status" role="status"></p>
+          <div id="runner-journal-result" aria-live="polite"></div>
+          <button id="runner-journal-close" class="secondary" type="button">Close</button>
+        </section>
         <form id="runner-add-client" class="runner-add-client">
           <label for="runner-add-client-label">Client label (initials or a code word)</label>
           <input id="runner-add-client-label" type="text" autocomplete="off" spellcheck="false" required disabled>

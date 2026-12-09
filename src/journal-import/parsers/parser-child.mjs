@@ -25,12 +25,12 @@ process.on("message", async (message) => {
   handled = true;
   try {
     if (!message || typeof message !== "object") throw Object.assign(new Error("PARSER_REQUEST_INVALID"), { code: "PARSER_REQUEST_INVALID" });
-    const adapter = message.format === "pdf"
-      ? await import("./pdfjs-adapter.mjs")
-      : await import("./text-adapter.mjs");
-    const result = message.format === "pdf"
-      ? await adapter.parsePdfFile(message)
-      : await adapter.parseUtf8File(message);
+    const parse = message.format === "pdf"
+      ? (await import("./pdfjs-adapter.mjs")).parsePdfFile
+      : message.format === "docx"
+        ? (await import("./docx-adapter.mjs")).parseDocxFile
+        : (await import("./text-adapter.mjs")).parseUtf8File;
+    const result = await parse(message);
     await deliver({ ok: true, result });
   } catch (error) {
     try { await deliver(failure(error)); }

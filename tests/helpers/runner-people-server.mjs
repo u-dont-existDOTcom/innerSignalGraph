@@ -12,6 +12,7 @@ import { cutRuleParts } from "../../src/runner-trial/rule-parts.mjs";
 import { validateRunnerTrialSettings } from "../../src/runner-trial/settings.mjs";
 import { createRunnerTrialController } from "../../src/runner-trial/trial-controller.mjs";
 import { createInnerSignalServer } from "../../src/server/create-server.mjs";
+import { listenInnerSignalLoopback } from "../../src/server/listen-loopback.mjs";
 import { createPrivateCaseAccessService, loadDevelopmentPrivateCaseProviders } from "../../src/storage/private-case-access.mjs";
 
 const parts = cutRuleParts(loadTherapyProtocol({ boxGuidance: true }));
@@ -25,12 +26,13 @@ export async function leaveEndedProcessLock(home) {
   return { file, text };
 }
 
-export async function runnerPeopleServer(t, { labels = [], evidence = false, reader, beforeStart, enabled = true, launcher = null } = {}) {
+export async function runnerPeopleServer(t, { labels = [], evidence = false, reader, beforeStart, enabled = true, launcher = null, loopback = false, runnerPeopleWrites = null } = {}) {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-people-"));
   let credentials, trial;
-  const servers = [];
+  const listeners = [];
+  const closeListeners = async () => { await Promise.all(listeners.map((close) => close())); };
   t.after(async () => {
-    await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
+    await closeListeners();
     await trial?.flushLogs();
     await credentials?.close();
     await fs.rm(home, { recursive: true, force: true });
@@ -68,19 +70,27 @@ export async function runnerPeopleServer(t, { labels = [], evidence = false, rea
     });
   }
   async function addListener() {
-    const server = createInnerSignalServer({
+    const options = {
       config, providers: createProviders(config), privateCaseAccessService: service,
       privateAuthContext, privateCaseAuthContexts, privateTherapyController: trial?.controller,
-      runnerTrialEvents: trial?.events, runnerLauncher: launcher
-    });
-    server.listen(0, "127.0.0.1");
-    await once(server, "listening");
-    servers.push(server);
-    const base = `http://127.0.0.1:${server.address().port}`;
+      runnerTrialEvents: trial?.events, runnerLauncher: launcher, runnerPeopleWrites
+    };
+    let base;
+    if (loopback) {
+      const listener = await listenInnerSignalLoopback({ ...options, port: 0 });
+      listeners.push(listener.close);
+      base = listener.ipv4Url;
+    } else {
+      const server = createInnerSignalServer(options);
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      listeners.push(() => new Promise((resolve) => server.close(resolve)));
+      base = `http://127.0.0.1:${server.address().port}`;
+    }
     const request = (route, body, signal) => fetch(`${base}${route}`, body === undefined ? { headers: { origin: base }, signal } : {
       method: "POST", headers: { origin: base, "content-type": "application/json" }, body: JSON.stringify(body), signal
     });
     return { base, request };
   }
-  return { home, caseId, ...(await addListener()), addListener, loadOwner };
+  return { home, caseId, ...(await addListener()), addListener, closeListeners, loadOwner };
 }

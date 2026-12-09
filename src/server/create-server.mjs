@@ -48,6 +48,7 @@ import { readColdTestReceipt, readRunnerClients, runnerCasesView, validateClient
 import { withTrialFolderLock } from "../runner-trial/folder-lock.mjs";
 import { isConsentRecord } from "../runner-trial/consent-records.mjs";
 import { addRunnerClientLocked, createRunnerPeopleWrites, recordRunnerConsent, runnerPeopleView, validateRunnerConsentChange } from "../runner-trial/people.mjs";
+import { RUNNER_JOURNAL_PREVIEW_PATH, previewRunnerJournal } from "../runner-trial/journal-preview.mjs";
 import { COLD_TEST_RULE } from "../runner-trial/cold-test-rule.mjs";
 import { runnerTrialDirectory } from "../runner-trial/released-rules.mjs";
 import { isRunnerLauncherLink } from "../runner-trial/launcher-link.mjs";
@@ -795,6 +796,23 @@ export function createInnerSignalServer({ config, providers, privateCaseStore = 
           if (status) return send(res, status, { error: message ?? error.message, code: error.code });
           return send(res, 500, { error: "People could not finish the request. Refresh People to check what was saved." });
         }
+      }
+      if (url.pathname === RUNNER_JOURNAL_PREVIEW_PATH) {
+        res.setHeader("Cache-Control", "no-store");
+        // A refusal can be sent before the request body arrives. Close that connection rather than draining the upload.
+        res.setHeader("Connection", "close");
+        const trialDir = runnerTrialDirectory(config);
+        if (!runnerEvents || runnerCaseId === null || !trialDir || req.method !== "POST") {
+          return send(res, 404, { error: "Not found" });
+        }
+        if (supervisorChannelFor(req) !== "owner_ui") throw supervisorError("SUPERVISOR_ORIGIN_REFUSED", "This action is only available from the application on this machine.");
+        assertOwnerChannelRequest(req);
+        const { status, body } = await previewRunnerJournal(req, {
+          trialDir, ownerCaseId: runnerCaseId, grantedCaseIds: privateCaseAuthContexts,
+          closingState: () => peopleWrites.stopping ? "stop" : workGate?.state() ?? "open",
+          closingWords: RUNNER_PEOPLE_CLOSING_WORDS
+        });
+        return send(res, status, body);
       }
       // The runner trial page's own routes (docs/superpowers/specs/2026-11-21-runner-trial-design.md, sections 6, 8 and 9): its
       // reconcile when it loads, "Delete this case" and, with the kept plan on, "Delete the kept plan". Only with the trial on (the

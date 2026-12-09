@@ -831,11 +831,13 @@ tool in `tests/runner-cold-questions.test.mjs`, those marked the command's in `t
 
 ## 10. How it ships
 
-**Owner decision i98 1b (6 December 2026).** The closed draft #259 is being rebuilt from main in three smaller pull requests.
-A adds People, client creation and both consent records. B adds Add journal, preview and copy without model calls. A and B change no
-reply paths. C adds journal use in replies and the round-9 withdrawal rule: pause conversations on withdrawal and require a fresh
-start after re-confirming, when journal material from this build first exists in replies to hold back. Until C, a withdrawal acts
-as it does on main. The owner's case stays on main's conversation code in all three. In A, `clients.json` keeps main's version 1
+**Owner decision i98 1b (6 December 2026).** The closed draft #259 is being rebuilt from main in smaller pull requests.
+A adds People, client creation and both consent records. B adds the client's Add journal button and the file preview's counts.
+B holds nothing after the answer, sends nothing to a model and changes no reply path. Holding a preview, reading and copying
+a journal, taking a sealed copy from the server, adding the owner's own journal and Add more come later. A later pull request adds
+journal use in replies and the round-9 withdrawal rule: pause conversations on withdrawal and require a fresh start after
+re-confirming, when journal material from this build first exists in replies to hold back. Until then, a withdrawal acts as it
+does on main. The owner's case stays on main's conversation code through these pull requests. In A, `clients.json` keeps main's version 1
 format so rollback and an already running main instance can still read it. The journal consent's wording version and the Journal-tab
 consent live in `people/consents.json` under a separate lock. Confirmation writes the journal words after releasing the trial folder lock, and a journal withdrawal uses only `clients.json`.
 

@@ -1489,7 +1489,163 @@ const peopleConsentNames = Object.freeze({ journal: "Journal consent", tab: "Jou
 const journalConfirmationEffect = "If the journal consent stood when the runner last started, confirming again can take effect at once. Otherwise it takes effect at the next start.";
 const tabConfirmationEffect = "Journal-tab consent counts only while the journal consent stands.";
 
+// The preview belongs to People. Its request and view never use the conversation's state.
+let journalPreview = null;
+let journalPreviewRequest = null;
+let journalPreviewReadStaleCases = null;
+const journalPreviewStalePeople = new WeakSet();
+const journalPreviewPendingDeletes = new Set();
+const journalPreviewKinds = Object.freeze({ pdf: "PDF", txt: "Text", md: "Markdown", markdown: "Markdown", docx: "Word" });
+
+function previewPerson(caseId) {
+  return peopleListing?.people.find((person) => person.caseId === caseId);
+}
+
+function canPreviewJournal(person) {
+  return person?.kind === "client" && person.journalConsent === "confirmed" &&
+    person.journalConsentWords === peopleListing.words.version &&
+    !journalPreviewStalePeople.has(person) && !journalPreviewPendingDeletes.has(person.caseId);
+}
+
+function invalidateJournalPreview(caseId) {
+  // This view is stale until a successful People read replaces it, even when the write fails.
+  journalPreviewReadStaleCases?.add(caseId);
+  const person = previewPerson(caseId);
+  if (person) journalPreviewStalePeople.add(person);
+  if (journalPreview === caseId) closeJournalPreview();
+  else syncJournalPreviewButtons();
+}
+
+function clearJournalPreviewResult() {
+  journalPreviewRequest?.abort();
+  journalPreviewRequest = null;
+  $("#runner-journal-status").textContent = "";
+  $("#runner-journal-result").replaceChildren();
+}
+
+function syncJournalPreviewButtons() {
+  for (const button of document.querySelectorAll("[data-journal-preview-case]")) {
+    const caseId = button.dataset.journalPreviewCase;
+    button.disabled = peopleBusy || !canPreviewJournal(previewPerson(caseId)) || (journalPreview !== null && caseId !== journalPreview);
+  }
+}
+
+function closeJournalPreview({ restoreFocus = false } = {}) {
+  const caseId = journalPreview;
+  journalPreview = null;
+  clearJournalPreviewResult();
+  $("#runner-journal-file").value = "";
+  $("#runner-journal-heading").textContent = "";
+  $("#runner-journal-preview").hidden = true;
+  syncJournalPreviewButtons();
+  if (restoreFocus) {
+    const buttons = Array.from(document.querySelectorAll("[data-journal-preview-case]"));
+    buttons.find((button) => button.dataset.journalPreviewCase === caseId)?.focus({ preventScroll: true });
+  }
+}
+
+function openJournalPreview(caseId) {
+  const person = previewPerson(caseId);
+  if (!canPreviewJournal(person) || (journalPreview !== null && journalPreview !== caseId)) return;
+  journalPreview = caseId;
+  $("#runner-journal-heading").textContent = `Journal preview for ${person.number}. ${person.label}`;
+  $("#runner-journal-preview").hidden = false;
+  syncJournalPreviewButtons();
+  $("#runner-journal-file").focus({ preventScroll: true });
+}
+
+function showJournalPreview(summary) {
+  const counts = [
+    ["Kind", journalPreviewKinds[summary.kind]],
+    ["Size", `${summary.sizeBytes.toLocaleString()} bytes`]
+  ];
+  if (summary.kind === "pdf") {
+    counts.push(["PDF pages", summary.pdfPages], ["Pages without text", summary.pdfPagesWithoutText],
+      ["Pages with a picture", summary.pdfPagesWithPictures], ["Pages whose reading order may be off", summary.pdfPagesReadingOrderReview]);
+  }
+  const dateOrder = summary.numericDateOrder === "day-first" ? "day first" : "month first";
+  const minutes = (seconds) => (seconds / 60).toLocaleString();
+  counts.push(
+    ["Entries", summary.entries],
+    ["Passages", summary.passages],
+    ["Entries without a date of their own", summary.undatedEntries],
+    ["First date read", summary.firstDate ?? "None"],
+    ["Last date read", summary.lastDate ?? "None"],
+    ["Days with writing", summary.writingDays],
+    ["Dates that read two ways", `${summary.ambiguousDates} (${dateOrder})`],
+    ["Enough passages for a cold test (24)", summary.coldTestPossible ? "Yes" : "No"],
+    ["Reading pages", summary.readingPages],
+    ["Pages the reading can't read", summary.unreadablePages],
+    ["Estimated calls", summary.readingCalls],
+    ["Estimated minutes", `${minutes(summary.readingSecondsMin)} to ${minutes(summary.readingSecondsMax)}`]
+  );
+  const list = document.createElement("dl");
+  for (const [label, value] of counts) {
+    const name = document.createElement("dt");
+    const count = document.createElement("dd");
+    name.textContent = label;
+    count.textContent = value;
+    list.append(name, count);
+  }
+  const result = $("#runner-journal-result");
+  result.replaceChildren(list);
+  if (summary.kind === "docx") {
+    const omissions = document.createElement("p");
+    omissions.textContent = "The preview skips headers, footers, footnotes, comments, pictures, text boxes and Word's fallback copies of those items.";
+    result.append(omissions);
+  }
+  const notice = document.createElement("p");
+  notice.textContent = "Nothing was kept, and nothing was sent anywhere. Reading it and copying it in comes with a later update.";
+  result.append(notice);
+}
+
+$("#runner-journal-close").addEventListener("click", () => closeJournalPreview({ restoreFocus: true }));
+$("#runner-journal-file").addEventListener("change", async (event) => {
+  const input = event.currentTarget;
+  const file = input.files[0];
+  if (!file || journalPreview === null) return;
+  input.value = "";
+  clearJournalPreviewResult();
+  const status = $("#runner-journal-status");
+  const name = file.name.toLowerCase();
+  const kind = name.slice(name.lastIndexOf(".") + 1);
+  if (name.endsWith(".sealed.json")) {
+    status.textContent = "A sealed copy from the server comes with the copy step in a later update.";
+    return;
+  }
+  if (!name.includes(".") || !Object.hasOwn(journalPreviewKinds, kind)) {
+    status.textContent = "Choose a PDF, UTF-8 text or Markdown file, or a Word document.";
+    return;
+  }
+  if (file.size > 64 * 1024 * 1024) {
+    status.textContent = "Choose a journal file of at most 64 MB.";
+    return;
+  }
+  const request = new AbortController();
+  journalPreviewRequest = request;
+  status.textContent = "Reading the preview…";
+  try {
+    const response = await fetch("/v1/runner/journal/preview", {
+      method: "POST", referrerPolicy: "same-origin", cache: "no-store", signal: request.signal,
+      headers: { "content-type": "application/octet-stream", "x-runner-case-id": journalPreview, "x-journal-kind": kind },
+      body: file
+    });
+    const payload = await response.json();
+    if (journalPreviewRequest !== request) return;
+    status.textContent = "";
+    if (response.ok) showJournalPreview(payload);
+    else status.textContent = payload.error || "The journal preview could not be opened.";
+  } catch {
+    if (journalPreviewRequest === request) status.textContent = "The journal preview could not be opened.";
+  } finally {
+    if (journalPreviewRequest === request) journalPreviewRequest = null;
+  }
+});
+
 function renderRunnerPeople() {
+  if (journalPreview !== null && !canPreviewJournal(previewPerson(journalPreview))) {
+    closeJournalPreview();
+  }
   const rows = (peopleListing?.people ?? []).map((person) => {
     const item = document.createElement("li");
     const name = document.createElement("h3");
@@ -1541,9 +1697,27 @@ function renderRunnerPeople() {
       }
       item.append(row);
     }
+    if (canPreviewJournal(person)) {
+      const add = document.createElement("button");
+      add.type = "button";
+      add.className = "secondary";
+      add.textContent = "Add journal";
+      add.dataset.journalPreviewCase = person.caseId;
+      add.setAttribute("aria-label", `Add journal for client ${person.number}`);
+      add.addEventListener("click", () => openJournalPreview(person.caseId));
+      const row = document.createElement("div");
+      row.className = "runner-consent-row";
+      row.append(add);
+      item.append(row);
+    } else if (person.journalConsent === "confirmed" && person.journalConsentWords === 1) {
+      const help = document.createElement("p");
+      help.textContent = 'The journal preview needs consent in the new words. Choose "Ask again in the new words".';
+      item.append(help);
+    }
     return item;
   });
   $("#runner-people-list").replaceChildren(...rows);
+  syncJournalPreviewButtons();
   $("#runner-people-refresh").disabled = peopleBusy;
   $("#runner-add-client-label").disabled = peopleBusy || !peopleListing;
   $("#runner-add-client-button").disabled = peopleBusy || !peopleListing;
@@ -1592,12 +1766,20 @@ async function updateRunnerPeople(change = null) {
   let saved;
   try {
     if (change) saved = await change();
+    const stalePreviewCases = new Set(journalPreviewPendingDeletes);
+    journalPreviewReadStaleCases = stalePreviewCases;
     try {
-      peopleListing = await requestRunnerPeople("/v1/runner/people");
+      const listing = await requestRunnerPeople("/v1/runner/people");
+      for (const person of listing.people) {
+        if (stalePreviewCases.has(person.caseId)) journalPreviewStalePeople.add(person);
+      }
+      peopleListing = listing;
       status.textContent = saved?.message ?? "";
     } catch (error) {
       peopleListing = null;
       status.textContent = [saved?.message, error.message].filter(Boolean).join(" ");
+    } finally {
+      journalPreviewReadStaleCases = null;
     }
   } catch (error) {
     status.textContent = error.message;
@@ -1622,6 +1804,12 @@ $("#runner-people-tab").addEventListener("click", () => {
   void updateRunnerPeople();
 });
 $("#runner-people-refresh").addEventListener("click", () => void updateRunnerPeople());
+$("#runner-people").addEventListener("runner-client-delete", ({ detail: { caseId, pending } }) => {
+  if (pending) journalPreviewPendingDeletes.add(caseId);
+  else journalPreviewPendingDeletes.delete(caseId);
+  // A People read during the deletion may have preceded the change to the client's entry.
+  invalidateJournalPreview(caseId);
+});
 $("#runner-add-client").addEventListener("submit", (event) => {
   event.preventDefault();
   const input = $("#runner-add-client-label");
@@ -1636,6 +1824,7 @@ $("#runner-consent-record").addEventListener("click", () => {
   if (!peopleConsent) return;
   const { caseId, part, action, words, expected } = peopleConsent;
   void updateRunnerPeople(async () => {
+    invalidateJournalPreview(caseId);
     const { changed, wordsNotSavedAt, consentChanged } = await requestRunnerPeople("/v1/runner/consent", { caseId, part, action, expected, ...(action === "confirm" ? { words } : {}) });
     if (consentChanged) {
       const lead = changed ? "Consent recorded, then it" : "The consent";
@@ -2034,10 +2223,18 @@ $("#runner-delete-case").addEventListener("click", async () => {
   if (typeof typed !== "string" || typed.trim() !== "DELETE") return;
   const button = $("#runner-delete-case");
   setBusy(button, true, "Deleting…");
+  const deleting = state.caseId;
+  const peoplePanel = $("#runner-people");
+  const tellPeopleAboutDelete = (pending) => {
+    if (choice.kind === "client") {
+      const { CustomEvent } = peoplePanel.ownerDocument.defaultView;
+      peoplePanel.dispatchEvent(new CustomEvent("runner-client-delete", { detail: { caseId: deleting, pending } }));
+    }
+  };
   try {
     // The answer belongs to the case it was asked for: when the owner switched meanwhile, that case's bucket goes, and the case on
     // the page stays as it is (Codex's review 1, finding 5).
-    const deleting = state.caseId;
+    tellPeopleAboutDelete(true);
     const response = await fetch("/v1/case/delete", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -2055,6 +2252,7 @@ $("#runner-delete-case").addEventListener("click", async () => {
     // Whether the case is still in the vault isn't known here (an earlier Delete may have removed it, or an answer may be lost).
     alert(`Delete didn't finish: ${error.message}`);
   } finally {
+    tellPeopleAboutDelete(false);
     setBusy(button, false);
   }
 });

@@ -157,6 +157,13 @@ start, which Restart at the top of the page makes for a runner the icon started;
 
 ## A client's journal
 
+**Add journal** in People previews one client's PDF, UTF-8 text or Markdown, or Word file up to 64 MB.
+The button is available while the client's journal consent stands in version 2's words. If it is recorded in version 1's words,
+choose **Ask again in the new words**. The preview shows entry and passage counts, dates and an estimate of the reading, with PDF
+page counts where relevant. It keeps nothing, sends nothing to a model and changes no reply. Close dismisses it. A later update
+will let Add journal read and copy the file or accept a sealed copy from the server.
+If the disk hangs while a preview reads the client list, Stop or Restart waits for that read.
+
 A client's journal can inform their replies only through the session-use journal reader (pull request 241), with
 `--response-evidence` on, and only when all three hold for that client at that moment:
 
