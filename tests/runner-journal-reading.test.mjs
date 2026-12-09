@@ -269,3 +269,25 @@ test("settled reasons survive a later failed call and permanently held pages are
     }
   }
 });
+
+test("schema answers and retryable worker failures exhaust independent budgets", async () => {
+  for (const [sequence, reason] of [
+    [["form", "form", "TIMEOUT", "form"], "reader_output_invalid"],
+    [["TIMEOUT", "TIMEOUT", "form", "TIMEOUT"], "reader_unavailable"],
+    [["form", "form", "TIMEOUT", "TIMEOUT", "good"], null],
+    [["TIMEOUT", "TIMEOUT", "form", "form", "good"], null]
+  ]) {
+    let n = 0;
+    const f = fixture((p) => {
+      if (!p.text) return answer(p);
+      const outcome = sequence[n++];
+      if (outcome === "form") return {};
+      if (outcome === "TIMEOUT") throw broken(outcome);
+      return answer(p);
+    });
+    const { status } = await f.run([page("Invented entry.", 0)]);
+    assert.equal(n, sequence.length);
+    assert.deepEqual(status.notRead, reason ? [{ page: 1, reason }] : []);
+    assert.equal(status.pagesRead, reason ? 0 : 1);
+  }
+});

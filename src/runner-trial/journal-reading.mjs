@@ -59,7 +59,8 @@ function readingPort({ worker, generation, kept, pageAnswers, signal, timeoutMs,
       system: journalRoleInstruction(role) + (page ? "\n\n" + markInstruction : ""),
       user: JSON.stringify(packet), schema: page ? pageEnvelope(schema) : schema, timeoutMs, stage: role, signal
     };
-    for (let attempt = 1; ; attempt++) {
+    let invalidAnswers = 0, workerFailures = 0;
+    for (;;) {
       checkAbort(signal);
       const started = performance.now();
       startCall(page ? packet.page : null);
@@ -74,8 +75,9 @@ function readingPort({ worker, generation, kept, pageAnswers, signal, timeoutMs,
         if (code === "REFUSED") throw failure("JOURNAL_SOURCE_TOOL_REFUSED");
         const schemaFailure = code === "JOURNAL_SCHEMA_INVALID";
         if (!schemaFailure && !RETRYABLE_WORKER_FAILURES.includes(code)) throw error;
-        if (attempt === 3) {
-          if (schemaFailure || code === "PROVIDER_MALFORMED") throw failure("INVALID_STRUCTURED_OUTPUT");
+        if (schemaFailure || code === "PROVIDER_MALFORMED") {
+          if (++invalidAnswers === 3) throw failure("INVALID_STRUCTURED_OUTPUT");
+        } else if (++workerFailures === 3) {
           if (page) throw failure("INFERENCE_RETRY_LIMIT");
           throw error;
         }
