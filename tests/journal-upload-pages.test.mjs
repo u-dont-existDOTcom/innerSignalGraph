@@ -57,3 +57,12 @@ test("PDF pages retain parser numbers, text and visual boundaries even when a te
   assert.deepEqual(result.map((p) => [p.page, p.text, p.required_modalities]),
     texts.map((t, i) => [i + 1, t, ["text", "text", "text+image", "image"][i]]));
 });
+
+test("refuse a skipped, duplicate, shuffled or non-integer parser page number", () => {
+  for (const numbers of [[0], [2], [1, 3], [1, 1], [2, 1], [1, "2"]]) {
+    const pages = numbers.map((page_number, i) => ({ page_number, representation_id: "page-" + i,
+      disposition: "readable", image_inventory: [] }));
+    const representations = pages.map((p) => ({ representation_id: p.representation_id, text: "Invented text." }));
+    assert.throws(() => journalReadingPages({ pages, representations }), { code: "JOURNAL_READING_FIRST_INVENTORY_INCOMPLETE" });
+  }
+});

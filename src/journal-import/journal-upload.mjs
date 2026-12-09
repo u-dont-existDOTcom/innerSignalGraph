@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { ValidationError } from "../core/errors.mjs";
 import { splitQuoteUnits } from "./quote-index.mjs";
 
 const PAGE_BYTES = 4096;
@@ -29,7 +30,10 @@ export function cutReadingPages(text, units) {
 export function journalReadingPages({ pages, representations, source }, numericOrder) {
   if (pages.length) {
     const byId = new Map(representations.map((rep) => [rep.representation_id, rep.text]));
-    return pages.map((page) => {
+    return pages.map((page, index) => {
+      if (page.page_number !== index + 1) throw new ValidationError("Journal PDF page inventory is incomplete.", {
+        code: "JOURNAL_READING_FIRST_INVENTORY_INCOMPLETE"
+      });
       const text = byId.get(page.representation_id);
       const visual = page.image_inventory.length > 0;
       const modalities = visual ? (text.trim() ? "text+image" : "image") : "text";
