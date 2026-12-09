@@ -1797,10 +1797,13 @@ $("#runner-people-tab").addEventListener("click", () => {
     panel.hidden = true;
     $("#runner-people-tab").setAttribute("aria-expanded", "false");
     closeRunnerConsent();
+    $("#runner-people-tab").focus();
     return;
   }
   panel.hidden = false;
   $("#runner-people-tab").setAttribute("aria-expanded", "true");
+  panel.scrollIntoView?.({ behavior: "instant", block: "start" });
+  $("#runner-people-heading").focus({ preventScroll: true });
   void updateRunnerPeople();
 });
 $("#runner-people-refresh").addEventListener("click", () => void updateRunnerPeople());

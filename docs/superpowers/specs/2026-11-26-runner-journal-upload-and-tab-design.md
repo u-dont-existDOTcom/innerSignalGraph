@@ -832,16 +832,16 @@ tool in `tests/runner-cold-questions.test.mjs`, those marked the command's in `t
 ## 10. How it ships
 
 **Owner decision i98 1b (6 December 2026).** The closed draft #259 is being rebuilt from main in smaller pull requests.
-A adds People, client creation and both consent records. B adds the client's Add journal button and the file preview's counts.
-B holds nothing after the answer, sends nothing to a model and changes no reply path. Holding a preview, reading and copying
-a journal, taking a sealed copy from the server, adding the owner's own journal and Add more come later. A later pull request adds
+A (merged in #267) added People, client creation and both consent records. B (merged in #268) added Add journal and the
+file preview. The reading and copy in step 3 ship in three further pull requests, R1 through R3 below. Taking a sealed copy
+from the server, adding the owner's own journal and Add more still come later. A later pull request adds
 journal use in replies and the round-9 withdrawal rule: pause conversations on withdrawal and require a fresh start after
 re-confirming, when journal material from this build first exists in replies to hold back. Until then, a withdrawal acts as it
 does on main. The owner's case stays on main's conversation code through these pull requests. In A, `clients.json` keeps main's version 1
 format so rollback and an already running main instance can still read it. The journal consent's wording version and the Journal-tab
 consent live in `people/consents.json` under a separate lock. Confirmation writes the journal words after releasing the trial folder lock, and a journal withdrawal uses only `clients.json`.
 
-Six pull requests, then the graph's own design and build (4b, the owner's i84 1c), each with a second review (GPT's; for pull request
+The numbered steps below include the graph's own design and build (4b, the owner's i84 1c), each with a second review (GPT's; for pull request
 1, a separate Claude reviewer's, GPT's week being kept for the owner's daily news check), the full test gate and its table of rules
 taken out, and each merge brought to the owner.
 The reading (i81 1b) makes the journal steps too large for one, so they are split in two (3 and 4), and the tab and the switches
@@ -852,7 +852,10 @@ move down one:
 | 1 | The questions tool (section 3) and the cold test's job shared by the command and, later, the server (`cold-test-job.mjs`); the command runs a test with GPT's questions (`--cold-test --gpt-questions`), on invented journals only (section 3) until the consent in version 2's words comes with 3. Built in one pull request with this design, which it carries | the owner's yes to this design (i81, given) | 1.5 to 2 days |
 | | **The measured run (i81 6a):** the tool and the test with the real models on an invented journal, about 200 calls on the owner's plans: how often a good copy passes, what the key check drops and how often an unanswerable question's subject is told of without being named (both against the journal's known contents), the calls and the minutes. The numbers come back to him, with the choice to keep 2b or loosen it (his i77 note) | 1 merged; the lane runs it | half a day, plus the calls |
 | 2 | IS24's rest: a launcher and the icon, Restart and Stop on the page, the owner's switches kept in the launcher's settings | built and merged as pull request 254 (26 Nov) | done |
-| 3 | The journal steps up to a first copy: the People tab, adding a client, both parts of the consent in version 2's words, Add journal (PDF, text, Markdown, Word, a server copy), the preview, the reading (4.6), the copy (4.7), withdraw; the owner's own journal | 1 | 3 to 3.5 days |
+| 3 A, B | People, client creation, both consents, Add journal and the counts-only preview | 1 | merged |
+| 3 R1 | The standalone reader and page cut (4.6). No page, server route or terminal command reaches it. It keeps nothing across runs. | B | |
+| 3 R2 | Reading on the page, case storage, list entry and status, Stop, Go on reading, Cancel, the Restart pause, withdrawal and Delete | R1 | |
+| 3 R3 | Build and publish the first copy (4.7) from a complete verified reading | R2 | |
 | 4 | Add more (4.8) and the cold test from the page, with its status (4.9) | 3 | 1.5 to 2 days |
 | 4b | The graph of the 18 Oct order (i84 1c): its own design first; then the graph from the reading's findings, compared with the index alone on invented questions about time and contradictions; replies use it only if it does better | 3 and 4; its design | not estimated |
 | 5 | The Journal tab: days with writing, then and now, what i83 1a chose (5.4), Hide, the moment of showing | 3 (and 4 for a pending copy) | 1.5 to 2 days |

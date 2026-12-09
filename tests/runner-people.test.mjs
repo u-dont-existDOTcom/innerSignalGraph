@@ -796,10 +796,14 @@ test("People keeps both emergency lines and the conversation visible during acti
   };
   const status = $("#runner-people-status");
   const waitForStatus = (text) => until(() => status.textContent.includes(text) && !$("#runner-people-refresh").disabled, text);
+  const scrolls = [];
+  $("#runner-people").scrollIntoView = (options) => scrolls.push({ ...options });
   const requestStart = requests.length;
   $("#runner-people-tab").click();
   await until(() => $("#runner-people-list").textContent.includes(client.label), "People loaded");
   assert.equal($("#runner-people").hidden, false);
+  assert.deepEqual(scrolls, [{ behavior: "instant", block: "start" }]);
+  assert.equal(window.document.activeElement, $("#runner-people-heading"));
   assert.equal($("#therapy").hidden, false);
   assert.equal($("#runner-people-list b"), null, "labels are rendered as text");
   assert.equal($("#runner-people-list h3").textContent, "You");
@@ -864,6 +868,8 @@ test("People keeps both emergency lines and the conversation visible during acti
   unchanged();
   $("#runner-people-tab").click();
   assert.equal($("#runner-people").hidden, true);
+  assert.equal(window.document.activeElement, $("#runner-people-tab"));
+  assert.equal(scrolls.length, 1);
   assert.equal(select.value, client.caseId);
   unchanged();
 

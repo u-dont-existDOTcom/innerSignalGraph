@@ -61,9 +61,22 @@ export class SealedCodexWorker {
     this.isolation = Object.freeze({ packetOnly: true, tools: "disabled_and_any_action_refused", filesystem: "empty_read_only_folder", sessionPersistence: false, environment: "allowlisted", transport: "codex-cli-exec-sealed" });
   }
 
-  async capabilities() {
-    if (!capabilityCache.has(this.command)) capabilityCache.set(this.command, detectCodexCapabilities(this.command).catch((error) => { capabilityCache.delete(this.command); throw error; }));
-    const capabilities = await capabilityCache.get(this.command);
+  async capabilities(signal) {
+    let capabilities = capabilityCache.get(this.command);
+    // A cancellable cold probe belongs to its call. Never abort another caller's shared probe.
+    if (!capabilities || (signal && !capabilities.flags)) {
+      const probe = detectCodexCapabilities(this.command, [], undefined, signal);
+      if (!signal) capabilityCache.set(this.command, probe);
+      try {
+        capabilities = await probe;
+        capabilityCache.set(this.command, capabilities);
+      } catch (error) {
+        if (capabilityCache.get(this.command) === probe) capabilityCache.delete(this.command);
+        throw error;
+      }
+    } else {
+      capabilities = await capabilities;
+    }
     const missing = REQUIRED_FLAGS.filter((flag) => !capabilities?.flags?.[flag]);
     if (missing.length) throw new ProviderError("The installed Codex CLI can't make a sealed runner call.", { code: "PRIVATE_INFERENCE_ISOLATION_UNAVAILABLE", details: { missing } });
     return capabilities;
@@ -71,8 +84,13 @@ export class SealedCodexWorker {
 
   // `beforeSend`, when given, is asked after the preparation (the capability check, the folder) and right before the packet leaves:
   // a check that must still hold then (the runner trial's journal gate) stops the call.
-  async call({ system, user, schema, timeoutMs, stage, beforeSend = null }) {
-    const capabilities = await this.capabilities();
+  async call({ system, user, schema, timeoutMs, stage, beforeSend = null, signal }) {
+    const checkAbort = () => {
+      if (signal?.aborted) throw new ProviderError("Runner call aborted.", { code: "ABORTED" });
+    };
+    checkAbort();
+    const capabilities = await this.capabilities(signal);
+    checkAbort();
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), "inner-signal-runner-codex-"));
     const work = path.join(folder, "work");
     await fs.mkdir(work, { mode: 0o700 });
@@ -86,11 +104,13 @@ export class SealedCodexWorker {
     const started = Date.now();
     try {
       const environment = { ...sealedInferenceEnvironment(this.environment), CODEX_HOME: codexHome };
+      checkAbort();
       if (beforeSend) await beforeSend();
       let run;
       try {
-        run = await runSubprocess({ command: this.command, args: sealedCodexArgs({ model: this.model, effort: this.effort, instructionsPath, schemaPath, approvalFlag: Boolean(capabilities.flags.approval) }), stdin: `${user}\n`, cwd: work, env: environment, timeoutMs, label: `Runner ${stage}` });
+        run = await runSubprocess({ command: this.command, args: sealedCodexArgs({ model: this.model, effort: this.effort, instructionsPath, schemaPath, approvalFlag: Boolean(capabilities.flags.approval) }), stdin: `${user}\n`, cwd: work, env: environment, timeoutMs, signal, label: `Runner ${stage}` });
       } catch (error) {
+        if (error?.code === "ABORTED") throw error;
         throw new ProviderError(`Runner ${stage} failed to finish.`, { code: /timed out/iu.test(error.message) ? "TIMEOUT" : "PROVIDER_FAILED", details: { stage } });
       }
       const { events, malformed } = parseEvents(run.stdout);
