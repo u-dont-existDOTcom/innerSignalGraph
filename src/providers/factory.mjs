@@ -67,7 +67,7 @@ export function createProviders(config, { fixturePath, providers = ["openai", "a
     const Provider = veniceOptions ? VeniceProvider : AnthropicProvider;
     const routeOptions = veniceOptions ?? anthropicOptions;
     const options = {
-      apiKey: veniceOptions ? veniceOptions.apiKey : config.anthropicApiKey,
+      ...(veniceOptions ? { apiKey: veniceOptions.apiKey } : { apiKey: config.anthropicApiKey, workspaceId: config.anthropicWorkspaceId }),
       timeoutMs: config.requestTimeoutMs,
       maxOutputTokens: config.maxOutputTokens,
       cacheSystemPrompt: routeOptions?.cacheSystemPrompt,

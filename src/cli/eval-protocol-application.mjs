@@ -134,7 +134,13 @@ function provider(family, model, role) {
   }
   return family === "openai"
     ? new OpenAIProvider({ apiKey: config.openaiApiKey, model: model ?? config.openaiModel, timeoutMs: config.requestTimeoutMs, maxOutputTokens: config.maxOutputTokens })
-    : new AnthropicProvider({ apiKey: config.anthropicApiKey, model: model ?? config.anthropicModel, timeoutMs: config.requestTimeoutMs, maxOutputTokens: config.maxOutputTokens });
+    : new AnthropicProvider({
+      apiKey: config.anthropicApiKey,
+      workspaceId: config.anthropicWorkspaceId,
+      model: model ?? config.anthropicModel,
+      timeoutMs: config.requestTimeoutMs,
+      maxOutputTokens: config.maxOutputTokens
+    });
 }
 
 // A command-line agent that can't be kept away from the user's own configuration (its MCP servers, InnerSignal's included),

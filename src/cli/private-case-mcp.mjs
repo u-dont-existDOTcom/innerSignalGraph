@@ -92,7 +92,7 @@ const callLog = (event) => { process.stderr.write(`${JSON.stringify(event)}\n`);
 
 // Optional reply-draft tools (off unless INNER_SIGNAL_MCP_SUPERVISOR_DRAFTS is true; see src/server/supervisor-reply-setup.mjs).
 const supervisorReply = await createSupervisorReplyConnector({ access: service, log: callLog }).catch(async (error) => {
-  if (!["BAD_SUPERVISOR_SPEND_CAP", "BAD_SUPERVISOR_TRANSPORT"].includes(error?.code)) throw error;
+  if (!["BAD_CONFIG", "BAD_SUPERVISOR_SPEND_CAP", "BAD_SUPERVISOR_TRANSPORT"].includes(error?.code)) throw error;
   await new Promise((resolve) => process.stderr.write(`${error.message}\n`, resolve));
   process.exit(1);
 });

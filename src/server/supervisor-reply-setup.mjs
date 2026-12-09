@@ -1,5 +1,5 @@
 import path from "node:path";
-import { readSupervisorTransport } from "../core/config.mjs";
+import { readAnthropicWorkspaceId, readSupervisorTransport } from "../core/config.mjs";
 import { readOnOffSetting } from "../core/on-off-setting.mjs";
 import { acquireFileWriterLock } from "../storage/shared-case-coordinator.mjs";
 import { hasAnthropicPrice } from "../providers/anthropic-prices.mjs";
@@ -120,6 +120,8 @@ export async function createSupervisorReplyConnector({
   log = () => {}
 } = {}) {
   const transport = readSupervisorTransport(environment);
+  // Reject a malformed direct-route setting at startup, before model setup can turn it into an unavailable review.
+  if (environment.INNER_SIGNAL_MODE === "api" && transport === "anthropic") readAnthropicWorkspaceId(environment.ANTHROPIC_WORKSPACE_ID);
   if (!supervisorRepliesEnabled(environment)) return null;
   const venice = modelRuntime === undefined && environment.INNER_SIGNAL_MODE === "api" && transport === "venice";
   const dailyCapUsd = readSupervisorDailyCap(environment);
