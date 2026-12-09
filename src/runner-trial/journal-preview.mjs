@@ -10,6 +10,12 @@ const PDF_HEADER = Buffer.from("%PDF-");
 const ZIP_HEADERS = Object.freeze(["504b0304", "504b0506", "504b0708"].map((hex) => Buffer.from(hex, "hex")));
 const FORMATS = Object.freeze({ pdf: "pdf", txt: "text", md: "text", markdown: "text", docx: "docx" });
 const BAD_KIND = "Choose a PDF, UTF-8 text or Markdown file, or a Word document that matches its extension.";
+const SUMMARY_FIELDS = Object.freeze(["kind", "firstDate", "lastDate", "numericDateOrder", "coldTestPossible"]);
+const NUMERIC_FIELDS = Object.freeze([
+  "sizeBytes", "entries", "passages", "undatedEntries", "ambiguousDates", "writingDays",
+  "readingPages", "unreadablePages", "readingCalls", "readingSecondsMin", "readingSecondsMax"
+]);
+const PDF_FIELDS = Object.freeze(["pdfPages", "pdfPagesWithoutText", "pdfPagesWithPictures", "pdfPagesReadingOrderReview"]);
 
 const refusal = (status, code, error) => ({ status, body: { code, error } });
 const tooLarge = () => refusal(413, "RUNNER_BODY_TOO_LARGE", "Choose a journal file of at most 64 MB.");
@@ -66,6 +72,28 @@ async function readJournalBytes(req, format, signal) {
   return { upload };
 }
 
+function isPreviewDate(value) {
+  if (value === null) return true;
+  if (typeof value !== "string" || !/^\d{4}(?:-\d{2}(?:-\d{2})?)?$/u.test(value)) return false;
+  // The date reader also returns headings that give only a year or a month.
+  const day = value + "-01-01".slice(0, 10 - value.length);
+  const date = new Date(day + "T00:00:00Z");
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day;
+}
+
+function isPreviewCounts(counts, kind) {
+  if (counts === null || typeof counts !== "object" || Array.isArray(counts)) return false;
+  const numbers = kind === "pdf" ? [...NUMERIC_FIELDS, ...PDF_FIELDS] : NUMERIC_FIELDS;
+  const fields = [...SUMMARY_FIELDS, ...numbers];
+  return Object.keys(counts).length === fields.length &&
+    fields.every((field) => Object.hasOwn(counts, field)) &&
+    numbers.every((field) => Number.isSafeInteger(counts[field]) && counts[field] >= 0) &&
+    counts.kind === kind &&
+    isPreviewDate(counts.firstDate) && isPreviewDate(counts.lastDate) &&
+    (counts.numericDateOrder === "month-first" || counts.numericDateOrder === "day-first") &&
+    typeof counts.coldTestPossible === "boolean";
+}
+
 export async function previewRunnerJournal(req, { trialDir, ownerCaseId, grantedCaseIds, closingState, closingWords }) {
   const closing = () => {
     const state = closingState();
@@ -112,11 +140,14 @@ export async function previewRunnerJournal(req, { trialDir, ownerCaseId, granted
     if (readRefusal) return readRefusal;
     const { runJournalPreviewChild } = await import("./journal-preview-parser.mjs");
     cancelIfClosing();
-    const { counts, code } = await runJournalPreviewChild(upload, format, kind, MAX_BYTES, signal);
+    const reply = await runJournalPreviewChild(upload, format, kind, MAX_BYTES, signal);
     cancelIfClosing();
     signal.throwIfAborted();
-    if (code === "DOCX_KIND_MISMATCH") return badKind();
-    return counts ? { status: 200, body: counts } : unreadable();
+    if (reply === null || typeof reply !== "object" || Array.isArray(reply) || Object.keys(reply).length !== 1) return unreadable();
+    if (kind === "docx" && Object.hasOwn(reply, "code") && reply.code === "DOCX_KIND_MISMATCH") return badKind();
+    return Object.hasOwn(reply, "counts") && isPreviewCounts(reply.counts, kind)
+      ? { status: 200, body: reply.counts }
+      : unreadable();
   } catch {
     cancelIfClosing();
     return signal.reason?.status ? signal.reason : unreadable();

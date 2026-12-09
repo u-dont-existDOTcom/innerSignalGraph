@@ -7,10 +7,13 @@ import http from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { format } from "node:util";
 import timers from "node:timers";
 import { serialize } from "node:v8";
 import { createStoredZip } from "../src/core/zip.mjs";
+import { JOURNAL_SCHEMA_NAMES } from "../src/journal-import/contracts.mjs";
 import { MockProvider } from "../src/providers/mock.mjs";
 import { readRunnerClients, writeRunnerClients } from "../src/runner-trial/clients.mjs";
 import { createRunnerPeopleWrites } from "../src/runner-trial/people.mjs";
@@ -135,25 +138,54 @@ function stalledPreviewChild(t, { reply = false, exitEarly = false, phase = "par
 }
 
 function virtualPreviewBudget(t) {
-  const { setTimeout } = timers;
-  const started = Promise.withResolvers();
+  const { setTimeout, clearTimeout } = timers;
+  const durations = [];
+  const pending = new Map();
   let elapsed = 0;
   timers.setTimeout = (callback, duration, ...args) => {
     if (duration !== 30_000 && duration !== 60_000) return setTimeout(callback, duration, ...args);
-    started.resolve({ duration, expire: () => callback(...args) });
-    return setTimeout(() => {}, duration);
+    durations.push(duration);
+    const handle = setTimeout(() => {}, duration);
+    pending.set(handle, { dueAt: elapsed + duration, expire: () => callback(...args) });
+    return handle;
+  };
+  timers.clearTimeout = (handle) => {
+    pending.delete(handle);
+    clearTimeout(handle);
   };
   syncBuiltinESMExports();
   t.after(() => {
+    for (const handle of pending.keys()) clearTimeout(handle);
     timers.setTimeout = setTimeout;
+    timers.clearTimeout = clearTimeout;
     syncBuiltinESMExports();
   });
-  return async (advanceMs) => {
-    const deadline = await started.promise;
-    elapsed += advanceMs;
-    if (elapsed >= deadline.duration) deadline.expire();
-    return deadline.duration;
+  return {
+    durations,
+    advance(advanceMs) {
+      elapsed += advanceMs;
+      for (const [handle, { dueAt, expire }] of pending) {
+        if (elapsed < dueAt) continue;
+        timers.clearTimeout(handle);
+        expire();
+      }
+    }
   };
+}
+
+function holdLauncherClose(child) {
+  const allowClose = Promise.withResolvers();
+  const delivered = Promise.withResolvers();
+  const register = child.once.bind(child);
+  child.once = (event, listener) => event === "close"
+    ? register(event, (...args) => {
+      void allowClose.promise.then(() => {
+        listener(...args);
+        delivered.resolve();
+      });
+    })
+    : register(event, listener);
+  return { release: allowClose.resolve, delivered: delivered.promise };
 }
 
 const entries = (body) => ({
@@ -169,6 +201,12 @@ const reading = (body) => ({
 
 const shortEstimate = Object.freeze({
   readingPages: 1, unreadablePages: 0, readingCalls: 2, readingSecondsMin: 30, readingSecondsMax: 90, coldTestPossible: false
+});
+
+const validTextCounts = Object.freeze({
+  kind: "txt", sizeBytes: Buffer.byteLength(MARKER), entries: 1, passages: 1, undatedEntries: 1,
+  ambiguousDates: 0, writingDays: 0, firstDate: null, lastDate: null, numericDateOrder: "month-first",
+  ...shortEstimate
 });
 
 function streamObject(content, dictionary = "") {
@@ -284,6 +322,8 @@ test("every accepted date heading needs a letter or digit besides its first cloc
   for (const [heading, yearless, day, writingDays] of [
     ["4 Mar., 9:40 pm", true, "2019-03-04", 0],
     ["4 Mar., at 9:40 pm", true, "2019-03-04", 0],
+    ["4 mars, à 21h", true, "2019-03-04", 0],
+    ["4 mars, a\u0300 21h", true, "2019-03-04", 0],
     ["3 March 2019, 9:40 pm", false, "2019-03-03", 0],
     ["le 1er août, 21h", true, "2019-08-01", 0],
     ["2019-03-03T09:40Z", false, "2019-03-03", 0],
@@ -471,12 +511,9 @@ test("journal preview receives one small IPC message with just the counts for a 
   const caseId = await setConsent(server, "confirm");
   const messages = [];
   let exited = false;
+  let forkOptions;
   const forks = observePreviewForks(t, (child, _, options) => {
-    assert.deepEqual(options.env, {});
-    assert.deepEqual(options.stdio, ["ignore", "ignore", "ignore", "ipc"]);
-    assert.ok(options.execArgv.includes("--permission"));
-    assert.ok(options.execArgv.includes("--max-old-space-size=512"));
-    assert.ok(options.execArgv.slice(2).every((arg) => arg.startsWith("--allow-fs-read=")));
+    forkOptions = options;
     child.on("message", (message) => messages.push(message));
     child.once("exit", () => { exited = true; });
   });
@@ -487,6 +524,19 @@ test("journal preview receives one small IPC message with just the counts for a 
   assert.equal(response.body.passages, 2000);
   assert.equal(forks.callCount(), 1);
   assert.equal(exited, true);
+  assert.deepEqual(forkOptions.env, {});
+  assert.deepEqual(forkOptions.stdio, ["ignore", "ignore", "ignore", "ipc"]);
+  const files = [
+    "src/runner-trial/journal-preview-child.mjs", "src/runner-trial/journal-preview-counts.mjs",
+    "src/journal-import/parsers", "src/journal-import/quote-index.mjs", "src/journal-import/graph.mjs",
+    "src/journal-import/contracts.mjs", "src/journal-import/anchors.mjs", "src/journal-import/lexical.mjs",
+    "src/core/errors.mjs", "src/storage/private-journal-corpus.mjs", "src/storage/journal-object-crypto.mjs",
+    "node_modules", "schemas/journal-import/contracts.json",
+    ...JOURNAL_SCHEMA_NAMES.map((name) => `schemas/journal-import/${name}.schema.json`)
+  ];
+  const readFlag = (file) => `--allow-fs-read=${fileURLToPath(new URL("../" + file, import.meta.url))}`;
+  assert.ok(!forkOptions.execArgv.includes(readFlag("schemas/journal-import")));
+  assert.deepEqual(forkOptions.execArgv, ["--max-old-space-size=512", "--permission", ...files.map(readFlag)]);
   assert.deepEqual(messages, [{ counts: response.body }]);
   assert.deepEqual(Object.keys(messages[0].counts).sort(), [
     "ambiguousDates", "coldTestPossible", "entries", "firstDate", "kind", "lastDate", "numericDateOrder", "passages",
@@ -496,16 +546,49 @@ test("journal preview receives one small IPC message with just the counts for a 
   assert.ok(serialize(messages[0]).length < 4096);
 });
 
+test("journal preview refuses replies without exactly the counts and their types", async (t) => {
+  const server = await runnerPeopleServer(t, { labels: ["Invented client"] });
+  const caseId = await setConsent(server, "confirm");
+  const { readingCalls, ...missingField } = validTextCounts;
+  for (const [description, reply] of [
+    ["missing field", { counts: missingField }],
+    ["extra field", { counts: { ...validTextCounts, pdfPages: 1 } }],
+    ["wrong numeric type", { counts: { ...validTextCounts, readingCalls: String(readingCalls) } }],
+    ["negative number", { counts: { ...validTextCounts, entries: -1 } }],
+    ["fractional number", { counts: { ...validTextCounts, readingSecondsMin: 0.5 } }],
+    ["invalid date", { counts: { ...validTextCounts, firstDate: "2019-02-29" } }],
+    ["incorrect kind", { counts: { ...validTextCounts, kind: "markdown" } }],
+    ["unknown date order", { counts: { ...validTextCounts, numericDateOrder: "year-first" } }],
+    ["wrong boolean type", { counts: { ...validTextCounts, coldTestPossible: 0 } }],
+    ["extra reply field", { counts: validTextCounts, code: "PREVIEW_FAILED" }]
+  ]) {
+    await t.test(description, async (t) => {
+      const { waitUntilStarted } = stubPreviewChild(t, `
+        process.once("message", () => {
+          process.stdout.write("active\\n");
+          process.send(${JSON.stringify(reply)}, () => process.disconnect());
+        });
+      `);
+      const preview = postPreview(server, caseId, "txt", MARKER);
+      const { closed } = await waitUntilStarted(preview);
+      const response = await preview;
+      assertResponse(response, 400, "RUNNER_JOURNAL_PREVIEW_PARSE");
+      assert.equal(response.body.error, "The journal file could not be read.");
+      assert.deepEqual(await closed, [0, null]);
+    });
+  }
+});
+
 test("reading and counting share a single 60-second limit", async (t) => {
   const server = await runnerPeopleServer(t, { labels: ["Invented client"] });
   const caseId = await setConsent(server, "confirm");
-  const advance = virtualPreviewBudget(t);
+  const budget = virtualPreviewBudget(t);
   const { waitUntilStarted, forks } = stubPreviewChild(t, String.raw`
     process.once("message", ({ inputBytes }) => {
       if (!inputBytes.byteLength) process.exit(3);
       process.once("message", () => {
         process.once("message", () => {
-          process.send({ counts: { kind: "txt", sizeBytes: inputBytes.byteLength } }, () => process.disconnect());
+          process.send({ counts: ${JSON.stringify(validTextCounts)} }, () => process.disconnect());
         });
         process.stdout.write("counting\n");
       });
@@ -514,13 +597,15 @@ test("reading and counting share a single 60-second limit", async (t) => {
   `);
   const first = postPreview(server, caseId, "txt", MARKER);
   const { child, exit } = await waitUntilStarted(first);
-  assert.equal(await advance(35_000), 60_000);
+  assert.deepEqual(budget.durations, [60_000]);
+  budget.advance(35_000);
   const counting = once(child.stdout, "data");
   child.send("count");
   await counting;
-  await advance(10_000);
+  budget.advance(10_000);
   child.send("finish");
   assertResponse(await first, 200);
+  assert.deepEqual(budget.durations, [60_000]);
   assert.deepEqual(await exit, [0, null]);
   assert.equal(forks.callCount(), 1);
 });
@@ -528,11 +613,12 @@ test("reading and counting share a single 60-second limit", async (t) => {
 test("the shared deadline kills the preview child and waits for it to exit", async (t) => {
   const server = await runnerPeopleServer(t, { labels: ["Invented client"] });
   const caseId = await setConsent(server, "confirm");
-  const advance = virtualPreviewBudget(t);
+  const budget = virtualPreviewBudget(t);
   const { waitUntilStarted } = stalledPreviewChild(t);
   const first = postPreview(server, caseId, "txt", MARKER);
   const { child, exit } = await waitUntilStarted(first);
-  assert.equal(await advance(60_000), 60_000);
+  assert.deepEqual(budget.durations, [60_000]);
+  budget.advance(60_000);
   assertResponse(await first, 400, "RUNNER_JOURNAL_PREVIEW_PARSE");
   assert.equal(child.signalCode, "SIGKILL");
   assert.deepEqual(await exit, [null, "SIGKILL"]);
@@ -578,15 +664,20 @@ test("an abnormal preview child exit is refused and releases the slot", async (t
 test("disconnecting kills the preview child before another upload is admitted", async (t) => {
   const server = await runnerPeopleServer(t, { labels: ["Invented client"] });
   const caseId = await setConsent(server, "confirm");
-  const { waitUntilStarted } = stalledPreviewChild(t);
+  let heldClose;
+  const { waitUntilStarted, forks } = stalledPreviewChild(t, { observe: (child) => { heldClose = holdLauncherClose(child); } });
   const first = beginPreview(server, previewHeaders(server, caseId));
   first.request.end(MARKER);
-  const { closed, exit } = await waitUntilStarted(first.result);
+  const { exit } = await waitUntilStarted(first.result);
   const disconnected = assert.rejects(first.result, { code: "ECONNRESET" });
   first.request.destroy();
   await disconnected;
   assert.deepEqual(await exit, [null, "SIGKILL"]);
-  await closed;
+  try {
+    assertResponse(await postPreview(server, caseId, "txt", MARKER), 409, "RUNNER_JOURNAL_PREVIEW_BUSY");
+    assert.equal(forks.callCount(), 1);
+  } finally { heldClose.release(); }
+  await heldClose.delivered;
   assertResponse(await postPreview(server, caseId, "txt", MARKER), 200);
 });
 
@@ -599,12 +690,9 @@ test("a fresh preview gets closing words while the admitted preview still holds 
       const server = await runnerPeopleServer(t, { labels: ["Invented client"], launcher: { ask: async () => {} } });
       const peer = await server.addListener();
       const caseId = await setConsent(server, "confirm");
-      const allowClose = Promise.withResolvers();
+      let heldClose;
       const { waitUntilStarted, forks } = stalledPreviewChild(t, { observe: (child) => {
-        const register = child.once.bind(child);
-        child.once = (event, listener) => event === "close"
-          ? register(event, (...args) => { void allowClose.promise.then(() => listener(...args)); })
-          : register(event, listener);
+        heldClose = holdLauncherClose(child);
       } });
       const first = postPreview(server, caseId, "txt", MARKER);
       const { exit } = await waitUntilStarted(first);
@@ -617,7 +705,9 @@ test("a fresh preview gets closing words while the admitted preview still holds 
           code: "RUNNER_CLOSING", error
         });
         assert.equal(forks.callCount(), 1);
-      } finally { allowClose.resolve(); }
+        const answered = await Promise.race([first.then(() => true), delay(50, false)]);
+        assert.equal(answered, false, "The admitted preview answered before its child closed.");
+      } finally { heldClose.release(); }
       assertResponse(await first, 503, "RUNNER_CLOSING");
     });
   }
@@ -807,11 +897,12 @@ test("the preview route and its parser launcher have only the declared module st
   const expected = {
     "journal-preview.mjs": [
       "const:RUNNER_JOURNAL_PREVIEW_PATH", "const:MAX_BYTES", "const:PDF_HEADER", "const:ZIP_HEADERS", "const:FORMATS",
-      "const:BAD_KIND", "const:refusal", "const:tooLarge", "const:unreadable", "const:badKind", "const:unknownCase",
+      "const:BAD_KIND", "const:SUMMARY_FIELDS", "const:NUMERIC_FIELDS", "const:PDF_FIELDS",
+      "const:refusal", "const:tooLarge", "const:unreadable", "const:badKind", "const:unknownCase",
       "let:previewRunning"
     ],
     "journal-preview-parser.mjs": [
-      "const:projectRoot", "const:childModule", "const:zipModule", "const:readPermissions"
+      "const:projectRoot", "const:childModule", "const:zipModule", "const:contractsModule", "const:schemaDirectory", "const:readPermissions"
     ]
   };
   for (const [filename, declarations] of Object.entries(expected)) {

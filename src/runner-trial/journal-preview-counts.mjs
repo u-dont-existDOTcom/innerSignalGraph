@@ -73,15 +73,16 @@ function entryHasWriting(text, line, entryDateLine, numericOrder) {
   if (!line) return WRITING.test(text);
 
   // A quote heading can include its date and some prose. Find the first complete prefix
-  // the existing reader recognizes as this entry's date.
+  // the existing reader recognizes as this entry's date, using the reader's NFC form.
+  const normalizedText = text.normalize("NFC");
   const dateBoundaries = /[\p{L}\p{M}\p{N}]+?(?=T\d|[^\p{L}\p{M}\p{N}]|$)|[^\p{L}\p{M}\p{N}]/giu;
-  for (const match of text.matchAll(dateBoundaries)) {
+  for (const match of normalizedText.matchAll(dateBoundaries)) {
     const end = match.index + match[0].length;
-    if (end === text.length) break;
-    const prefix = entryDateLine(text.slice(0, end), { numericOrder });
+    if (end === normalizedText.length) break;
+    const prefix = entryDateLine(normalizedText.slice(0, end), { numericOrder });
     if (prefix?.kind !== line.kind || prefix.from !== line.from || prefix.year !== line.year
       || prefix.month !== line.month || prefix.day !== line.day) continue;
-    const remainder = text.slice(end).replace(/^[\s\p{Z}\p{P}]*/u, "");
+    const remainder = normalizedText.slice(end).replace(/^[\s\p{Z}\p{P}]*/u, "");
     const clock = /^T\d/iu.test(remainder) ? ISO_DATE_LINE_TIME : DATE_LINE_TIME;
     return WRITING.test(remainder.replace(clock, ""));
   }
