@@ -1,5 +1,9 @@
 # Inner Signal Codex current state
 
+## Direct Anthropic workspace setting — 9 December 2026
+
+Owner answer i107 1a is implemented in draft PR #270 from `59d7bea10`. The draft adds an optional workspace header for direct Anthropic API calls. The [deployment instructions](../docs/PRIVATE-CASE-CONTINUITY.md#connector-tools-for-reply-drafts-off-by-default) cover organization-scoped keys and the $0 missing-header refusal. Synthetic verification counts are recorded on the PR. The next step is draft review.
+
 ## Venice transport for connector draft review — 29 November 2026
 
 - Owner Inbox i89 (12:09 UTC) requested his Venice API key for the connector's Claude calls. On `claude/draft-review-venice-20261129` from `8050a665a` (#257), `INNER_SIGNAL_SUPERVISOR_TRANSPORT=venice` routes Claude audit, repair, and rendering through Venice in API mode, along with extraction and the deeper drafting tiers' Claude calls for backend drafts. Anthropic remains the default. Both local spending caps still apply. Targeted tests use synthetic model responses. Local handoff is for Claude review. Deployment and hosted inbox readback are pending. [Configuration, retention, and spending limits](../docs/PRIVATE-CASE-CONTINUITY.md#connector-tools-for-reply-drafts-off-by-default).
