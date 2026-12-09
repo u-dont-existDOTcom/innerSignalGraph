@@ -178,7 +178,9 @@ export async function runJournalReading({ pages, readingToken, attestationKey, p
 
   async function keep(record) {
     checkAbort(signal);
-    const ref = record.page ? pageRef(record.page) : "reading-first:synthesis:" + readingToken;
+    // A stopped attempt can leave its summary in a write-once store. A resumed attempt
+    // verifies and writes a fresh summary while retaining the original page references.
+    const ref = record.page ? pageRef(record.page) : "reading-first:synthesis:" + readingToken + ":" + randomUUID();
     const previous = kept.get(record.page);
     if (record.page && !previous) {
       const { indices, anchors, workerReceipt } = pageAnswers.get(record.page);

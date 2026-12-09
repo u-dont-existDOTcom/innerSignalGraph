@@ -301,3 +301,23 @@ test("throwing and rejecting progress observers cannot fail a reading or replace
     await assert.rejects(denied.run(pages, { onStatus }), { code: "PLAN_LIMIT" });
   }
 });
+
+test("a summary saved just before abort cannot collide with the next write-once attempt", async () => {
+  const pages = [page("An invented morning.", 0)];
+  const store = new Map();
+  const controller = new AbortController();
+  function writeOnce(record) {
+    assert.ok(!store.has(record.private_reference), "evidence is written only once per key");
+    store.set(record.private_reference, record);
+    if (!record.page) controller.abort();
+    return { private_reference: record.private_reference };
+  }
+  await assert.rejects(fixture().run(pages, { persistEvidence: writeOnce, signal: controller.signal }), { code: "ABORTED" });
+  assert.equal(store.size, 2);
+  const next = fixture();
+  const { result } = await next.run(pages, { keptReadings: [...store.values()].filter((r) => r.page), persistEvidence: writeOnce });
+  assert.equal(result.status, "SOURCE_SYNTHESIZED");
+  assert.equal(store.size, 3);
+  assert.deepEqual(next.calls.map((call) => call.stage), ["source_synthesizer"]);
+  assert.ok(store.has(result.provisional_synthesis_ref));
+});
