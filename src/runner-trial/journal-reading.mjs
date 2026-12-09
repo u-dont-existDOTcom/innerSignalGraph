@@ -113,7 +113,7 @@ function readingPort({ worker, generation, kept, pageAnswers, signal, timeoutMs,
  * only acknowledged page records in keptReadings. Both callbacks and all storage belong to
  * the caller. Marks use half-open UTF-16 offsets into the exact reading page. */
 export async function runJournalReading({ pages, readingToken, attestationKey, persistEvidence,
-  keptReadings = [], worker, signal, onStatus, timeoutMs = 900_000 }) {
+  keptReadings = [], heldBackPages = [], worker, signal, onStatus, timeoutMs = 900_000 }) {
   if (typeof readingToken !== "string" || !/^reading-[a-f0-9]{32}$/u.test(readingToken) || typeof persistEvidence !== "function")
     throw failure("JOURNAL_READING_INPUT_INVALID");
   checkAbort(signal);
@@ -128,6 +128,14 @@ export async function runJournalReading({ pages, readingToken, attestationKey, p
     kept.set(record.page, record);
   }
 
+  // Within this reading only. R2 owns any cross-upload matching and retention.
+  const heldBack = new Map();
+  for (const { page, reason } of heldBackPages) {
+    if (!Number.isSafeInteger(page) || pages[page - 1]?.required_modalities !== "text" ||
+        !pages[page - 1].text.trim() || !["tool_refused", "reader_output_invalid"].includes(reason) ||
+        kept.has(page) || heldBack.has(page)) throw failure("HELD_BACK_PAGE_INVALID");
+    heldBack.set(page, reason);
+  }
   const evidence = new Map();
   const marks = {};
   const pageAnswers = new Map();
@@ -143,7 +151,7 @@ export async function runJournalReading({ pages, readingToken, attestationKey, p
     if (width === 1) break;
   }
   let pageCallsLeft = pages.filter((p) => p.required_modalities === "text" && p.text.trim() &&
-    p.text.length <= 60_000 && !kept.has(p.page)).length;
+    p.text.length <= 60_000 && !kept.has(p.page) && !heldBack.has(p.page)).length;
   const snapshot = () => {
     const remaining = pageCallsLeft + (status.pagesNotRead ? 0 : Math.max(0, summaries - finishedSummaries));
     return { ...status, minutesSoFar: (performance.now() - started) / 60_000,
@@ -190,28 +198,58 @@ export async function runJournalReading({ pages, readingToken, attestationKey, p
     return { private_reference: ref };
   }
 
-  const result = await produceReadingFirstJournal({
-    pages, sourceSha256, generation: readingToken, archiveReceiptRef: "reading-first:source:" + sourceSha256,
-    attestationKey, ...adapter, persistEvidence: keep,
-    reader: async (request) => {
-      try { return await adapter.reader(request); }
-      finally {
-        if (!kept.has(request.page) && request.text.length <= 60_000) pageCallsLeft--;
-      }
-    },
-    onProgress(event) {
-      if (event.waiting_on_page) status.currentPage = event.waiting_on_page;
-      else {
-        status.currentPage = null;
-        status.pagesRead = event.read;
-        status.pagesNotRead = event.pending;
-        status.pagesToRead = pages.length - event.through_page;
-      }
-      notify();
+  // The producer alone settles a page. Its live event gives the pending count, while its
+  // complete result gives the reasons. In this serial adapter, a settled pending text page
+  // either had a failed call, or its returned evidence did not pass the producer's checks.
+  let readerFailed, failureCode;
+  async function reader(request) {
+    readerFailed = false;
+    failureCode = null;
+    try {
+      checkAbort(signal);
+      if (heldBack.has(request.page)) throw failure(heldBack.get(request.page) === "tool_refused"
+        ? "JOURNAL_SOURCE_TOOL_REFUSED" : "INVALID_STRUCTURED_OUTPUT");
+      return await adapter.reader(request);
+    } catch (error) {
+      readerFailed = true;
+      failureCode = error?.code;
+      throw error;
+    } finally {
+      if (!kept.has(request.page) && !heldBack.has(request.page) && request.text.length <= 60_000) pageCallsLeft--;
     }
-  });
-  checkAbort(signal);
-  status.notRead = result.pending_pages.map(({ page, reason }) => ({ page, reason }));
-  notify();
+  }
+  function pendingReason(page) {
+    if (page.required_modalities !== "text") return "visual_pending";
+    if (!page.text.trim()) return "source_unavailable";
+    if (!readerFailed) return "reader_evidence_invalid";
+    if (failureCode === "JOURNAL_SOURCE_TOOL_REFUSED") return "tool_refused";
+    if (failureCode === "INVALID_STRUCTURED_OUTPUT") return "reader_output_invalid";
+    return "reader_unavailable";
+  }
+  function onProgress(event) {
+    if (event.waiting_on_page) status.currentPage = event.waiting_on_page;
+    else {
+      if (event.pending > status.pagesNotRead) {
+        const page = pages[event.through_page - 1];
+        status.notRead.push({ page: page.page, reason: pendingReason(page) });
+      }
+      status.currentPage = null;
+      status.pagesRead = event.read;
+      status.pagesNotRead = event.pending;
+      status.pagesToRead = pages.length - event.through_page;
+    }
+    notify();
+  }
+  let result;
+  try {
+    result = await produceReadingFirstJournal({
+      pages, sourceSha256, generation: readingToken, archiveReceiptRef: "reading-first:source:" + sourceSha256,
+      attestationKey, ...adapter, persistEvidence: keep, reader, onProgress
+    });
+    checkAbort(signal);
+  } finally {
+    status.currentPage = null;
+    notify();
+  }
   return { result, marks, status: snapshot() };
 }

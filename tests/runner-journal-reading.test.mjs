@@ -246,3 +246,26 @@ test("the reader sends both text pages of the preview's PDF, including the readi
   assert.deepEqual(f.calls.map((call) => JSON.parse(call.user).page), [1, 4]);
   assert.equal(status.pagesRead, preview.readingPages - preview.unreadablePages);
 });
+
+test("settled reasons survive a later failed call and permanently held pages are never sent on resume", async () => {
+  const pages = ["First invented page.", "Second invented page."].map(page);
+  for (const code of ["PLAN_LIMIT", "ABORTED", "PROVIDER_FAILED", "CODEX_ACTION_TAKEN"]) {
+    const f = fixture((p) => { if (p.page === 1) return {}; throw broken(code); });
+    await assert.rejects(f.run(pages), { code });
+    assert.deepEqual(f.calls.map((c) => JSON.parse(c.user).page), [1, 1, 1, 2]);
+    const expected = [{ page: 1, reason: "reader_output_invalid" }];
+    const last = f.progress.at(-1);
+    assert.deepEqual(last.notRead, expected);
+    assert.equal(last.currentPage, null);
+    assert.ok(f.progress.every((s) => s.pagesNotRead === s.notRead.length));
+    assert.deepEqual(f.progress.find((s) => s.currentPage === 2).notRead, expected);
+    for (const reason of ["reader_output_invalid", "tool_refused"]) {
+      const next = fixture();
+      const heldBackPages = [{ page: 1, reason }];
+      const { status } = await next.run(pages, { heldBackPages });
+      assert.deepEqual(next.calls.map((c) => JSON.parse(c.user).page), [2]);
+      assert.deepEqual(status.notRead, heldBackPages);
+      assert.equal(status.pagesRead, 1);
+    }
+  }
+});
