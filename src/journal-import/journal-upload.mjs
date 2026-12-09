@@ -31,7 +31,7 @@ export function journalReadingPages({ pages, representations, source }, numericO
     const byId = new Map(representations.map((rep) => [rep.representation_id, rep.text]));
     return pages.map((page) => {
       const text = byId.get(page.representation_id);
-      const visual = page.image_inventory.length > 0 || (text.trim() && page.disposition !== "readable");
+      const visual = page.image_inventory.length > 0;
       const modalities = visual ? (text.trim() ? "text+image" : "image") : "text";
       const digest = visual ? hash(JSON.stringify([source.sha256, page.page_number, page.representation_id])) : hash(text);
       return { page: page.page_number, text, source_page_sha256: digest, required_modalities: modalities };

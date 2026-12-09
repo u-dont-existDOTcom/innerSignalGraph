@@ -5,6 +5,10 @@ import test from "node:test";
 import { journalRoleInstruction } from "../src/journal-import/provider-port.mjs";
 import { journalSchema } from "../src/journal-import/contracts.mjs";
 import { verifiedReadingFirstSynthesis } from "../src/journal-import/reading-first-runtime-gate.mjs";
+import { journalReadingPages } from "../src/journal-import/journal-upload.mjs";
+import { parseSourceFile } from "../src/journal-import/parsers/index.mjs";
+import { previewCounts } from "../src/runner-trial/journal-preview-counts.mjs";
+import { inventedPdf } from "./helpers/runner-journal-pdf.mjs";
 import { runJournalReading } from "../src/runner-trial/journal-reading.mjs";
 
 const hash = (text) => createHash("sha256").update(text).digest("hex");
@@ -230,4 +234,15 @@ test("replay rebuilds a short verified quote even when its source whitespace exp
   const resumed = await next.run(pages, { keptReadings: [f.saved[0]] });
   assert.deepEqual(resumed.marks[1], [{ start: 0, end: text.length }]);
   assert.deepEqual(next.calls.map((call) => call.stage), ["source_synthesizer"]);
+});
+
+test("the reader sends both text pages of the preview's PDF, including the reading-order warning", async () => {
+  const bytes = inventedPdf();
+  const parsed = await parseSourceFile({ inputBytes: bytes, format: "pdf" });
+  assert.equal(parsed.pages[3].reading_order.status, "review_required");
+  const preview = previewCounts(parsed, "pdf", bytes.length);
+  const f = fixture();
+  const { status } = await f.run(journalReadingPages(parsed));
+  assert.deepEqual(f.calls.map((call) => JSON.parse(call.user).page), [1, 4]);
+  assert.equal(status.pagesRead, preview.readingPages - preview.unreadablePages);
 });
