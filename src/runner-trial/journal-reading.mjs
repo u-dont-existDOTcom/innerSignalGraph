@@ -159,7 +159,12 @@ export async function runJournalReading({ pages, readingToken, attestationKey, p
     return { ...status, minutesSoFar: (performance.now() - started) / 60_000,
       minutesLeft: finishedCalls < 3 ? null : remaining * callTime / finishedCalls / 60_000 };
   };
-  function notify() { onStatus?.(structuredClone(snapshot())); }
+  function notify() {
+    if (!onStatus) return;
+    try {
+      Promise.resolve(onStatus(structuredClone(snapshot()))).catch(() => {});
+    } catch { /* Progress is advisory, including at call start and attempt end. */ }
+  }
   const port = readingPort({ worker, generation: readingToken, kept, pageAnswers, signal, timeoutMs,
     startCall(page) { status.currentPage = page; status.callsMade++; notify(); },
     finishCall(ms) { callTime += ms; finishedCalls++; },

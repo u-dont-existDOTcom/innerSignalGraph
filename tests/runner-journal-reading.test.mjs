@@ -291,3 +291,13 @@ test("schema answers and retryable worker failures exhaust independent budgets",
     assert.equal(status.pagesRead, reason ? 0 : 1);
   }
 });
+
+test("throwing and rejecting progress observers cannot fail a reading or replace its actual error", async () => {
+  for (const onStatus of [() => { throw broken("OBSERVER"); }, async () => { throw broken("OBSERVER"); }]) {
+    const pages = [page("Invented words.", 0)];
+    const f = fixture();
+    assert.equal((await f.run(pages, { onStatus })).result.status, "SOURCE_SYNTHESIZED");
+    const denied = fixture(() => { throw broken("PLAN_LIMIT"); });
+    await assert.rejects(denied.run(pages, { onStatus }), { code: "PLAN_LIMIT" });
+  }
+});
